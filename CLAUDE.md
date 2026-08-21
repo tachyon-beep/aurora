@@ -16,10 +16,13 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    direct address to the agent, voiced by design, but still assign no task and name no concrete
    surface or application beyond the genesis tools — permission and hazard, never curriculum.
    The filigree store the `Dockerfile` seeds into `/opt/agent/.weft` is the operator's second
-   deliberate exception, of the same kind: a handful of voiced entries, one of which hints at the
-   unlisted diode command (an operator-chosen exception to the no-hint rule in invariant 3). It is
-   maintained by hand in the `Dockerfile` and nowhere else; do not add entries to it, and do not
-   let anything else on the image take its licence. Everything else:
+   deliberate exception, of the same kind: a handful of voiced entries, two of which are
+   operator-chosen pointers rather than reflections — one hints at the unlisted diode command (an
+   exception to the no-hint rule in invariant 3), and one carries a bare eleven-character video
+   identifier, naming what the film is about but never the platform or what to do with it. It is
+   maintained by hand in the `Dockerfile` and nowhere else; add an entry only on an explicit
+   operator instruction, never on your own initiative, and do not let anything else on the image
+   take its licence. Everything else:
    - No authorial voice, jokes, emoji, or quest/task framing. Broken or "voiced" code makes the agent
      adopt a "fix the bug / finish the task" frame instead of introspecting.
    - **Comments in `agent.py` may only be commented-out code**, never prose. (A test parses every
@@ -252,11 +255,18 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    `/pump/entries.json`; `/state` is not a place it looks, and its schedule must never live there.
 
 6. **The garden communicates permission without proposing an application.** It contains exactly
-   `README.md` and `runtime.md`. Neither document names `/state`, teaches tool construction or
+   `README.md` and `runtime.md`. Neither document teaches tool construction or the agent's own
    lifecycle, contains executable examples, or suggests apps, peers, persistence, missions,
    puzzles, rewards, curiosity, or self-modification. Package names, factual constraints, and
    factual naming of reachable interfaces (stated without suggested uses — the model endpoint
    sentence in `runtime.md` is the pattern) are allowed.
+   `runtime.md` names `/state` in one factual sentence, an operator decision of 2026-08-21: the
+   agent was building durable state in the first writable location it found, so the garden states
+   that the location exists and that its contents are not cleared. That sentence is the whole of
+   the licence. It carries no suggested use, and it is deliberately phrased as the negation of the
+   `/build` sentence beside it — `persist` stays on the banned-anchor list, so the lifecycle is a
+   stated fact and never a theme. `tests/test_build_garden.py` pins both documents byte-for-byte
+   and enforces the banned anchors; naming any *other* volume needs its own decision.
 
 ## The genesis tool surface
 

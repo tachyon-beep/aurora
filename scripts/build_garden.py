@@ -53,6 +53,8 @@ the container is limited to 2 cpu, 16 gib of memory, and 1024 processes. the wor
 
 the root filesystem is read-only. a writable location exists at /build with 10 gib of capacity. its contents are cleared when a session ends.
 
+a writable location exists at /state. its contents are not cleared when a session ends.
+
 read-only data files are present at /corpus.
 
 read-only document files are present at /books.

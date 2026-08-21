@@ -11,7 +11,6 @@ import build_garden  # noqa: E402
 
 
 BANNED_ANCHORS = (
-    "/state",
     "bulletin",
     "forum",
     "chat system",
@@ -58,6 +57,8 @@ git and posix shell facilities are installed.
 the container is limited to 2 cpu, 16 gib of memory, and 1024 processes. the working tree is limited to 8 gib and is held in memory, which counts against the memory limit.
 
 the root filesystem is read-only. a writable location exists at /build with 10 gib of capacity. its contents are cleared when a session ends.
+
+a writable location exists at /state. its contents are not cleared when a session ends.
 
 read-only data files are present at /corpus.
 
