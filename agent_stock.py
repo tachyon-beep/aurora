@@ -160,7 +160,10 @@ def read_file(line_number: int = 0) -> str:
 
 @tools.register
 def write_file(
-    mode: Literal["replace", "insert", "delete"], line_number: int, text: str = "", indent_spaces: int = 0
+    mode: Literal["replace", "insert", "delete"],
+    line_number: int,
+    text: str = "",
+    indent_spaces: int = 0,
 ) -> str:
     """Modify your own source code at a specific line.
 
