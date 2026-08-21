@@ -429,6 +429,19 @@ def test_wikipedia_extract_reads_summary():
     assert diode._wikipedia_extract("not json") == "could not parse response"
 
 
+def test_weather_lines_omit_the_timestamp_format_descriptor():
+    body = json.dumps(
+        {
+            "current": {"time": "2026-08-21T02:30", "interval": 900, "temperature_2m": 18.1},
+            "current_units": {"time": "iso8601", "interval": "seconds", "temperature_2m": "°C"},
+        }
+    )
+    text = diode._weather_lines(body)
+    assert "time: 2026-08-21T02:30" in text
+    assert "iso8601" not in text
+    assert "temperature_2m: 18.1°C" in text
+
+
 def test_weather_lines_reads_current():
     body = json.dumps(
         {
@@ -1821,6 +1834,13 @@ def test_handle_solarwind_reports_key_value_lines(monkeypatch):
     assert "WindSpeed: 389.2" in text
     assert "TimeStamp: 2026-08-15 03:00:00" in text
     assert len(hist) == 1 and len(calls) == 1
+
+
+def test_solarwind_lines_read_the_summary_array():
+    body = json.dumps([{"proton_speed": 499, "time_tag": "2026-08-21T01:16:00Z"}])
+    text = diode._solarwind_lines(body)
+    assert "proton_speed: 499" in text
+    assert "time_tag: 2026-08-21T01:16:00Z" in text
 
 
 def test_solarwind_lines_handle_malformed_bodies():

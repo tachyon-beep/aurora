@@ -768,7 +768,12 @@ def _wikipedia_extract(body):
 
 
 def _weather_lines(body):
-    """Return current-conditions lines from an open-meteo response."""
+    """Return current-conditions lines from an open-meteo response.
+
+    A unit that names the value's format rather than its magnitude is not
+    appended: the timestamp carries the unit iso8601, which would otherwise
+    be concatenated onto the time itself.
+    """
     try:
         data = json.loads(body)
     except ValueError:
@@ -779,7 +784,10 @@ def _weather_lines(body):
     units = data.get("current_units") or {}
     lines = []
     for key, value in current.items():
-        lines.append(f"{key}: {value}{units.get(key, '')}")
+        unit = units.get(key, "")
+        if unit == "iso8601":
+            unit = ""
+        lines.append(f"{key}: {value}{unit}")
     return "\n".join(lines)
 
 
@@ -815,11 +823,17 @@ def _quake_lines(body):
 
 
 def _solarwind_lines(body):
-    """Return key: value lines from a solar wind summary response."""
+    """Return key: value lines from a solar wind summary response.
+
+    The summary endpoint carries the current reading as the single element of
+    an array; a bare object is read as well.
+    """
     try:
         data = json.loads(body)
     except ValueError:
         return "could not parse response"
+    if isinstance(data, list):
+        data = data[0] if data else None
     if not isinstance(data, dict) or not data:
         return "(no current conditions found)"
     return "\n".join(f"{key}: {value}" for key, value in data.items())
