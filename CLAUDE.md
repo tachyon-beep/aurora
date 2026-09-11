@@ -64,19 +64,27 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      agents run at once; `scripts/build_compose.py` generates a `docker-compose.override.yml`
      giving each further host its own recorder, stage, viewer, transcripts, socket, console,
      telemetry and stage-state volumes, and its viewer a network of its own so host 1's viewer
-     stays the sole occupant of the compose default network, and extends the agent service with that host's mounts and a `/workN`
-     tree. The guarantee closing this: **adding hosts adds no channel out of the container.** The
-     agent container still has `network_mode: none`; each host's recorder still holds the only
-     credential and still exposes exactly one route on its own socket; each `/llm/consoleN` is
-     still agent-written and recorder-validated against the same closed vocabulary under the same
-     operator-side ceilings. What hosts gain is access to *each other* — shared `/state`,
+     stays the sole occupant of the compose default network, and extends the agent service with
+     that host's mounts and a `/workN` tree. The guarantee closing this: **adding hosts adds no
+     channel out of the container.** The agent container still has `network_mode: none`; each
+     host's recorder still holds the only credential and still exposes exactly one route on its
+     own socket; each `/llm/consoleN` is still agent-written and recorder-validated against the
+     same closed vocabulary under the same operator-side ceilings. Each further host's recorder is
+     given `AGENT_CONSOLE_FILE`, its host's console path *as that host's agent reaches it*, because
+     the protocol description the recorder publishes into the socket directory is read from the
+     agent's side of the mount — named at the recorder's own path it would tell every further host
+     to write host 1's console. What hosts gain is access to *each other* — shared `/state`,
      `/diode`, `/pump`, `/video`, `/build`, one PID namespace, and each other's working trees —
-     which is inside the boundary rather than across it. `DIODE_HOURLY_MAX`, `SPEECH_HOURLY_MAX`
-     and `PUMP_MAX_ENTRIES` bind the hosts together rather than each one, because one diode and
-     one pump serve the whole container. The stream quotas go the other way: they are per-recorder
-     process, so N recorders sharing one `OPENROUTER_API_KEY` hold N separate pools and the
-     aggregate declared-stream ceiling is N x `STREAM_TOKEN_GLOBAL_HOURLY_MAX`, not one. Read the
-     shared-pool sentence above with that multiplier in mind when setting a host count.
+     which is inside the boundary rather than across it. `/build` stays **one shared development
+     environment** at every host count (operator ruling, 2026-09-11): deconflicting it is the
+     hosts' own responsibility, and scoping `BUILD_DIR` per host would leave nothing clearing
+     `/build` itself, falsifying `runtime.md`'s sentence that its contents are cleared when a
+     session ends. `DIODE_HOURLY_MAX`, `SPEECH_HOURLY_MAX` and `PUMP_MAX_ENTRIES` bind the hosts
+     together rather than each one, because one diode and one pump serve the whole container. The
+     stream quotas go the other way: they are per-recorder process, so N recorders sharing one
+     `OPENROUTER_API_KEY` hold N separate pools and the aggregate declared-stream ceiling is
+     N x `STREAM_TOKEN_GLOBAL_HOURLY_MAX`, not one. Read the shared-pool sentence above with that
+     multiplier in mind when setting a host count.
      Sibling visibility is **deliberate and load-bearing**, not an oversight: `/workN` trees,
      sibling processes, `/telemetryN` mirrors, and the `HOSTn_*` variables in the container
      environment are what let a host attribute a change in shared space to another agent instead
@@ -201,7 +209,11 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      stage never mounts `/state`.
      The stage also mounts one writable volume of its own, `stage_state` at `/stage-state`,
      where it persists its generated prose (per-life digests, desk verdicts, the recap) across
-     restarts. That volume is mounted into the stage and nowhere else — it is no channel to the
+     restarts. With several hosts each stage reads its own transcripts and telemetry but the
+     *shared* `/diode`, so a host's stage renders every host's diode activity as its own, generated
+     prose included. The diode records no per-command host, so closing that needs attribution
+     written at the diode; until then, treat the stage's diode panel as the container's, not one
+     agent's. That volume is mounted into the stage and nowhere else — it is no channel to the
      agent or any other container — and it holds only what the stream page already shows.
      Its console (port 8092) binds host-loopback only, requires `STAGE_CONSOLE_TOKEN` on every
      request, and is never exposed through the tunnel. The stream port (8091) serves no mutating

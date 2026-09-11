@@ -31,7 +31,7 @@ per-host.
 | model socket | `/llm/sock/core.sock` | `/llm/sock2/core.sock`, … |
 | stream console | `/llm/console` | `/llm/console2`, … |
 | telemetry mirror | `/telemetry` | `/telemetry2`, … |
-| build area | `/build` at N=1, `/build/host1` at N>1 | `/build/host2`, … |
+| build area | `/build`, shared | the same `/build` |
 | recorder | `recorder` | `recorder_2`, … |
 | stage / viewer | `stage`, `viewer` | `stage_2`/`viewer_2`, … |
 | volumes | today's names, unsuffixed | `transcripts_2`, `llm_sock_2`, `llm_console_2`, `telemetry_2`, `stage_state_2`, … |
@@ -65,16 +65,16 @@ git `baseline` tag, its own session, its own `reset`, and its own recovery ladde
 store is its own too: `.weft` is seeded into `/opt/agent` at build time and copied into each host's
 tree, so every host finds the operator's entries independently and none can see another's tracker.
 
-Three consequences are deliberate and should not be mistaken for defects:
+Four consequences are deliberate and should not be mistaken for defects:
 
 - **The diode's hourly budget is shared.** `DIODE_HOURLY_MAX` and `SPEECH_HOURLY_MAX` bound the
   container's hosts together, not each one. Hosts compete for fetches and speech.
 - **The pump is shared.** One pump process reads one `/pump/entries.json`. `PUMP_MAX_ENTRIES` is a
   container-wide budget. Any host can schedule a process, and any host can remove another's entry.
 - **`/state` is shared.** Whatever one host writes, another can read, rewrite, or delete.
-
-One consequence is **not** deliberate and is designed out (§7): the build area, where interference
-would be silent data loss rather than contact.
+- **`/build` is one development environment.** Every host builds in the same directory, and any
+  host's incarnation boundary clears it for all of them. Deconflicting it is the hosts' own
+  responsibility. §7 records the ruling and the second reason it is right.
 
 ## 4. Configuration surface
 
@@ -104,7 +104,17 @@ stage console `8092 + 10(n-1)`. Host 2 is therefore 8100/8101/8102.
 `agent_life_transcript.jsonl` per `TRANSCRIPT_DIR`. Two hosts on one recorder would interleave into
 one transcript, and the per-host stage and viewer would have nothing separable to read. Replicating
 the recorder gives each host its own transcript, its own events log, its own stream quotas, and its
-own upstream, with **zero changes to `proxy.py` or `recorder_streams.py`**.
+own upstream, with **no change to `proxy.py`**.
+
+It costs one change to `recorder_streams.py`. The recorder publishes the socket directory's protocol
+description into a volume the *agent* reads, and the two reach that host's console by different
+paths: `recorder_n` mounts it at `/llm/console`, while the agent mounts host 1's console there and
+this host's at `/llm/consoleN`. The description named `/llm/console/console.json` as a literal, so
+at `AURORA_HOSTS > 1` it told every host past the first to declare its streams in host 1's console
+— a falsehood about the reading host's own interface, on a surface invariant 3 places inside
+invariant 2, and the only surface that explains how to declare a stream at all. `AGENT_CONSOLE_FILE`
+now carries the agent-side path, `readme_text()` renders it, and the generator gives `recorder_n`
+that host's value (§5), so the sentence names the console the reading host actually writes.
 
 ## 5. Generation mechanism
 
@@ -129,7 +139,10 @@ patches the `agent` service with:
 - environment `AURORA_HOSTS` and the `HOSTn_*` placeholders the entrypoint reads
 - `build.args` carrying `AURORA_HOSTS` (§6)
 
-`recorder_n` joins `egress`; `stage_n` joins `stream` so the tunnel can be aimed at any host.
+`recorder_n` joins `egress` and carries `AGENT_CONSOLE_FILE: /llm/consoleN/console.json`, the
+console path as its own host's agent reaches it (§4). `stage_n` joins `stream` so the tunnel can be
+aimed at any host. `viewer_n` joins a network of its own: a published port needs a network, and the
+compose default network stays host 1's viewer's alone.
 `stage_n` mounts `transcripts_n:ro`, `telemetry_n:ro`, the shared `diode:ro`, the shared
 `./volumes/sense:ro`, and its own `stage_state_n`.
 
@@ -155,42 +168,72 @@ At `AURORA_HOSTS=1` no extra directory exists, so the agent's world is unchanged
 carry.
 
 Two alternatives were considered and rejected: a fixed maximum baked into the image (leaves phantom
-directories at N=1, which is a hint without a fact behind it), and per-host subdirectories inside
-the existing `llm_console` volume (needs `recorder_streams.CONSOLE_FILE` made configurable, trading
-an image change for a recorder change with no gain).
+directories at N=1, which is a hint without a fact behind it), and per-host files inside the
+existing `llm_console` volume. `CONSOLE_FILE` already reads `LLM_CONSOLE_FILE`, so the second costs
+a compose variable rather than a code change; what it costs instead is the mount, since one console
+volume holding every host's file is mounted into every recorder rather than each recorder seeing
+only its own.
 
 ## 7. Container internals: entrypoint and supervision
 
 `entrypoint.sh` keeps its current sequence and wraps hosts 2..N around it. In outline:
 
-1. Wipe `/build` as today.
-2. Seed each host's console when absent — `/llm/console/console.json`, then
-   `/llm/consoleN/console.json` for each further host, from the same
-   `llm_console_seed.json`.
+1. Wipe `/build` as today, restoring modes first and tolerating failure.
+2. Seed host 1's console when absent, from `llm_console_seed.json`.
 3. Start the single shared pump exactly as today.
-4. For each host *n* ≥ 2: create `/workN` and `/build/hostN`, copy `/opt/agent/.` into `/workN`, and
-   background a supervisor loop.
-5. When `AURORA_HOSTS > 1`, export host 1's own build scoping, described under **The build area** below, before the final step.
-6. `cd /work` and `exec python watchdog.py`, unchanged.
+4. For each host *n* ≥ 2: seed `/llm/consoleN/console.json` when absent from the same file, create
+   `/workN`, copy `/opt/agent/.` into it, read that host's `HOSTn_*` values, and background a
+   supervisor loop.
+5. Copy `/opt/agent/.` into `/work`, `cd /work`, and `exec python watchdog.py`, unchanged.
 
 Each host-2..N loop follows the repo's own pump pattern — `( ... while true; do ...; done ) &` — and
 exports that host's environment inside the subshell: `LLM_SOCKET_PATH=/llm/sockN/core.sock`,
-`TELEMETRY_DIR=/telemetryN`, `BUILD_DIR=/build/hostN`, the cargo and cache variables scoped to that
-build directory, and `LLM_MODEL`, `CONTEXT_WINDOW_TOKENS`, `REASONING_EFFORT` read from the
-`HOSTn_*` container variables by `eval` indirection. `chassis.py` already reads all of these from
-the environment, so **no change to `chassis.py`, `agent.py`, `agent_stock.py`, or `watchdog.py` is
-required.** The `agent.py`/`agent_stock.py` byte-identity invariant is untouched.
+`TELEMETRY_DIR=/telemetryN`, and `LLM_MODEL`, `CONTEXT_WINDOW_TOKENS`,
+`CONTEXT_WINDOW_EVICTION_TOKENS`, `REASONING_EFFORT` read from the `HOSTn_*` container variables by
+`eval` indirection. `chassis.py` already reads all of these from the environment, so **no change to
+`chassis.py`, `agent.py`, `agent_stock.py`, or `watchdog.py` is required.** The
+`agent.py`/`agent_stock.py` byte-identity invariant is untouched.
 
 At `AURORA_HOSTS=1` the loop body never executes and the script's behaviour is what it is today.
 
-**The build area.** `clear_build_dir` removes the contents of `BUILD_DIR` at every incarnation
-boundary. Left shared, host 1 finishing a life would silently destroy host 2's half-finished cargo
-build — interference that is data loss rather than contact, and the one case being designed out.
-When `AURORA_HOSTS > 1`, each host gets `/build/hostN` with `CARGO_HOME`, `CARGO_TARGET_DIR`, and
-`XDG_CACHE_HOME` scoped to it; host 1 included. At N=1 nothing changes and `/build` stays flat, so
-the regression anchor holds. Nothing durable lives in `/build` — it is wiped at container start and
-at every incarnation boundary — so moving host 1's path when a sibling appears costs the agent
-nothing it could have relied on.
+**The restore step tolerates failure.** When a host's watchdog exits, the supervisor empties
+`/workN` and copies `/opt/agent/.` back into it — the further host's equivalent of the container
+replacement tier (§8). The loop body inherits `set -e` from the top of the file, so an unguarded
+non-zero exit there ends the subshell, and nothing restarts it: that host would be gone for the
+life of the container, with no tombstone and no log line. The three restore steps therefore restore
+modes first and tolerate failure individually — `chmod -R u+rwX`, then the wipe, then the copy, each
+`|| true`. A directory left without traversal bits, by that host or by a sibling (hosts share each
+other's trees by design), makes one iteration incomplete rather than ending the host. The wipe
+empties the tree rather than removing it, because `/workN` is a tmpfs mountpoint and `rm -rf` on it
+exits 1. The `cd` into the tree is not guarded, so a mountpoint whose own mode is stripped between
+one iteration's `chmod` and the next iteration's `cd` still ends the loop; that window is the
+residual case, and it is narrower than the class the guards close.
+
+**The build area.** Operator ruling, 2026-09-11: **`/build` is one shared development environment**
+for every host, at every host count. An earlier draft of this design scoped it per host —
+`/build/hostN` with `CARGO_HOME`, `CARGO_TARGET_DIR`, and `XDG_CACHE_HOME` beneath it — reasoning
+that `clear_build_dir` empties `BUILD_DIR` at every incarnation boundary, so one host finishing a
+life would destroy a sibling's half-finished cargo build. That reasoning is reversed. A shared
+development environment is the desirable arrangement: deconflicting it is the agents' own
+responsibility, and the internal pressure that creates is intended — the same kind of contact as a
+shared `/state` or a shared `/pump`, not a defect to design out.
+
+The second reason the ruling is right is an accuracy one. `runtime.md` states in the garden that
+`/build`'s contents are cleared when a session ends. That sentence holds only while `BUILD_DIR` is
+`/build` itself: with each host clearing `/build/hostN`, nothing would ever clear `/build`'s top
+level except a container restart, and anything the agent wrote at the one path the garden names
+would outlive every `done`. That is a falsehood on an agent-readable surface, which invariant 2 does
+not permit, and it collapses the deliberate contrast invariant 6 draws between the `/build` and
+`/state` sentences.
+
+So `entrypoint.sh` sets no `BUILD_DIR`, `CARGO_HOME`, `CARGO_TARGET_DIR`, or `XDG_CACHE_HOME` for
+any host. Every host inherits the image's values, each host's watchdog clears `/build` at its own
+archive-and-reset boundary — `clear_build_dir` is reached only from that branch, on a `done` or an
+isolated exit 43, never on a recovery tier — and `/build` is flat at every N, so the regression holds
+without a special case, and `scripts/build_garden.py` and the byte-for-byte garden test need no
+change. Two findings of the same date's audit — that `runtime.md`'s `/build` lifecycle sentence was
+false at `AURORA_HOSTS > 1`, and that nothing ever cleared the top level of `/build` — are closed by
+this ruling rather than left open.
 
 ## 8. The recovery ladder under multiple hosts
 
@@ -200,7 +243,7 @@ reset. Two asymmetries follow from host 1 being PID 1, and are stated rather tha
 - **Host 1's watchdog exiting restarts the container**, which kills every other host mid-incarnation.
   Hosts 2..N exiting restart only themselves.
 - **Container replacement is host 1's tier alone.** For hosts 2..N the supervisor loop provides the
-  equivalent: on watchdog exit it removes `/workN` and re-copies `/opt/agent/.` before restarting,
+  equivalent: on watchdog exit it empties `/workN` and re-copies `/opt/agent/.` before restarting,
   which is what a replaced container would produce.
 
 Making the arrangement symmetric would mean host 1 no longer being `exec`'d, which breaks both the
@@ -286,8 +329,9 @@ invariant 6. A garden sentence would be a pointer where a fact already exists, a
 the point.
 
 `runtime.md`'s statement of the container's limits stays factually correct because §11 leaves those
-limits alone, so `scripts/build_garden.py` needs no change and the byte-for-byte garden test keeps
-passing.
+limits alone, and its statement of `/build`'s lifecycle stays correct because §7 leaves `/build`
+shared and flat. So `scripts/build_garden.py` needs no change and the byte-for-byte garden test
+keeps passing.
 
 ## 11. Resources — unchanged, and deferred
 
@@ -314,19 +358,23 @@ New:
 
 Modified:
 
-- `entrypoint.sh` — console seeding per host, per-host trees and supervisor loops, host-1 build
-  scoping at N>1.
+- `entrypoint.sh` — console seeding per host, per-host trees, and a supervisor loop per further
+  host whose restore step tolerates failure.
+- `recorder_streams.py` — `AGENT_CONSOLE_FILE` and a `readme_text()` renderer, so the socket
+  directory's protocol description names the console as the reading host's agent reaches it (§4).
 - `Dockerfile` — `ARG AURORA_HOSTS`, per-host mountpoints.
 - `scripts/prepare_host.sh` — run the generator.
-- `scripts/verify_container.sh` — pin `COMPOSE_FILE`.
+- `scripts/verify_container.sh` — pin `COMPOSE_FILE`, and pass the operator's host count
+  through as a build argument so verification cannot retag the shared image without their
+  per-host mountpoints.
 - `.env.example` — `AURORA_HOSTS` and the `HOSTn_*` surface, documented in the file's existing voice.
 - `.gitignore` — the generated override.
 - `CLAUDE.md` — §9.
 - `tests/test_startup.py` — the entrypoint pins that move.
 
 Unchanged, and deliberately so: `docker-compose.yml`, `agent.py`, `agent_stock.py`, `chassis.py`,
-`watchdog.py`, `proxy.py`, `recorder_streams.py`, `pump.py`, `diode.py`, `video.py`, `sense.py`,
-`stage/`, `scripts/build_garden.py`, `garden_export/`.
+`watchdog.py`, `proxy.py`, `pump.py`, `diode.py`, `video.py`, `sense.py`, `stage/`,
+`scripts/build_garden.py`, `garden_export/`.
 
 ## 13. Testing
 
@@ -347,11 +395,15 @@ Alongside it:
 - An assertion that the generated `agent` patch adds mounts and tmpfs entries and never replaces the
   service's existing ones.
 - Entrypoint tests extending `tests/test_startup.py`: the pump still starts before the handoff, the
-  watchdog is still what the entrypoint execs, the host loop is absent at N=1, and each host's
-  console is seeded only when absent.
+  watchdog is still what the entrypoint execs, the host loop is absent at N=1, each host's console
+  is seeded only when absent, the supervisor is backgrounded, its restore step restores modes and
+  tolerates failure at every one of its three steps, and the script scopes no build directory.
 - A containment test that the agent service gains no network and no credential-bearing variable at
   any N.
-- `scripts/verify_container.sh` continues to pass unchanged in behaviour, now explicitly at N=1.
+- `scripts/verify_container.sh` still verifies a single-host stack, now explicitly so. It reads the
+operator's host count and passes it as a build argument: pinning `COMPOSE_FILE` alone left it
+rebuilding the shared `aurora-harness` tag at the default of one host, which stripped a
+multi-host operator's per-host mountpoints out of their own image.
 
 Manual check before declaring done: `AURORA_HOSTS=2` with two different models, both hosts reaching
 their own recorder, two stages on 8091 and 8101 showing separate lineages, and each host able to
@@ -362,6 +414,16 @@ read the other's `/work` tree.
 - Per-host and N-scaled resource caps, with the `build_garden.py` change they require (§11).
 - A combined stage rendering every host on one page. Today each host gets its own stage; the rail,
   digests, and desk verdicts all assume one lineage, so a multiplexed view is its own spec.
+- Per-command host attribution in the diode, and the stage reading it. `/diode` is shared while each
+  host has its own stage, and a diode output file records no author, so every host's stage renders
+  every host's diode activity as its own agent's: in the diode panel, in the operation counts it
+  classifies against that host's own lives, and in the generated prose on the outward-facing page.
+  This is the misattribution §10 exists to prevent, pointed outward at a viewer rather than inward
+  at the agent — the agent has liveness, trees, models, and mirrors to tell a sibling's work from
+  its own past, and a reader of the stream page has none of them. No stage change can separate what
+  arrives unlabelled; closing it means the diode stamping the writing host into each output file,
+  which is a change to `diode.py` and its command vocabulary and a decision of its own. Recorded as
+  open, not closed.
 - Any deliberate agent-to-agent channel beyond the shared container — a commons, a message queue, a
   shared notebook. Hosts already share `/state`, `/diode`, and `/pump`, which is contact enough to
   observe before designing more.

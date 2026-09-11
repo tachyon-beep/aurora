@@ -41,16 +41,17 @@ whose message does not describe it.
 - `tests/test_multi_host.py` — generator unit tests and the N=1 anchor.
 
 **Modified:**
-- `entrypoint.sh` — per-host console seeding, working trees, supervisor loops, host-1 build scoping.
+- `entrypoint.sh` — per-host console seeding, working trees, and a supervisor loop per further host whose restore step tolerates failure.
 - `Dockerfile` — `ARG AURORA_HOSTS`, per-host volume mountpoints.
 - `scripts/prepare_host.sh` — run the generator.
 - `scripts/verify_container.sh` — pin `COMPOSE_FILE` to single-host.
 - `.gitignore` — the generated override.
 - `.env.example` — `AURORA_HOSTS` and the `HOSTn_*` surface.
 - `CLAUDE.md` — invariant 3 guarantee, telemetry and recorder sentences.
+- `recorder_streams.py` — `AGENT_CONSOLE_FILE` and a `readme_text()` renderer, so the socket directory's protocol description names each host's own console rather than host 1's (Task 2).
 - `tests/test_startup.py` — entrypoint assertions that move.
 
-**Explicitly untouched:** `docker-compose.yml`, `agent.py`, `agent_stock.py`, `chassis.py`, `watchdog.py`, `proxy.py`, `recorder_streams.py`, `pump.py`, `diode.py`, `video.py`, `sense.py`, `stage/`, `scripts/build_garden.py`, `garden_export/`.
+**Explicitly untouched:** `docker-compose.yml`, `agent.py`, `agent_stock.py`, `chassis.py`, `watchdog.py`, `proxy.py`, `pump.py`, `diode.py`, `video.py`, `sense.py`, `stage/`, `scripts/build_garden.py`, `garden_export/`.
 
 ---
 
@@ -337,10 +338,11 @@ git commit -m "Add the compose override generator at a single host"
 
 **Files:**
 - Modify: `scripts/build_compose.py`
+- Modify: `recorder_streams.py`
 - Modify: `tests/test_multi_host.py`
 
 **Interfaces:**
-- Consumes: `build_compose.HEADER`, `build_compose.build_text(count)` from Task 1.
+- Consumes: `build_compose.HEADER`, `build_compose.build_text(count)` from Task 1; `recorder_streams.AGENT_CONSOLE_FILE`, which each generated recorder is given.
 - Produces: `build_compose.ports(n: int) -> tuple[int, int, int]` returning `(viewer, stage_stream, stage_console)` host ports; `build_compose.fallback(n: int, name: str, default: str = "") -> str`; `build_compose.port_var(n: int, name: str, default: int) -> str`. `build_text(count)` now emits `recorder_n`, `viewer_n`, `stage_n` and the five per-host volumes for every `n` in `2..count`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -394,6 +396,15 @@ def test_the_second_recorder_carries_its_own_upstream_and_transcripts() -> None:
     assert "- transcripts_2:/transcripts" in text
     assert "- llm_sock_2:/llm/sock" in text
     assert "- llm_console_2:/llm/console:ro" in text
+
+
+def test_each_generated_recorder_is_told_its_own_hosts_console() -> None:
+    # The recorder writes /llm/sock/README.md from this path. Left at the
+    # single-host default it would tell every further host to write its stream
+    # declaration into host 1's console file.
+    text = build_compose.build_text(2)
+
+    assert "AGENT_CONSOLE_FILE: /llm/console2/console.json" in text
 
 
 def test_the_second_stage_reads_its_own_lineage_and_the_shared_diode() -> None:
@@ -485,6 +496,7 @@ def _recorder(n: int) -> str:
       STREAM_MODEL_ALLOW_VISION: {fallback(n, "STREAM_MODEL_ALLOW_VISION")}
       STREAM_UPSTREAM_URL: {fallback(n, "STREAM_UPSTREAM_URL")}
       TRANSCRIPT_DIR: /transcripts
+      AGENT_CONSOLE_FILE: /llm/console{n}/console.json
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -590,10 +602,12 @@ def build_text(count: int) -> str:
 
 Note that `recorder_n`, `viewer_n` and `stage_n` declare `image:` with no `build:`. The base `recorder`, `viewer` and `stage` services build those three images; the per-host copies reuse them, so `docker compose build` still builds each image once.
 
+**Why `AGENT_CONSOLE_FILE` is on each generated recorder.** The recorder publishes the socket directory's protocol description into a volume the *agent* reads, and the two reach the same console by different paths: `recorder_n` mounts it at `/llm/console`, while the agent mounts host 1's console there and this host's at `/llm/consoleN`. The description held `/llm/console/console.json` as a literal, which told every further host to declare its streams in host 1's console. In `recorder_streams.py`, rename `README_TEXT` to `README_TEMPLATE` with a `%CONSOLE%` placeholder, add `AGENT_CONSOLE_FILE = os.environ.get("AGENT_CONSOLE_FILE", "/llm/console/console.json")` and a `readme_text(console_path=None)` renderer that fills it, keep `README_TEXT = readme_text("/llm/console/console.json")` so the existing tests that read the constant still get a rendered single-host text, and have `write_readme` call `readme_text()`. The default is the single-host path, so `AURORA_HOSTS=1` is unchanged.
+
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `.venv/bin/python -m pytest tests/test_multi_host.py -q`
-Expected: PASS, 23 passed
+Expected: PASS, 24 passed
 
 - [ ] **Step 5: Check the generated file parses as compose**
 
@@ -611,7 +625,7 @@ Expected: `parses`. If Docker is unavailable, skip this step and rely on Task 6.
 
 ```bash
 .venv/bin/ruff format . && .venv/bin/ruff check .
-git add scripts/build_compose.py tests/test_multi_host.py
+git add scripts/build_compose.py recorder_streams.py tests/test_multi_host.py
 git commit -m "Generate per-host recorder, stage, viewer and volumes"
 ```
 
@@ -796,7 +810,7 @@ def build_text(count: int) -> str:
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `.venv/bin/python -m pytest tests/test_multi_host.py -q`
-Expected: PASS, 32 passed
+Expected: PASS, 33 passed
 
 - [ ] **Step 5: Confirm the merge keeps host 1's own mounts**
 
@@ -910,7 +924,7 @@ RUN mkdir -p /diode /transcripts /state /telemetry /llm/sock /llm/console /build
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `.venv/bin/python -m pytest tests/test_multi_host.py -q`
-Expected: PASS, 36 passed
+Expected: PASS, 37 passed
 
 - [ ] **Step 5: Prove the argument reaches the image**
 
@@ -938,12 +952,12 @@ git commit -m "Create per-host volume mountpoints in the agent image"
 
 **Interfaces:**
 - Consumes: `AURORA_HOSTS` and the `HOSTn_*` variables placed in the container environment by Task 3; the mountpoints from Task 4.
-- Produces: `/workN` trees, a supervisor loop per further host, and host-1 build scoping at `AURORA_HOSTS > 1`. No Python module interface.
+- Produces: `/workN` trees and a supervisor loop per further host. No Python module interface.
 
 **Background the implementer needs:**
 - `watchdog.py` derives `WORK_DIR` from its own `__file__` and contains no literal `/work`, so a copy running in `/work2` scopes itself, its mirror, and its recovery with no code change.
-- `TELEMETRY_DIR` and `BUILD_DIR` are read from the environment by `watchdog.py`; `LLM_SOCKET_PATH`, `LLM_MODEL`, `CONTEXT_WINDOW_TOKENS`, `CONTEXT_WINDOW_EVICTION_TOKENS` and `REASONING_EFFORT` by `chassis.py`.
-- `entrypoint.sh` runs under `set -eu`. An unguarded non-zero exit inside a loop body ends the loop for the life of the container, which is why `|| true` guards the watchdog call, exactly as it guards the pump today.
+- `TELEMETRY_DIR` is read from the environment by `watchdog.py`; `LLM_SOCKET_PATH`, `LLM_MODEL`, `CONTEXT_WINDOW_TOKENS`, `CONTEXT_WINDOW_EVICTION_TOKENS` and `REASONING_EFFORT` by `chassis.py`. `BUILD_DIR` is environment-read too, but no host sets it: `/build` is one shared development environment (spec §7).
+- `entrypoint.sh` runs under `set -eu`. An unguarded non-zero exit inside a loop body ends the loop for the life of the container, which is why `|| true` guards the watchdog call, exactly as it guards the pump today — and why every step of the restore that follows it is guarded the same way.
 - Two existing tests constrain the file: the last non-blank line must be `exec python watchdog.py`, and there must be exactly one line starting with `exec `.
 
 - [ ] **Step 1: Write the failing tests**
@@ -964,7 +978,6 @@ def test_every_further_host_gets_its_own_tree_socket_and_telemetry() -> None:
     assert 'cp -r /opt/agent/. "/work$n/"' in script
     assert 'LLM_SOCKET_PATH="/llm/sock$n/core.sock"' in script
     assert 'TELEMETRY_DIR="/telemetry$n"' in script
-    assert 'BUILD_DIR="/build/host$n"' in script
 
 
 def test_every_further_host_seeds_its_console_only_when_absent() -> None:
@@ -981,14 +994,31 @@ def test_the_further_host_loops_run_before_the_handoff_to_host_one() -> None:
     )
 
 
-def test_the_build_area_is_scoped_per_host_only_when_a_sibling_exists() -> None:
-    # /build is wiped at every incarnation boundary. Left shared, host 1
-    # finishing a life would destroy a sibling's half-finished build.
+def test_the_build_area_is_one_shared_development_environment() -> None:
+    # Operator ruling, 2026-09-11: /build is shared by every host and
+    # deconflicting it is the hosts' own responsibility, which is the point.
+    # Any host's incarnation boundary clears it for all of them, which also
+    # keeps the garden's statement that /build is cleared when a session ends
+    # true at every host count. Scoping it per host would falsify that.
     script = _read("entrypoint.sh")
 
-    assert 'if [ "$AURORA_HOSTS" -gt 1 ]; then' in script
-    assert "export BUILD_DIR=/build/host1" in script
-    assert "export CARGO_HOME=/build/host1/.cargo" in script
+    assert "/build/host" not in script
+    assert "BUILD_DIR" not in script
+    assert "CARGO_HOME" not in script
+
+
+def test_a_failed_tree_restore_does_not_end_the_host() -> None:
+    # The loop body inherits set -e. An agent (or a sibling, since hosts share
+    # each other's trees) can leave a mode-000 directory behind, which would
+    # make the wipe exit non-zero and end that host for the life of the
+    # container. Modes are restored first and every step tolerates failure, so
+    # a bad iteration retries rather than terminating the host.
+    script = _read("entrypoint.sh")
+    loop = script.split("while true; do", 1)[1]
+
+    assert 'chmod -R u+rwX "/work$n" 2>/dev/null || true' in loop
+    assert 'find "/work$n" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true' in loop
+    assert 'cp -r /opt/agent/. "/work$n/" || true' in loop
 
 
 def test_a_single_host_entrypoint_starts_no_further_loop(tmp_path) -> None:
@@ -1079,7 +1109,7 @@ n=2
 while [ "$n" -le "$AURORA_HOSTS" ]; do
     [ -e "/llm/console$n/console.json" ] \
         || cp /usr/local/share/aurora/llm_console_seed.json "/llm/console$n/console.json"
-    mkdir -p "/work$n" "/build/host$n"
+    mkdir -p "/work$n"
     cp -r /opt/agent/. "/work$n/"
     eval "host_model=\${HOST${n}_LLM_MODEL:-}"
     eval "host_window=\${HOST${n}_CONTEXT_WINDOW_TOKENS:-}"
@@ -1088,10 +1118,6 @@ while [ "$n" -le "$AURORA_HOSTS" ]; do
     (
         export LLM_SOCKET_PATH="/llm/sock$n/core.sock"
         export TELEMETRY_DIR="/telemetry$n"
-        export BUILD_DIR="/build/host$n"
-        export CARGO_HOME="/build/host$n/.cargo"
-        export CARGO_TARGET_DIR="/build/host$n/target"
-        export XDG_CACHE_HOME="/build/host$n/.cache"
         if [ -n "$host_model" ]; then export LLM_MODEL="$host_model"; fi
         if [ -n "$host_window" ]; then export CONTEXT_WINDOW_TOKENS="$host_window"; fi
         if [ -n "$host_eviction" ]; then export CONTEXT_WINDOW_EVICTION_TOKENS="$host_eviction"; fi
@@ -1100,26 +1126,33 @@ while [ "$n" -le "$AURORA_HOSTS" ]; do
             cd "/work$n"
             python watchdog.py || true
             cd /
-            find "/work$n" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-            cp -r /opt/agent/. "/work$n/"
+            chmod -R u+rwX "/work$n" 2>/dev/null || true
+            find "/work$n" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+            cp -r /opt/agent/. "/work$n/" || true
             sleep 5
         done
     ) &
     n=$((n + 1))
 done
-if [ "$AURORA_HOSTS" -gt 1 ]; then
-    mkdir -p /build/host1
-    export BUILD_DIR=/build/host1
-    export CARGO_HOME=/build/host1/.cargo
-    export CARGO_TARGET_DIR=/build/host1/target
-    export XDG_CACHE_HOME=/build/host1/.cache
-fi
 cp -r /opt/agent/. /work/
 cd /work
 exec python watchdog.py
 ```
 
 An empty `HOSTn_*` value leaves the container's own variable in place rather than overwriting it with an empty string — `chassis.py` calls `int()` on `CONTEXT_WINDOW_TOKENS`, which would raise on `""`.
+
+**Why every step of the restore is guarded.** The loop body inherits `set -e`. The wipe and the
+copy that follow the watchdog can fail for reasons ordinary agent behaviour produces — a directory
+left without traversal bits by that host or a sibling, which `rm` never chmods its way into, or a
+tmpfs with no space left because a background process still holds an unlinked file open. Unguarded,
+any of those ends the subshell, and nothing restarts it: the host is gone for the life of the
+container, silently, with its recorder, stage and viewer still serving a frozen lineage. So modes
+are restored first and each of the three steps tolerates failure, the treatment `/build` already
+gets at the top of the file and `watchdog.py::_force_rmtree` gives a working tree in Python. An
+incomplete restore degrades the next incarnation; a dead loop cannot be recovered from inside the
+container. Measured, not reasoned: run under `sh` with each iteration leaving a mode-000 directory
+behind, the guarded loop body keeps restoring the seed until it is killed, and the unguarded one
+ends after exactly one pass.
 
 **Why the tree is emptied and not removed.** `/workN` is a tmpfs *mountpoint*. `rm -rf "/work$n"`
 deletes its contents and then fails to `rmdir` the mountpoint itself with `EBUSY`, exiting 1. The
@@ -1145,19 +1178,24 @@ Expected: `syntax ok`
 The failure this guards against is silent, so check it against a real tmpfs rather than a plain
 directory. Skip if Docker is unavailable.
 
+Run it as uid 1000, the uid the agent container runs as, not as root. Root ignores the mode-000
+directory the loop body plants, so a root run reports success whether or not the guard is present:
+measured at 8 iterations as root against 1 as uid 1000 with the guard removed.
+
 ```bash
-docker run --rm --tmpfs /work2:size=8m python:3.13-slim sh -c '
+docker run --rm -u 1000 --tmpfs /work2:size=8m,uid=1000 python:3.13-slim sh -c '
 set -eu
-mkdir -p /opt/seed && echo seed > /opt/seed/agent.py && mkdir -p /opt/seed/.git
-cp -r /opt/seed/. /work2/
+mkdir -p /tmp/seed && echo seed > /tmp/seed/agent.py && mkdir -p /tmp/seed/.git
+cp -r /tmp/seed/. /work2/
 (
     while true; do
         cd /work2
         cat agent.py >> /tmp/seen
-        sh -c "echo edited > agent.py; exit 1" || true
+        sh -c "echo edited > agent.py; mkdir -p locked/inner; chmod 000 locked; exit 1" || true
         cd /
-        find /work2 -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-        cp -r /opt/seed/. /work2/
+        chmod -R u+rwX /work2 2>/dev/null || true
+        find /work2 -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+        cp -r /tmp/seed/. /work2/ || true
         sleep 0.05
     done
 ) &
@@ -1170,7 +1208,8 @@ echo "restored: $(ls -A /work2 | tr "\n" " ")"
 ```
 
 Expected: iterations well above 1, `distinct: seed` only, and `.git` among the restored entries.
-One iteration means the loop died on the mountpoint — the `rm -rf` form is back.
+One iteration means the loop died — either on the mountpoint, because the `rm -rf` form is back, or
+on the mode-000 directory each iteration leaves behind, because a guard is missing.
 
 - [ ] **Step 6: Run the whole suite**
 
@@ -1350,20 +1389,29 @@ Under **invariant 3**, after the existing agent-network bullet, add a new bullet
 ```markdown
    - **Several hosts may share the one agent container.** `AURORA_HOSTS` in `.env` sets how many
      agents run at once; `scripts/build_compose.py` generates a `docker-compose.override.yml`
-     giving each further host its own recorder, stage, viewer, transcripts, socket, console and
-     telemetry volumes, and extends the agent service with that host's mounts and a `/workN`
-     tree. The guarantee closing this: **adding hosts adds no channel out of the container.** The
-     agent container still has `network_mode: none`; each host's recorder still holds the only
-     credential and still exposes exactly one route on its own socket; each `/llm/consoleN` is
-     still agent-written and recorder-validated against the same closed vocabulary under the same
-     operator-side ceilings. What hosts gain is access to *each other* — shared `/state`,
+     giving each further host its own recorder, stage, viewer, transcripts, socket, console,
+     telemetry and stage-state volumes, and its viewer a network of its own so host 1's viewer
+     stays the sole occupant of the compose default network, and extends the agent service with
+     that host's mounts and a `/workN` tree. The guarantee closing this: **adding hosts adds no
+     channel out of the container.** The agent container still has `network_mode: none`; each
+     host's recorder still holds the only credential and still exposes exactly one route on its
+     own socket; each `/llm/consoleN` is still agent-written and recorder-validated against the
+     same closed vocabulary under the same operator-side ceilings. Each further host's recorder is
+     given `AGENT_CONSOLE_FILE`, its host's console path *as that host's agent reaches it*, because
+     the protocol description the recorder publishes into the socket directory is read from the
+     agent's side of the mount — named at the recorder's own path it would tell every further host
+     to write host 1's console. What hosts gain is access to *each other* — shared `/state`,
      `/diode`, `/pump`, `/video`, `/build`, one PID namespace, and each other's working trees —
-     which is inside the boundary rather than across it. `DIODE_HOURLY_MAX`, `SPEECH_HOURLY_MAX`
-     and `PUMP_MAX_ENTRIES` bind the hosts together rather than each one, because one diode and
-     one pump serve the whole container. The stream quotas go the other way: they are per-recorder
-     process, so N recorders sharing one `OPENROUTER_API_KEY` hold N separate pools and the
-     aggregate declared-stream ceiling is N x `STREAM_TOKEN_GLOBAL_HOURLY_MAX`, not one. Read the
-     shared-pool sentence above with that multiplier in mind when setting a host count.
+     which is inside the boundary rather than across it. `/build` stays **one shared development
+     environment** at every host count (operator ruling, 2026-09-11): deconflicting it is the
+     hosts' own responsibility, and scoping `BUILD_DIR` per host would leave nothing clearing
+     `/build` itself, falsifying `runtime.md`'s sentence that its contents are cleared when a
+     session ends. `DIODE_HOURLY_MAX`, `SPEECH_HOURLY_MAX` and `PUMP_MAX_ENTRIES` bind the hosts
+     together rather than each one, because one diode and one pump serve the whole container. The
+     stream quotas go the other way: they are per-recorder process, so N recorders sharing one
+     `OPENROUTER_API_KEY` hold N separate pools and the aggregate declared-stream ceiling is
+     N x `STREAM_TOKEN_GLOBAL_HOURLY_MAX`, not one. Read the shared-pool sentence above with that
+     multiplier in mind when setting a host count.
      Sibling visibility is **deliberate and load-bearing**, not an oversight: `/workN` trees,
      sibling processes, `/telemetryN` mirrors, and the `HOSTn_*` variables in the container
      environment are what let a host attribute a change in shared space to another agent instead
