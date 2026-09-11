@@ -86,6 +86,9 @@ def _recorder(n: int) -> str:
       AGENT_CONSOLE_FILE: /llm/console{n}/console.json
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
     volumes:
       - transcripts_{n}:/transcripts
       - llm_sock_{n}:/llm/sock

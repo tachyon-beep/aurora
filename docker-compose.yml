@@ -44,6 +44,16 @@ services:
       TRANSCRIPT_DIR: /transcripts
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # The recorder opens a fresh connection per forwarded request, so it
+    # resolves the upstream host every time. Docker's embedded resolver is one
+    # lightweight UDP service per network and drops queries under that rate
+    # once several recorders share a network, which surfaces as
+    # "Temporary failure in name resolution" and costs the agent a turn. The
+    # recorder needs no service discovery - it reaches one upstream and binds a
+    # unix socket - so it resolves directly instead.
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
     volumes:
       - transcripts:/transcripts
       - llm_sock:/llm/sock
