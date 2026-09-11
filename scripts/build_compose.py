@@ -79,6 +79,8 @@ def _recorder(n: int) -> str:
       STREAM_REASONING_ALLOWANCE: {fallback(n, "STREAM_REASONING_ALLOWANCE")}
       STREAM_MODEL_ALLOW_TEXT: {fallback(n, "STREAM_MODEL_ALLOW_TEXT")}
       STREAM_MODEL_ALLOW_VISION: {fallback(n, "STREAM_MODEL_ALLOW_VISION")}
+      STREAM_BASE_URL: {fallback(n, "STREAM_BASE_URL")}
+      STREAM_API_KEY: {fallback(n, "STREAM_API_KEY")}
       STREAM_UPSTREAM_URL: {fallback(n, "STREAM_UPSTREAM_URL")}
       TRANSCRIPT_DIR: /transcripts
       AGENT_CONSOLE_FILE: /llm/console{n}/console.json

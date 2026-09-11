@@ -161,13 +161,18 @@ def _split_models(name):
 
 
 def stream_credential_present():
-    """True when the recorder holds the key its stream upstream requires.
+    """True when the recorder can serve declared streams at all.
 
-    Declared streams forward to a fixed upstream with its own key, separate
-    from core.sock's configured upstream. Without that key no stream can be
-    served, so declarations are rejected and the permitted-model list is
-    empty rather than published as usable.
+    Declared streams forward to their own upstream, separate from core.sock's.
+    With STREAM_BASE_URL set that upstream is explicit and its key may legitimately
+    be empty, exactly as a no-auth local server is allowed for core.sock.
+    Otherwise the upstream is OpenRouter and its key is required: without it no
+    stream can be served, so declarations are rejected and the permitted-model
+    list is published empty rather than as usable, leaving no socket whose
+    requests could only relay authentication failures.
     """
+    if os.environ.get("STREAM_BASE_URL", "").strip():
+        return True
     return bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
 
 

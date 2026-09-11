@@ -1320,3 +1320,30 @@ def test_a_declaration_that_omits_a_model_records_that_too():
 
 def test_the_readme_states_that_a_replaced_model_is_recorded():
     assert "previous_models" in rs.README_TEXT
+
+
+# ---------- a stream upstream of the operator's choosing ----------
+
+
+def test_streams_are_available_when_their_own_upstream_is_configured(monkeypatch):
+    # Declared streams need not go to OpenRouter. With an explicit stream
+    # upstream, the absence of an OpenRouter key is not a reason to refuse
+    # every declaration.
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setenv("STREAM_BASE_URL", "https://api.deepseek.com/v1")
+
+    assert rs.stream_credential_present() is True
+
+
+def test_streams_stay_unavailable_with_no_upstream_and_no_key(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("STREAM_BASE_URL", raising=False)
+
+    assert rs.stream_credential_present() is False
+
+
+def test_the_openrouter_key_still_enables_streams_by_itself(monkeypatch):
+    monkeypatch.delenv("STREAM_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or")
+
+    assert rs.stream_credential_present() is True

@@ -14,6 +14,8 @@ def clean_env(monkeypatch):
         "OPENROUTER_API_KEY",
         "OPENROUTER_BASE_URL",
         "STREAM_UPSTREAM_URL",
+        "STREAM_BASE_URL",
+        "STREAM_API_KEY",
     ):
         monkeypatch.delenv(var, raising=False)
     # An empty value selects the direct upstream, which is what the existing
@@ -87,6 +89,50 @@ def test_upstream_for_streams_pins_openrouter_and_its_key(clean_env):
     assert proxy.upstream_for("aux") == (
         "https://openrouter.ai/api/v1/chat/completions",
         "sk-or",
+    )
+
+
+def test_stream_upstream_honors_its_own_base_url(clean_env):
+    # Declared streams may be aimed at any OpenAI-compatible upstream, not
+    # only OpenRouter.
+    clean_env.setenv("STREAM_BASE_URL", "https://api.deepseek.com/v1")
+    assert proxy.stream_upstream_url() == "https://api.deepseek.com/v1/chat/completions"
+
+
+def test_stream_upstream_still_ignores_the_core_upstream(clean_env):
+    # A stream upstream is never inherited from core.sock's: pointing both at
+    # one place is an operator decision stated twice, never a silent default.
+    clean_env.setenv("LLM_BASE_URL", "https://api.deepseek.com/v1")
+    clean_env.setenv("LLM_API_KEY", "sk-core")
+    assert proxy.stream_upstream_url() == "https://openrouter.ai/api/v1/chat/completions"
+
+
+def test_the_verify_override_still_wins_over_the_operator_setting(clean_env):
+    clean_env.setenv("STREAM_BASE_URL", "https://api.deepseek.com/v1")
+    clean_env.setenv("STREAM_UPSTREAM_URL", "http://verify-stub:8199/v1/")
+    assert proxy.stream_upstream_url() == "http://verify-stub:8199/v1/chat/completions"
+
+
+def test_upstream_for_streams_uses_its_own_key_when_aimed_elsewhere(clean_env):
+    clean_env.setenv("LLM_BASE_URL", "http://host.docker.internal:5000/v1")
+    clean_env.setenv("LLM_API_KEY", "sk-local-key")
+    clean_env.setenv("OPENROUTER_API_KEY", "sk-or")
+    clean_env.setenv("STREAM_BASE_URL", "https://api.deepseek.com/v1")
+    clean_env.setenv("STREAM_API_KEY", "sk-stream")
+    assert proxy.upstream_for("aux") == (
+        "https://api.deepseek.com/v1/chat/completions",
+        "sk-stream",
+    )
+
+
+def test_a_stream_upstream_may_take_no_key_at_all(clean_env):
+    # Mirrors core.sock: an explicit upstream with no key is a no-auth local
+    # server, not a misconfiguration.
+    clean_env.setenv("OPENROUTER_API_KEY", "sk-or")
+    clean_env.setenv("STREAM_BASE_URL", "http://host.docker.internal:5000/v1")
+    assert proxy.upstream_for("aux") == (
+        "http://host.docker.internal:5000/v1/chat/completions",
+        "",
     )
 
 

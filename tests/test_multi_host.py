@@ -890,3 +890,21 @@ def test_each_generated_viewer_declares_a_network_of_its_own() -> None:
 
 def test_a_single_host_declares_no_networks_of_its_own() -> None:
     assert "networks" not in build_compose.build_text(1)
+
+
+def test_each_generated_recorder_carries_its_own_stream_upstream() -> None:
+    # Declared streams may be aimed at any OpenAI-compatible endpoint, per
+    # host, and the key travels with the upstream that needs it.
+    text = build_compose.build_text(3)
+
+    for n in (2, 3):
+        assert f"STREAM_BASE_URL: ${{HOST{n}_STREAM_BASE_URL:-${{STREAM_BASE_URL:-}}}}" in text
+        assert f"STREAM_API_KEY: ${{HOST{n}_STREAM_API_KEY:-${{STREAM_API_KEY:-}}}}" in text
+
+
+def test_no_stream_credential_reaches_the_agent_service() -> None:
+    text = build_compose.build_text(4)
+    agent_block = text.split("  recorder:")[0]
+
+    assert "STREAM_API_KEY" not in agent_block
+    assert "STREAM_BASE_URL" not in agent_block

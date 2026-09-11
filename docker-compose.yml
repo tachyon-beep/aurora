@@ -30,6 +30,13 @@ services:
       # core.sock follows LLM_BASE_URL.
       STREAM_MODEL_ALLOW_TEXT: ${STREAM_MODEL_ALLOW_TEXT:-}
       STREAM_MODEL_ALLOW_VISION: ${STREAM_MODEL_ALLOW_VISION:-}
+      # The upstream serving declared streams, and its key. Empty aims them at
+      # OpenRouter with OPENROUTER_API_KEY, which is the default. Set them to
+      # send declared streams to any OpenAI-compatible endpoint instead; the
+      # key may be empty for a no-auth local server. Never inherited from
+      # LLM_BASE_URL: pointing both at one provider is stated twice on purpose.
+      STREAM_BASE_URL: ${STREAM_BASE_URL:-}
+      STREAM_API_KEY: ${STREAM_API_KEY:-}
       # Re-aims the declared streams' upstream; only the verification
       # harness sets this, to point them at its stub. Leave unset in
       # normal operation.

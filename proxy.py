@@ -66,26 +66,44 @@ def upstream_api_key():
 def stream_upstream_url():
     """Return the chat-completions URL serving declared stream sockets.
 
-    Declared streams always forward to OpenRouter, independent of
-    LLM_BASE_URL, which governs only core.sock. STREAM_UPSTREAM_URL
-    overrides the target for the verification harness and tests; leave it
-    unset in normal operation.
+    STREAM_BASE_URL aims declared streams at any OpenAI-compatible endpoint;
+    without it they forward to OpenRouter. Either way the target is never
+    inherited from LLM_BASE_URL, which governs core.sock alone: aiming both at
+    one provider is an operator decision stated twice, never a silent default.
+    STREAM_UPSTREAM_URL overrides both for the verification harness and tests;
+    leave it unset in normal operation.
     """
-    base = os.environ.get("STREAM_UPSTREAM_URL", "").strip()
+    override = os.environ.get("STREAM_UPSTREAM_URL", "").strip()
+    if override:
+        return override.rstrip("/") + "/chat/completions"
+    base = os.environ.get("STREAM_BASE_URL", "").strip()
     if base:
         return base.rstrip("/") + "/chat/completions"
     return OPENROUTER_URL
 
 
+def stream_api_key():
+    """Return the API key injected into declared streams' requests.
+
+    STREAM_API_KEY (possibly empty, for a no-auth local server) applies when
+    STREAM_BASE_URL is set; otherwise OPENROUTER_API_KEY applies. The pair is
+    the streams' own, so a declared stream never reaches core.sock's
+    credential and never carries one it was not given.
+    """
+    if os.environ.get("STREAM_BASE_URL", "").strip():
+        return os.environ.get("STREAM_API_KEY", "")
+    return os.environ.get("OPENROUTER_API_KEY", "")
+
+
 def upstream_for(stream):
     """Return the (url, api_key) pair a stream's requests forward to.
 
-    core.sock follows the configured upstream; every declared stream
-    forwards to the stream upstream with the recorder's OpenRouter key.
+    core.sock follows the configured upstream with its key; every declared
+    stream follows the stream upstream with the streams' own key.
     """
     if stream == "core":
         return upstream_url(), upstream_api_key()
-    return stream_upstream_url(), os.environ.get("OPENROUTER_API_KEY", "")
+    return stream_upstream_url(), stream_api_key()
 
 
 def build_forward_headers(headers, api_key):

@@ -101,15 +101,20 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      (`POST /api/v1/chat/completions`), but the two socket kinds forward to different upstreams:
      `core.sock` (the main pump) forwards its body verbatim to the operator-configured upstream
      (`LLM_BASE_URL` + `LLM_API_KEY`, else OpenRouter), while every **agent-declared stream
-     socket** forwards to OpenRouter with the recorder's `OPENROUTER_API_KEY`, never to
-     `LLM_BASE_URL` (`STREAM_UPSTREAM_URL` re-aims that solely for the offline verify harness).
-     Without the OpenRouter key, declarations are rejected ("streams are not available") and
-     `models.json` publishes an empty list, so no socket exists whose requests could only relay
-     authentication failures. A declared stream replaces a closed set of body fields (model,
+     socket** forwards to the *streams' own* upstream: `STREAM_BASE_URL` + `STREAM_API_KEY` when
+     set, else OpenRouter with the recorder's `OPENROUTER_API_KEY`. That pair is never inherited
+     from `LLM_BASE_URL`: aiming streams and the pump at one provider is an operator decision
+     stated twice, so a declared stream can never reach the pump's credential or silently follow
+     it (`STREAM_UPSTREAM_URL` overrides both, solely for the offline verify harness). With
+     `STREAM_BASE_URL` set, its key may be empty — a no-auth local server, exactly as `core.sock`
+     already allows. With neither it nor the OpenRouter key, declarations are rejected ("streams
+     are not available") and `models.json` publishes an empty list, so no socket exists whose
+     requests could only relay authentication failures. A declared stream replaces a closed set of body fields (model,
      reasoning_effort, temperature, top_p, max_tokens) with the agent's own declared values
      before forwarding — a declared model must be an exact member of the union of the
-     operator-side `STREAM_MODEL_ALLOW_TEXT` and `STREAM_MODEL_ALLOW_VISION` lists (OpenRouter
-     identifiers; both unset or empty permits none: declarations may not set model at all, since
+     operator-side `STREAM_MODEL_ALLOW_TEXT` and `STREAM_MODEL_ALLOW_VISION` lists (identifiers in
+     the stream upstream's own naming, OpenRouter slugs when that is the upstream; both unset
+     or empty permits none: declarations may not set model at all, since
      the recorder holds no default-model knowledge, and requests keep the model field they were
      sent with), and the permitted set is published as `/llm/sock/models.json`, each entry marked
      `image_input` by membership in the vision list; a composed max_tokens additionally
