@@ -239,12 +239,23 @@ def write_status(root, states: dict[str, FeedState]) -> None:
     os.replace(tmp, root / "status.json")
 
 
+# Frames are all this service wants, so a video-only stream is preferable to a
+# muxed one and audio is never needed. The upstream now publishes these live
+# streams as separate video-only and audio-only HLS renditions with no combined
+# format at all, so a selector requiring both (a bare "best") matches nothing
+# and every feed resolves to None. The chain below prefers video-only at the
+# capture height, then any combined stream at that height, then either without
+# the height bound, so a feed that does still offer a muxed rendition keeps
+# working.
+FORMAT_SELECTOR = "bv*[height<=720]/best[height<=720]/bv*/best"
+
+
 def resolve_manifest(video_id: str) -> str | None:
     """Resolve a feed's current stream manifest URL; None on failure."""
     url = f"https://www.youtube.com/watch?v={video_id}"
     try:
         result = subprocess.run(
-            ["yt-dlp", "-g", "-f", "best[height<=720]", url],
+            ["yt-dlp", "-g", "-f", FORMAT_SELECTOR, url],
             capture_output=True,
             text=True,
             timeout=RESOLVE_TIMEOUT_SECONDS,

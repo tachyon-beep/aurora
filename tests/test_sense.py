@@ -669,3 +669,33 @@ def test_grab_frame_passes_a_protocol_whitelist(tmp_path, monkeypatch):
     position = cmd.index("-protocol_whitelist")
     assert cmd[position + 1] == "https,tls,tcp,crypto"
     assert position < cmd.index("-i")
+
+
+def test_the_format_selector_does_not_require_a_combined_stream() -> None:
+    # The upstream publishes these live streams as separate video-only and
+    # audio-only renditions. A selector that requires both - a bare "best" -
+    # matches nothing, resolve_manifest returns None for every feed, and the
+    # service goes silently blind while still reporting its feeds active.
+    selector = sense.FORMAT_SELECTOR
+
+    assert selector.split("/")[0].startswith("bv"), "video-only must be preferred first"
+    assert not selector.startswith("best["), "a combined-only selector blinds every feed"
+    assert "best" in selector, "a muxed fallback keeps feeds that still offer one working"
+
+
+def test_resolve_manifest_asks_for_that_selector(monkeypatch) -> None:
+    seen = {}
+
+    class Result:
+        returncode = 0
+        stdout = "https://manifest.example/hls_playlist\n"
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        return Result()
+
+    monkeypatch.setattr(sense.subprocess, "run", fake_run)
+
+    assert sense.resolve_manifest("abcdefghijk") == "https://manifest.example/hls_playlist"
+    assert seen["cmd"][:3] == ["yt-dlp", "-g", "-f"]
+    assert seen["cmd"][3] == sense.FORMAT_SELECTOR
