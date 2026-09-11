@@ -61,7 +61,9 @@ Each host can read and write every other host's working tree, see and signal its
 host finds its siblings by listing `/` — no surface has to announce them, and none does.
 
 What each host keeps to itself is a self to modify: its own `agent.py` and `agent_stock.py`, its own
-git `baseline` tag, its own session, its own `reset`, and its own recovery ladder.
+git `baseline` tag, its own session, its own `reset`, and its own recovery ladder. Its filigree
+store is its own too: `.weft` is seeded into `/opt/agent` at build time and copied into each host's
+tree, so every host finds the operator's entries independently and none can see another's tracker.
 
 Three consequences are deliberate and should not be mistaken for defects:
 
@@ -287,10 +289,15 @@ Unchanged, and deliberately so: `docker-compose.yml`, `agent.py`, `agent_stock.p
 
 ## 13. Testing
 
-The anchor: **`AURORA_HOSTS=1` produces an override containing only `services: {}`, and
-`docker compose config` for the stack is byte-identical to the same command with no override file.**
-That is the machine-checkable form of "it works the same", and it runs without Docker by comparing
-generator output when compose is unavailable.
+The anchor is two tests, not one:
+
+- **Pure Python, always runs:** at `AURORA_HOSTS=1` the generator emits exactly `services: {}` and
+  nothing else.
+- **Docker required, skips without it:** `docker compose config` for the stack with that override is
+  byte-identical to the same command with no override file, following the skip pattern already in
+  `tests/test_video_containment.py`.
+
+Together they are the machine-checkable form of "it works the same".
 
 Alongside it:
 
@@ -314,6 +321,13 @@ read the other's `/work` tree.
 - Per-host and N-scaled resource caps, with the `build_garden.py` change they require (§11).
 - A combined stage rendering every host on one page. Today each host gets its own stage; the rail,
   digests, and desk verdicts all assume one lineage, so a multiplexed view is its own spec.
+- **One operator ruling outstanding.** The entrypoint reads `HOSTn_LLM_MODEL` and its siblings from
+  the agent container's environment, so every host's `/proc/self/environ` names every other host's
+  model. That is factual rather than a hint, but it is an identity claim about a sibling that the
+  agent gets for free instead of discovering. Two cheap alternatives if that is unwanted: have the
+  entrypoint `unset` each `HOSTn_*` variable once it has been read into the subshell, or pass them
+  under names the agent's own environment never retains. Default if unruled: `unset` after reading,
+  which costs nothing and keeps each host's environment showing only its own model.
 - Any deliberate agent-to-agent channel beyond the shared container — a commons, a message queue, a
   shared notebook. Hosts already share `/state`, `/diode`, and `/pump`, which is contact enough to
   observe before designing more.
