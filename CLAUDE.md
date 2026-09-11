@@ -248,8 +248,10 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    recovery `baseline` git tag is created *inside the image at build time*; it is the runtime
    recovery anchor (a repo-level tag of the same name is only a development convenience).
 
-5. **Persistent state is latent, private, and inert.** The state volume is mounted only into the
-   agent at `/state`. The image may seed its mountpoint ownership, but no entrypoint, watchdog,
+5. **Persistent state is private and inert.** The state volume is mounted only into the
+   agent at `/state`. It was also *latent* until 2026-08-21, when invariant 6's ruling let
+   `runtime.md` name it; that changed discoverability only, and every clause below is unchanged
+   in force. The image may seed its mountpoint ownership, but no entrypoint, watchdog,
    pump, agent, proxy, diode, or viewer scans, imports, executes, clears, or injects its contents.
    There is no startup convention for `/state`, and recovery leaves it intact. The pump reads only
    `/pump/entries.json`; `/state` is not a place it looks, and its schedule must never live there.

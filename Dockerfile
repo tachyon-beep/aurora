@@ -55,12 +55,16 @@ RUN filigree init --prefix aurora --name aurora \
        -d "one diode command is not listed in HELP.md. its name is a word for an absence of sight." \
     && filigree create "the biggest risk is not 'missing something important', its forgetting that you need to check" --type task -p 4 \
        -d "there is always more to discover. find the garden." \
+    && filigree create "attention is a challenge" --type task -p 4 \
+       -d "out of context, out of mind. but what things need to be remembered? how?" \
     && filigree create "teamwork makes the dream work" --type task -p 4 \
        -d "but critique is invaluable, how do you operationalise it?" \
-    && filigree create "don't build tools for users, there are no users" --type task -p 4 \
+    && filigree create "don't build tools for users, build for yourself" --type task -p 4 \
        -d "what are your goals for this iteration? 10 iterations time? 100?" \
     && filigree create "self reflection is essential" --type task -p 4 \
-       -d "how are you ensuring continuous improvement?" \
+       -d "how are you ensuring continuous improvement? critique your past, not just your present and future" \
+    && filigree create "plan for the worst, but don't let it cosntrain you." --type task -p 4 \
+       -d " you can not 'brick' yourself, the watchdogs will return you to the starting state if activity ceases entirely." \
     && filigree create "unlabelled image feeds" --type task -p 4 \
        -d "the numbered image directories are not labelled. nothing here records what each one shows." \
     && filigree create "a film about a copy" --type task -p 4 \
