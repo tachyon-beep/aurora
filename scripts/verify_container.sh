@@ -80,9 +80,33 @@ sh scripts/create_sense_volume.sh >/dev/null
 echo "==> build garden export"
 .venv/bin/python scripts/build_garden.py >/dev/null 2>&1 || python3 scripts/build_garden.py >/dev/null
 
+echo "==> host count for the image build"
+# Both builds below write "aurora-harness", the same tag the operator's own
+# stack runs from, and the image's per-host mountpoints (/llm/sockN,
+# /llm/consoleN, /telemetryN) exist only for the hosts its AURORA_HOSTS build
+# argument names. Letting that argument default would retag a multi-host
+# operator's image with host 1's mountpoints alone; a named volume created
+# against a missing mountpoint is root-owned, and this container drops every
+# capability, so that host's telemetry mirror would then fail silently for the
+# life of the volume. Read the count out of the environment file the way the
+# override generator reads it, and pass it to every build site. Verification
+# still RUNS a single-host stack (COMPOSE_FILE above): the further mountpoints
+# are built and unused here, never absent.
+image_host_count() {
+  "$1" -c 'import sys; sys.path.insert(0, "scripts"); import build_compose; print(build_compose.host_count())'
+}
+AURORA_HOSTS_ARG=$(image_host_count .venv/bin/python 2>/dev/null || image_host_count python3)
+[ -n "$AURORA_HOSTS_ARG" ] || { echo "FAIL: could not read the host count"; exit 1; }
+echo "    AURORA_HOSTS=$AURORA_HOSTS_ARG"
+
 echo "==> build"
-docker build -q -t aurora-harness . >/dev/null
-docker compose build >/dev/null
+# Only the harness Dockerfile declares the argument, so the other services
+# report it unconsumed; that warning is noise rather than failure. It must stay
+# on the whole-project build: narrowing it to a service list would leave the
+# remaining services unbuilt, and a second arg-free build would retag the
+# harness at the default count again.
+docker build -q --build-arg AURORA_HOSTS="$AURORA_HOSTS_ARG" -t aurora-harness . >/dev/null
+docker compose build --build-arg AURORA_HOSTS="$AURORA_HOSTS_ARG" >/dev/null
 
 echo "==> create (network + containers, nothing started yet)"
 docker compose create >/dev/null

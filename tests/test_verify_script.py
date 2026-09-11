@@ -168,3 +168,52 @@ def test_verifier_checks_the_event_log_and_lanes():
         "/api/stream",
     ):
         assert phrase in text
+
+
+def test_every_image_build_site_carries_the_operator_host_count():
+    """A build that defaults AURORA_HOSTS narrows the operator's own image.
+
+    Both build sites write "aurora-harness", the tag the live stack runs from,
+    and the image's per-host mountpoints (/llm/sockN, /llm/consoleN,
+    /telemetryN) exist only for the hosts its AURORA_HOSTS build argument
+    names. A volume created against a missing mountpoint is root-owned and the
+    agent container drops every capability, so a defaulted rebuild leaves a
+    multi-host stack with telemetry it cannot write. The property belongs to
+    every build site rather than to today's two lines: a third one added
+    without the argument fails here.
+    """
+    import re
+
+    text = _script()
+    builds = re.findall(r"^\s*docker (?:compose )?build\b.*$", text, re.M)
+    assert builds, "the image build sites moved or were renamed"
+    for line in builds:
+        assert '--build-arg AURORA_HOSTS="$AURORA_HOSTS_ARG"' in line, line
+
+
+def test_the_host_count_is_read_the_way_the_override_generator_reads_it():
+    import re
+
+    text = _script()
+    assert "build_compose" in text
+    assert "host_count()" in text
+    # Not ${AURORA_HOSTS:-1} out of whatever the operator happens to have
+    # exported into this shell: the count has to come from the environment
+    # file, so that the documented "docker compose build; verify" sequence
+    # builds one image and not two different ones.
+    assert re.search(r"\$\{AURORA_HOSTS[:}]", text) is None
+    assert text.index("AURORA_HOSTS_ARG=$(") < text.index("docker build")
+
+
+def test_verification_still_runs_a_single_host_stack():
+    # The count reaches the BUILD only. The run stays pinned to the committed
+    # compose file, so verification exercises the stack the repository has
+    # always produced rather than the operator's further hosts.
+    text = _script()
+    assert "export COMPOSE_FILE=docker-compose.yml" in text
+
+
+def test_the_verifier_is_valid_posix_shell():
+    import subprocess
+
+    subprocess.run(["sh", "-n", "scripts/verify_container.sh"], check=True)
