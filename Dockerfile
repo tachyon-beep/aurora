@@ -56,8 +56,8 @@ RUN mkdir -p /diode /transcripts /state /telemetry /llm/sock /llm/console /build
     && chown appuser:appuser /diode /transcripts /state /telemetry /llm /llm/sock /llm/console /build /pump /video \
     && n=2 \
     && while [ "$n" -le "$AURORA_HOSTS" ]; do \
-         mkdir -p "/llm/sock$n" "/llm/console$n" "/telemetry$n" \
-         && chown appuser:appuser "/llm/sock$n" "/llm/console$n" "/telemetry$n"; \
+         mkdir -p "/llm/sock$n" "/llm/console$n" "/telemetry$n" || exit 1; \
+         chown appuser:appuser "/llm/sock$n" "/llm/console$n" "/telemetry$n" || exit 1; \
          n=$((n + 1)); \
        done
 

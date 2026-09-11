@@ -100,6 +100,14 @@ def _recorder(n: int) -> str:
 
 
 def _viewer(n: int) -> str:
+    """One further host's viewer, alone on a network of its own.
+
+    A published port needs a network, so a viewer cannot go without one. Left
+    to the default network it would share one with host 1's viewer, which
+    falsifies both "the viewer is on no shared network" and "the viewer remains
+    the sole occupant of the compose default network". A network per viewer
+    keeps each one alone and leaves the default network to host 1.
+    """
     viewer_port, _, _ = ports(n)
     return f"""  viewer_{n}:
     image: aurora-viewer
@@ -110,6 +118,7 @@ def _viewer(n: int) -> str:
       - transcripts_{n}:/transcripts:ro
     ports:
       - "127.0.0.1:{port_var(n, "VIEWER_HOST_PORT", viewer_port)}:8090"
+    networks: [viewer_{n}]
     read_only: true
     tmpfs:
       - /tmp
@@ -176,6 +185,23 @@ def _volumes(count: int) -> str:
     return f"volumes:\n{body}"
 
 
+def _networks(count: int) -> str:
+    """One network per further host's viewer, so each stays alone on its own."""
+    body = "".join(f"  viewer_{n}: {{}}\n" for n in range(2, count + 1))
+    return f"networks:\n{body}"
+
+
+def _depends(count: int) -> str:
+    """The patch making the agent wait on every host's recorder.
+
+    docker-compose.yml has the agent depend on the one recorder. Without this a
+    further host's socket may not exist when its watchdog starts; the chassis
+    waits for it, but compose should express the ordering rather than leaving
+    it to that timeout.
+    """
+    return "".join(f"      - recorder_{n}\n" for n in range(2, count + 1))
+
+
 def _agent(count: int) -> str:
     """The patch extending the one agent container with each further host.
 
@@ -206,7 +232,8 @@ def _agent(count: int) -> str:
     )
     return (
         f"""  agent:
-    build:
+    depends_on:
+{_depends(count)}    build:
       args:
         {HOSTS_KEY}: "{count}"
     environment:
@@ -240,7 +267,7 @@ def build_text(count: int) -> str:
         return HEADER + "services: {}\n"
     services = _agent(count) + _recorder_build(count)
     services += "".join(_recorder(n) + _viewer(n) + _stage(n) for n in range(2, count + 1))
-    return HEADER + "services:\n" + services + _volumes(count)
+    return HEADER + "services:\n" + services + _networks(count) + _volumes(count)
 
 
 def host_count(source: Path | None = None) -> int:

@@ -62,8 +62,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      socket whose directory it mounts read-only, so it can connect but cannot unlink or shadow it.
    - **Several hosts may share the one agent container.** `AURORA_HOSTS` in `.env` sets how many
      agents run at once; `scripts/build_compose.py` generates a `docker-compose.override.yml`
-     giving each further host its own recorder, stage, viewer, transcripts, socket, console and
-     telemetry volumes, and extends the agent service with that host's mounts and a `/workN`
+     giving each further host its own recorder, stage, viewer, transcripts, socket, console,
+     telemetry and stage-state volumes, and its viewer a network of its own so host 1's viewer
+     stays the sole occupant of the compose default network, and extends the agent service with that host's mounts and a `/workN`
      tree. The guarantee closing this: **adding hosts adds no channel out of the container.** The
      agent container still has `network_mode: none`; each host's recorder still holds the only
      credential and still exposes exactly one route on its own socket; each `/llm/consoleN` is

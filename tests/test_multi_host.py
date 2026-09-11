@@ -1,3 +1,4 @@
+import re
 import sys
 from pathlib import Path
 
@@ -244,12 +245,48 @@ def test_the_agent_service_is_never_given_a_credential() -> None:
         assert key not in agent_block
 
 
-def _compose_config(*files: str) -> str | None:
-    """`docker compose config` for the given files, or None when unavailable.
+def _service_blocks(resolved: str) -> list[tuple[str, str]]:
+    """Each service's name and its own text from `docker compose config` output.
+
+    Split on the two-space service headings inside the services: section, so a
+    check about one service cannot accidentally read another's lines.
+    """
+    body = resolved.split("\nservices:\n", 1)[-1]
+    blocks: list[tuple[str, str]] = []
+    current: str | None = None
+    lines: list[str] = []
+    for line in body.splitlines():
+        heading = re.fullmatch(r"  ([A-Za-z0-9_.-]+):", line)
+        if heading:
+            if current is not None:
+                blocks.append((current, "\n".join(lines)))
+            current, lines = heading.group(1), []
+            continue
+        if line and not line.startswith("  "):
+            break
+        lines.append(line)
+    if current is not None:
+        blocks.append((current, "\n".join(lines)))
+    return blocks
+
+
+class ComposeUnavailable(Exception):
+    """Docker is not installed here, so the check cannot run at all."""
+
+
+class ComposeRejected(Exception):
+    """Docker ran and refused the configuration. This is a failure, not a skip."""
+
+
+def _compose_config(*files: str) -> str:
+    """`docker compose config` for the given files.
 
     Mirrors the skip pattern in tests/test_video_containment.py: the check is
     meaningful only where Docker is installed, and the suite runs in
-    environments where it is not.
+    environments where it is not. The two outcomes are kept apart on purpose. A
+    missing Docker is a skip; a compose *rejection* of a generated override is
+    the very thing these tests exist to catch, so it raises and fails rather
+    than reporting the same "skipped" as an absent Docker.
     """
     import subprocess
 
@@ -259,10 +296,15 @@ def _compose_config(*files: str) -> str | None:
     argv.append("config")
     try:
         done = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, timeout=120)
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ComposeUnavailable(str(exc)) from exc
     if done.returncode != 0:
-        return None
+        text = (done.stderr or done.stdout or "").strip()
+        if "docker" in text.lower() and (
+            "not found" in text.lower() or "cannot connect" in text.lower()
+        ):
+            raise ComposeUnavailable(text)
+        raise ComposeRejected(text)
     return done.stdout
 
 
@@ -270,8 +312,9 @@ def test_a_single_host_resolves_to_the_configuration_without_an_override(tmp_pat
     override = tmp_path / "single.yml"
     override.write_text(build_compose.build_text(1), encoding="utf-8")
 
-    baseline = _compose_config("docker-compose.yml")
-    if baseline is None:
+    try:
+        baseline = _compose_config("docker-compose.yml")
+    except ComposeUnavailable:
         pytest.skip("docker compose config is not available in this environment")
     with_override = _compose_config("docker-compose.yml", str(override))
 
@@ -282,12 +325,101 @@ def test_two_hosts_resolve_to_a_configuration_compose_accepts(tmp_path) -> None:
     override = tmp_path / "two.yml"
     override.write_text(build_compose.build_text(2), encoding="utf-8")
 
-    resolved = _compose_config("docker-compose.yml", str(override))
-    if resolved is None:
+    try:
+        resolved = _compose_config("docker-compose.yml", str(override))
+    except ComposeUnavailable:
         pytest.skip("docker compose config is not available in this environment")
 
     assert "recorder_2" in resolved
-    assert "/llm/sock2" in resolved
-    # Host 1 keeps everything docker-compose.yml gives it.
-    assert "/llm/sock" in resolved
+    assert "target: /llm/sock2" in resolved
+    # Host 1 keeps everything docker-compose.yml gives it. Assert on the
+    # resolved mount targets: "/llm/sock" is a substring of "/llm/sock2", so a
+    # bare containment check here would pass on host 2's mount alone.
+    assert "target: /llm/sock\n" in resolved
     assert "target: /state" in resolved
+    assert "target: /work" not in resolved  # /work is tmpfs, not a mount
+
+
+def test_every_generated_viewer_is_alone_on_its_own_network(tmp_path) -> None:
+    # CLAUDE.md: "the viewer is read-only, loopback-only, and on no shared
+    # network", and host 1's viewer "remains the sole occupant of the compose
+    # default network". A generated viewer left without a network would join
+    # the default one and falsify both.
+    override = tmp_path / "three.yml"
+    override.write_text(build_compose.build_text(3), encoding="utf-8")
+
+    try:
+        resolved = _compose_config("docker-compose.yml", str(override))
+    except ComposeUnavailable:
+        pytest.skip("docker compose config is not available in this environment")
+
+    on_default = [name for name, block in _service_blocks(resolved) if "      default:" in block]
+
+    assert on_default == ["viewer"], f"default network is shared with {on_default}"
+
+
+# ---------- the agent image's per-host mountpoints (plan Task 4) ----------
+
+
+def test_the_image_takes_the_host_count_as_a_build_argument() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+
+    assert "ARG AURORA_HOSTS=1" in dockerfile
+
+
+def test_the_image_creates_a_mountpoint_for_each_further_host() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    creation = dockerfile.split("ARG AURORA_HOSTS=1", 1)[1]
+
+    for path in ('"/llm/sock$n"', '"/llm/console$n"', '"/telemetry$n"'):
+        assert path in creation
+    assert 'chown appuser:appuser "/llm/sock$n"' in creation
+
+
+def test_the_further_host_mountpoints_are_made_before_the_image_drops_root() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+
+    assert dockerfile.index("ARG AURORA_HOSTS=1") < dockerfile.index("\nUSER appuser")
+
+
+def test_a_failed_per_host_mountpoint_fails_the_build() -> None:
+    # A while loop's exit status is its last body command's, so without an
+    # explicit exit the build would report success having produced an image
+    # with root-owned mountpoints the capability-dropped agent cannot write.
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    creation = dockerfile.split("ARG AURORA_HOSTS=1", 1)[1].split("USER appuser", 1)[0]
+
+    assert creation.count("|| exit 1") == 2
+    assert "&& n=2 \\" in creation
+
+
+def test_the_image_copy_allowlist_gains_no_human_documentation() -> None:
+    # Invariant 4: README.md, CLAUDE.md, docs/ and tests/ never enter the image.
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    copies = [line for line in dockerfile.splitlines() if line.startswith("COPY ")]
+
+    for line in copies:
+        for banned in ("README.md", "CLAUDE.md", "docs/", "tests/"):
+            assert banned not in line
+
+
+# ---------- ordering and the viewer's own network ----------
+
+
+def test_the_agent_waits_on_every_hosts_recorder() -> None:
+    text = build_compose.build_text(3)
+
+    assert "    depends_on:\n      - recorder_2\n      - recorder_3\n" in text
+
+
+def test_each_generated_viewer_declares_a_network_of_its_own() -> None:
+    text = build_compose.build_text(3)
+
+    assert "networks: [viewer_2]" in text
+    assert "networks: [viewer_3]" in text
+    assert "  viewer_2: {}" in text
+    assert "  viewer_3: {}" in text
+
+
+def test_a_single_host_declares_no_networks_of_its_own() -> None:
+    assert "networks" not in build_compose.build_text(1)
