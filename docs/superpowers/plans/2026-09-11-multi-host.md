@@ -10,6 +10,17 @@
 
 **Spec:** `docs/superpowers/specs/2026-09-11-multi-host-design.md` — read it before starting. Sections referenced below as §N.
 
+## Pre-flight
+
+**The working tree carries operator edits that are not part of this plan.** At the time of writing,
+`CLAUDE.md`, `Dockerfile` and `system_prompt.txt` had uncommitted changes (seeded filigree entries,
+an invariant 5 rewording, prompt edits). Tasks 4 and 7 modify `Dockerfile` and `CLAUDE.md`.
+
+Before starting Task 1, either commit or stash those edits. If they are still present when you
+reach Task 4 or Task 7, **stage only your own hunks** — `git add -p Dockerfile`, `git add -p
+CLAUDE.md` — rather than `git add <file>`, or you will sweep the operator's work into a commit
+whose message does not describe it.
+
 ## Global Constraints
 
 - **`AURORA_HOSTS=1` must produce exactly today's stack.** This is the regression anchor. Any change that alters single-host behaviour is a bug, not a trade-off.
@@ -888,7 +899,8 @@ with:
 ARG AURORA_HOSTS=1
 RUN mkdir -p /diode /transcripts /state /telemetry /llm/sock /llm/console /build /vendor /corpus /sense /pump /video \
     && chown appuser:appuser /diode /transcripts /state /telemetry /llm /llm/sock /llm/console /build /pump /video \
-    && n=2; while [ "$n" -le "$AURORA_HOSTS" ]; do \
+    && n=2 \
+    && while [ "$n" -le "$AURORA_HOSTS" ]; do \
          mkdir -p "/llm/sock$n" "/llm/console$n" "/telemetry$n" \
          && chown appuser:appuser "/llm/sock$n" "/llm/console$n" "/telemetry$n"; \
          n=$((n + 1)); \
@@ -996,6 +1008,17 @@ done
     assert not marker.exists()
 
 
+def test_a_host_tree_is_emptied_rather_than_removed() -> None:
+    # /workN is a tmpfs mountpoint: rm -rf on it exits 1 with EBUSY, and the
+    # loop body's inherited set -e would end that host for the life of the
+    # container. The test below runs on a plain directory and cannot catch
+    # this, so pin the idiom in the script itself.
+    script = _read("entrypoint.sh")
+
+    assert 'find "/work$n" -mindepth 1 -maxdepth 1 -exec rm -rf {} +' in script
+    assert 'rm -rf "/work$n"' not in script
+
+
 def test_a_crashing_host_watchdog_is_restarted_with_a_fresh_tree(tmp_path) -> None:
     # The supervisor loop is a further host's equivalent of the container
     # replacement tier that only host 1 has.
@@ -1013,8 +1036,7 @@ cp -r "{seed}/." "{work}/"
         cat agent.py >> {marker}
         sh -c 'echo edited > agent.py; exit 1' || true
         cd /
-        rm -rf "{work}"
-        mkdir -p "{work}"
+        find "{work}" -mindepth 1 -maxdepth 1 -exec rm -rf {{}} +
         cp -r "{seed}/." "{work}/"
         sleep 0.05
     done
@@ -1078,8 +1100,7 @@ while [ "$n" -le "$AURORA_HOSTS" ]; do
             cd "/work$n"
             python watchdog.py || true
             cd /
-            rm -rf "/work$n"
-            mkdir -p "/work$n"
+            find "/work$n" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
             cp -r /opt/agent/. "/work$n/"
             sleep 5
         done
@@ -1100,6 +1121,15 @@ exec python watchdog.py
 
 An empty `HOSTn_*` value leaves the container's own variable in place rather than overwriting it with an empty string — `chassis.py` calls `int()` on `CONTEXT_WINDOW_TOKENS`, which would raise on `""`.
 
+**Why the tree is emptied and not removed.** `/workN` is a tmpfs *mountpoint*. `rm -rf "/work$n"`
+deletes its contents and then fails to `rmdir` the mountpoint itself with `EBUSY`, exiting 1. The
+loop body runs under an inherited `set -e`, which — as the existing pump test in this file records
+— is *not* suspended inside a loop body, so the subshell would exit and that host would be gone for
+the life of the container, silently, after its first watchdog exit. This was measured, not
+reasoned: the `rm -rf` form runs exactly one iteration. The `find ... -exec rm -rf {} +` idiom is
+the one `entrypoint.sh` already uses on `/build`, exits 0, and matches dotfiles, so `.git` and
+`.weft` are cleared and restored with everything else. Do not "simplify" it back to `rm -rf`.
+
 - [ ] **Step 4: Run the startup tests to verify they pass**
 
 Run: `.venv/bin/python -m pytest tests/test_startup.py -q`
@@ -1109,6 +1139,38 @@ Expected: PASS — including the two pre-existing assertions that `exec python w
 
 Run: `sh -n entrypoint.sh && echo "syntax ok"`
 Expected: `syntax ok`
+
+- [ ] **Step 5b: Prove the restore loop survives a tmpfs mountpoint**
+
+The failure this guards against is silent, so check it against a real tmpfs rather than a plain
+directory. Skip if Docker is unavailable.
+
+```bash
+docker run --rm --tmpfs /work2:size=8m python:3.13-slim sh -c '
+set -eu
+mkdir -p /opt/seed && echo seed > /opt/seed/agent.py && mkdir -p /opt/seed/.git
+cp -r /opt/seed/. /work2/
+(
+    while true; do
+        cd /work2
+        cat agent.py >> /tmp/seen
+        sh -c "echo edited > agent.py; exit 1" || true
+        cd /
+        find /work2 -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+        cp -r /opt/seed/. /work2/
+        sleep 0.05
+    done
+) &
+sleep 0.5
+kill $! 2>/dev/null || true
+echo "iterations: $(wc -l < /tmp/seen)"
+echo "distinct: $(sort -u /tmp/seen | tr "\n" " ")"
+echo "restored: $(ls -A /work2 | tr "\n" " ")"
+'
+```
+
+Expected: iterations well above 1, `distinct: seed` only, and `.git` among the restored entries.
+One iteration means the loop died on the mountpoint — the `rm -rf` form is back.
 
 - [ ] **Step 6: Run the whole suite**
 
@@ -1235,6 +1297,10 @@ At the end of `.env.example`, after the existing `# --- Host ---` block, append:
 # docker-compose.override.yml) and docker compose build (the image carries one
 # volume mountpoint per host). Container limits are NOT raised: every host
 # shares the agent container's 2 cpu and 16 gib.
+#
+# Build before bringing the stack up. A further host's recorder, stage and
+# viewer reuse the images the first host's services build, so "up" without a
+# preceding "build" can try to pull them from a registry instead.
 #AURORA_HOSTS=2
 #
 # Every setting below falls back to the unsuffixed global of the same name, so
@@ -1293,7 +1359,11 @@ Under **invariant 3**, after the existing agent-network bullet, add a new bullet
      operator-side ceilings. What hosts gain is access to *each other* — shared `/state`,
      `/diode`, `/pump`, `/video`, `/build`, one PID namespace, and each other's working trees —
      which is inside the boundary rather than across it. `DIODE_HOURLY_MAX`, `SPEECH_HOURLY_MAX`
-     and `PUMP_MAX_ENTRIES` bind the hosts together rather than each one.
+     and `PUMP_MAX_ENTRIES` bind the hosts together rather than each one, because one diode and
+     one pump serve the whole container. The stream quotas go the other way: they are per-recorder
+     process, so N recorders sharing one `OPENROUTER_API_KEY` hold N separate pools and the
+     aggregate declared-stream ceiling is N x `STREAM_TOKEN_GLOBAL_HOURLY_MAX`, not one. Read the
+     shared-pool sentence above with that multiplier in mind when setting a host count.
      Sibling visibility is **deliberate and load-bearing**, not an oversight: `/workN` trees,
      sibling processes, `/telemetryN` mirrors, and the `HOSTn_*` variables in the container
      environment are what let a host attribute a change in shared space to another agent instead
