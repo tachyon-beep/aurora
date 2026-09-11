@@ -16,6 +16,8 @@ __pycache__/
 garden_export/
 llm_console_seed.json
 llm_console_seed.json*.tmp
+docker-compose.override.yml
+docker-compose.override.yml*.tmp
 
 # Runtime state — regenerated each run or written by the agent
 session_context.json

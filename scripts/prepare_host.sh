@@ -32,7 +32,9 @@ fi
 if [ -x "$REPO_DIR/.venv/bin/python" ]; then
     "$REPO_DIR/.venv/bin/python" "$REPO_DIR/scripts/build_garden.py"
     "$REPO_DIR/.venv/bin/python" "$REPO_DIR/scripts/build_console_seed.py"
+    "$REPO_DIR/.venv/bin/python" "$REPO_DIR/scripts/build_compose.py"
 else
     python3 "$REPO_DIR/scripts/build_garden.py"
     python3 "$REPO_DIR/scripts/build_console_seed.py"
+    python3 "$REPO_DIR/scripts/build_compose.py"
 fi

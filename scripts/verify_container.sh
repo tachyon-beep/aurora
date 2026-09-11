@@ -24,6 +24,10 @@ export STREAM_UPSTREAM_URL="http://verify-stub:${VERIFY_STUB_PORT}/v1"
 export STREAM_MODEL_ALLOW_TEXT="stream-model"
 AURORA_VERIFY_PROJECT="aurora_verify_$$"
 export COMPOSE_PROJECT_NAME="$AURORA_VERIFY_PROJECT"
+# The generated docker-compose.override.yml adds the operator's further hosts
+# and is auto-loaded by a bare "docker compose". Verification is a single-host
+# check, so pin the file list rather than inheriting whatever .env asks for.
+export COMPOSE_FILE=docker-compose.yml
 STUB_CONTAINER="verify-stub_$$"
 
 # This run gets its own throwaway /build directory: never the live stack's
