@@ -347,7 +347,12 @@ are on the image allow-list alongside `chassis.py`.
 - Tests live in `tests/` and are **not** shipped into any image.
 - Container checks: `sh scripts/prepare_host.sh`, `docker compose build`, `docker compose up`, and
   `scripts/verify_container.sh` against a running stack.
-- `python scripts/overview.py` serves one page at `127.0.0.1:8099` showing every host at once.
+- `python scripts/overview.py` serves one page at `127.0.0.1:8099` showing every host at once:
+  a tab per host reading its turns plainly (reasoning and replies, with tool calls named and runs
+  of the same call collapsed rather than transcribed), and a last tab where a model commentates on
+  all of them. The commentator is the stage's summary model, falling back to the pump's; it is an
+  operator-side observer and writes nowhere the agent can read, so it never becomes a voice inside
+  the agent's world.
   It runs on the host, not in the stack: it reads only the loopback stream API each stage
   already serves, mounts nothing, holds no credential, and is shipped into no image, so it can
   be started and stopped without disturbing a running lineage. It reports the diode once, under

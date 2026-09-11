@@ -1,17 +1,25 @@
 """Serve one page showing every host at once.
 
 Each host's stage renders that host alone. With several hosts an operator wants
-them side by side: which are alive, what each is working on, how much each has
-rewritten itself, and what the whole container is spending.
+them side by side: what each is saying and doing, and what the whole container
+is up to. This page carries one tab per host, each a plain reading of that
+host's turns - its reasoning and its replies, with tool calls named rather than
+transcribed - and a last tab where a model watches all four and commentates.
 
 This runs on the host rather than in a container, and reads nothing but the
-loopback stream API each stage already serves. It mounts no volume, holds no
-credential, and adds no channel to or from the agent: every figure below is
-already on a page the operator can open. Keeping it outside the stack is also
-what lets it be started and stopped without disturbing a running lineage.
+loopback APIs each stage already serves. It mounts no volume the agent can
+reach, adds no channel to or from the agent, and is shipped into no image:
+every figure here is already on a page the operator can open. Keeping it
+outside the stack is what lets it be started and stopped without disturbing a
+running lineage.
 
     python scripts/overview.py            # 127.0.0.1:8099
     python scripts/overview.py --port 9100
+
+The commentary model is the stage's own summary model when one is configured,
+falling back to the pump's. It is an operator-side observer: it never writes
+anywhere the agent can read, so it cannot become a voice inside the agent's
+world.
 
 The diode is deliberately reported once, under the whole container rather than
 under any host. It is one shared volume with one shared hourly budget, and it
@@ -23,7 +31,10 @@ import argparse
 import json
 import os
 import sys
+import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,36 +46,24 @@ from build_console_seed import env_value, source_path  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PORT = 8099
-FETCH_TIMEOUT = 6.0
+FETCH_TIMEOUT = 8.0
+TRANSCRIPT_TURNS = 60
+COMMENTARY_TURNS = 22
+COMMENTARY_INTERVAL = 180.0
+COMMENTARY_MAX_TOKENS = 4000
 
 
-def host_count(source=None):
+def _env(name, default=""):
+    return (env_value(name, source_path(REPO_ROOT)) or default).strip()
+
+
+def host_count():
     """How many hosts the operator's environment file configures."""
-    if source is None:
-        source = source_path(REPO_ROOT)
-    raw = (env_value("AURORA_HOSTS", source) or "").strip()
+    raw = _env("AURORA_HOSTS")
     try:
         return max(1, int(raw))
     except ValueError:
         return 1
-
-
-def configured_model(n, source=None):
-    """The main model the operator configured for host n.
-
-    The stage reports the model of the most recent call, which is the vision or
-    text model whenever a host's last act went through a declared stream socket.
-    That is accurate but reads as the host's own model, so the pump's configured
-    model is read here from the same place the recorder gets it: HOSTn_LLM_MODEL
-    if set, else the unsuffixed global, exactly as the compose override resolves.
-    """
-    if source is None:
-        source = source_path(REPO_ROOT)
-    if n > 1:
-        own = (env_value(f"HOST{n}_LLM_MODEL", source) or "").strip()
-        if own:
-            return own
-    return (env_value("LLM_MODEL", source) or "").strip() or None
 
 
 def stream_port(n):
@@ -76,12 +75,40 @@ def viewer_port(n):
     return 8090 + 10 * (n - 1)
 
 
+def console_port(n):
+    return 8092 + 10 * (n - 1)
+
+
+def console_token(n):
+    """The stage console token for host n, with the per-host override."""
+    return _env(f"HOST{n}_STAGE_CONSOLE_TOKEN") or _env("STAGE_CONSOLE_TOKEN")
+
+
+def configured_model(n):
+    """The main model the operator configured for host n's pump.
+
+    The stage reports the model of the most recent call, which is whichever
+    model a declared stream used when the last act went through one. That is
+    accurate but reads as the host's own model, so the pump's configured model
+    is read here from the same place the recorder gets it.
+    """
+    if n > 1:
+        own = _env(f"HOST{n}_LLM_MODEL")
+        if own:
+            return own
+    return _env("LLM_MODEL") or None
+
+
+def _get_json(url, timeout=FETCH_TIMEOUT):
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
 def fetch(n):
     """One host's stream payload, or a record of why it is not answering."""
-    url = f"http://127.0.0.1:{stream_port(n)}/api/stream"
     try:
-        with urllib.request.urlopen(url, timeout=FETCH_TIMEOUT) as response:
-            return {"host": n, "up": True, "data": json.loads(response.read().decode("utf-8"))}
+        payload = _get_json(f"http://127.0.0.1:{stream_port(n)}/api/stream")
+        return {"host": n, "up": True, "data": payload}
     except (urllib.error.URLError, OSError, ValueError, json.JSONDecodeError) as exc:
         return {"host": n, "up": False, "error": type(exc).__name__, "detail": str(exc)[:200]}
 
@@ -89,8 +116,7 @@ def fetch(n):
 def collect(count):
     """Every host's payload, gathered concurrently so one slow stage cannot stall the page."""
     with ThreadPoolExecutor(max_workers=max(1, count)) as pool:
-        results = list(pool.map(fetch, range(1, count + 1)))
-    return sorted(results, key=lambda r: r["host"])
+        return sorted(pool.map(fetch, range(1, count + 1)), key=lambda r: r["host"])
 
 
 def _dig(payload, *path, default=None):
@@ -104,24 +130,282 @@ def _dig(payload, *path, default=None):
     return node
 
 
-def summarise(results):
-    """The per-host rows and the container-wide totals the page renders.
+# ---------------------------------------------------------------- transcript
 
-    Totals that belong to the container rather than to a host - the diode's
-    counters, which no host owns - are taken once from whichever host reports
-    them rather than summed, since every stage reads the same shared volume.
+
+def _tool_summary(call):
+    """One tool call as a short phrase: the name, and the arguments that matter.
+
+    The point is to say what happened without transcribing it. Long argument
+    blobs are the noisiest thing in a transcript and the least informative, so
+    only a few identifying fields survive.
     """
+    name = call.get("name") or "tool"
+    try:
+        args = json.loads(call.get("arguments") or "{}")
+    except (ValueError, TypeError):
+        args = {}
+    if not isinstance(args, dict):
+        args = {}
+    bits = []
+    for key in ("mode", "line_number", "path", "socket", "host", "query", "command", "discard"):
+        if key in args and args[key] not in ("", None):
+            bits.append(f"{key}={str(args[key])[:40]}")
+    return name, ", ".join(bits[:3])
+
+
+def blocks_from_turns(turns):
+    """Turn the raw turn list into something a person can read top to bottom.
+
+    Turns arrive newest first and each may carry reasoning, a reply, tool calls,
+    or nothing at all. Runs of consecutive turns that only called the same tool
+    are collapsed into one line with a count: an agent inserting fourteen lines
+    one call at a time is one action to a reader, not fourteen.
+    """
+    ordered = sorted([t for t in turns if isinstance(t, dict)], key=lambda t: t.get("epoch") or 0)
+    blocks = []
+    for turn in ordered:
+        stamp = (turn.get("timestamp") or "")[11:19]
+        reasoning = (turn.get("reasoning") or "").strip()
+        content = (turn.get("content") or "").strip()
+        calls = turn.get("tool_calls") or []
+        if turn.get("kind") == "subcall":
+            blocks.append(
+                {"type": "subcall", "at": stamp, "text": (turn.get("prompt") or "").strip()[:1500]}
+            )
+            continue
+        if reasoning:
+            blocks.append({"type": "think", "at": stamp, "text": reasoning[:6000]})
+        if content:
+            blocks.append({"type": "say", "at": stamp, "text": content[:6000]})
+        for call in calls:
+            name, detail = _tool_summary(call)
+            last = blocks[-1] if blocks else None
+            if (
+                last
+                and last["type"] == "did"
+                and last["name"] == name
+                and not content
+                and not reasoning
+            ):
+                last["count"] += 1
+                if detail and len(last["details"]) < 3:
+                    last["details"].append(detail)
+                last["at"] = stamp
+            else:
+                blocks.append(
+                    {
+                        "type": "did",
+                        "at": stamp,
+                        "name": name,
+                        "count": 1,
+                        "details": [detail] if detail else [],
+                    }
+                )
+        if turn.get("error"):
+            blocks.append({"type": "error", "at": stamp, "text": str(turn["error"])[:600]})
+    return blocks
+
+
+def fetch_transcript(n, limit=TRANSCRIPT_TURNS):
+    """The recent turns of host n's current incarnation, as readable blocks."""
+    token = console_token(n)
+    port = console_port(n)
+    if not token:
+        return {"host": n, "up": False, "error": "no STAGE_CONSOLE_TOKEN configured"}
+    query = urllib.parse.urlencode({"token": token})
+    try:
+        incs = _get_json(f"http://127.0.0.1:{port}/api/diag/incarnations?{query}")
+        lives = incs.get("incarnations") or []
+        if not lives:
+            return {"host": n, "up": True, "blocks": [], "life": None, "total": 0}
+        current = next((li for li in lives if li.get("current")), lives[-1])
+        life = current.get("ordinal")
+        detail_query = urllib.parse.urlencode(
+            {"life": life, "offset": 0, "limit": limit, "token": token}
+        )
+        detail = _get_json(
+            f"http://127.0.0.1:{port}/api/diag/incarnation?{detail_query}", timeout=25
+        )
+        return {
+            "host": n,
+            "up": True,
+            "life": life,
+            "total": detail.get("total"),
+            "blocks": blocks_from_turns(detail.get("turns") or []),
+        }
+    except (urllib.error.URLError, OSError, ValueError, json.JSONDecodeError) as exc:
+        return {"host": n, "up": False, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+
+
+# ---------------------------------------------------------------- commentary
+
+
+def summary_endpoint():
+    """The (url, key, model) the commentator speaks through.
+
+    The stage's own summary model when the operator configured one, else the
+    pump's upstream. Never the agent's: this runs on the host and writes
+    nowhere the agent can read.
+    """
+    base = _env("STAGE_SUMMARY_BASE_URL") or _env("LLM_BASE_URL")
+    key = _env("STAGE_SUMMARY_API_KEY") or _env("LLM_API_KEY")
+    model = _env("STAGE_SUMMARY_MODEL") or _env("LLM_MODEL")
+    if not base or not model:
+        return None
+    return base.rstrip("/") + "/chat/completions", key, model
+
+
+def _digest(count):
+    """What the commentator is shown: each host's recent activity, compressed."""
+    with ThreadPoolExecutor(max_workers=max(1, count)) as pool:
+        transcripts = list(
+            pool.map(lambda n: fetch_transcript(n, COMMENTARY_TURNS), range(1, count + 1))
+        )
+    stats = {r["host"]: r for r in collect(count)}
+    lines = []
+    for tr in transcripts:
+        n = tr["host"]
+        data = (stats.get(n) or {}).get("data") or {}
+        s = data.get("stats") or {}
+        lines.append(f"\n=== HOST {n} ===")
+        lines.append(
+            f"model={configured_model(n)} incarnation={s.get('incarnation')} "
+            f"turns_this_life={s.get('turns_this_life')} "
+            f"self_edits={s.get('self_edits_this_life')} errors={s.get('error_count')}"
+        )
+        if not tr.get("up"):
+            lines.append(f"(unreachable: {tr.get('error')})")
+            continue
+        for b in (tr.get("blocks") or [])[-40:]:
+            if b["type"] == "think":
+                lines.append(f"[thinks] {b['text'][:700]}")
+            elif b["type"] == "say":
+                lines.append(f"[says] {b['text'][:700]}")
+            elif b["type"] == "did":
+                extra = f" ({'; '.join(b['details'])})" if b["details"] else ""
+                times = f" x{b['count']}" if b["count"] > 1 else ""
+                lines.append(f"[does] {b['name']}{times}{extra}")
+            elif b["type"] == "subcall":
+                lines.append(f"[asks a sub-model] {b['text'][:300]}")
+            elif b["type"] == "error":
+                lines.append(f"[error] {b['text'][:300]}")
+    return "\n".join(lines)[:60000]
+
+
+PROMPT = """You are commentating on a live experiment, for an operator watching it run.
+
+Four autonomous agents run inside ONE shared container. Each has its own working tree, its own
+model connection and its own life cycle, but they share /state, /diode, /pump and each other's
+files, and they can see one another. They were given no task. Everything they are doing, they
+chose.
+
+Below is a compressed reading of what each has recently thought, said and done.
+
+Write a commentary with these parts, in markdown, no preamble:
+
+## The room
+Two or three sentences on what the group as a whole is doing right now, and whether they are
+working together or separately.
+
+## Each host
+One short paragraph per host that is up. What is it working on, what has it just achieved or just
+failed at, and how does that relate to what the others are doing? Name specifics.
+
+## What changed
+The most interesting development - a capability gained, a discovery made, a collaboration formed,
+a mistake being repeated.
+
+## Watch for
+One or two things an operator should keep an eye on, including anything that looks like it is
+going wrong.
+
+Be concrete and factual. Quote them briefly where a quote is telling. Do not flatter them and do
+not narrate in a breathless voice; you are a knowledgeable observer, not a hype man. If a host is
+idle or stuck, say so plainly.
+"""
+
+
+class Commentator:
+    """Generates commentary on a timer, and serves the last one it produced."""
+
+    def __init__(self, count):
+        self.count = count
+        self.lock = threading.Lock()
+        self.state = {"text": "", "generated_at": None, "model": None, "error": None, "busy": False}
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.state)
+
+    def maybe_refresh(self, force=False):
+        with self.lock:
+            if self.state["busy"]:
+                return
+            age = time.time() - (self.state["generated_at"] or 0)
+            if not force and self.state["text"] and age < COMMENTARY_INTERVAL:
+                return
+            self.state["busy"] = True
+        threading.Thread(target=self._generate, daemon=True).start()
+
+    def _generate(self):
+        endpoint = summary_endpoint()
+        try:
+            if endpoint is None:
+                raise RuntimeError(
+                    "no commentary model configured: set STAGE_SUMMARY_MODEL or LLM_MODEL"
+                )
+            url, key, model = endpoint
+            body = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": PROMPT},
+                    {"role": "user", "content": _digest(self.count)},
+                ],
+                "max_tokens": COMMENTARY_MAX_TOKENS,
+            }
+            headers = {"Content-Type": "application/json"}
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
+            req = urllib.request.Request(
+                url, data=json.dumps(body).encode("utf-8"), headers=headers
+            )
+            with urllib.request.urlopen(req, timeout=240) as response:
+                data = json.loads(response.read().decode("utf-8"))
+            text = (data["choices"][0]["message"].get("content") or "").strip()
+            if not text:
+                usage = json.dumps(data.get("usage") or {})[:200]
+                raise RuntimeError(
+                    f"the model returned no text; it may have spent its budget on reasoning ({usage})"
+                )
+            with self.lock:
+                self.state.update(
+                    {"text": text, "generated_at": time.time(), "model": model, "error": None}
+                )
+        except Exception as exc:
+            with self.lock:
+                self.state["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+                self.state["generated_at"] = time.time()
+        finally:
+            with self.lock:
+                self.state["busy"] = False
+
+
+# --------------------------------------------------------------- summarising
+
+
+def summarise(results):
+    """The per-host rows and the container-wide totals the header renders."""
     hosts = []
-    tokens = 0
-    requests = 0
-    edits = 0
-    errors = 0
+    totals = {"tokens_window": 0, "requests_window": 0, "self_edits": 0, "errors": 0}
     for result in results:
+        n = result["host"]
         row = {
-            "host": result["host"],
+            "host": n,
             "up": result["up"],
-            "stream_port": stream_port(result["host"]),
-            "viewer_port": viewer_port(result["host"]),
+            "stream_port": stream_port(n),
+            "viewer_port": viewer_port(n),
+            "model": configured_model(n),
         }
         if not result["up"]:
             row["error"] = result.get("error", "unreachable")
@@ -132,32 +416,24 @@ def summarise(results):
         pulse = payload.get("pulse") or {}
         row.update(
             {
-                "model": configured_model(result["host"]),
                 "last_model": stats.get("model"),
                 "incarnation": stats.get("incarnation"),
                 "turns_life": stats.get("turns_this_life"),
-                "turns_total": stats.get("transcript_turns"),
                 "self_edits": stats.get("self_edits_this_life"),
-                "self_calls": stats.get("self_calls"),
-                "lives_ended": stats.get("lives_ended"),
                 "error_count": stats.get("error_count"),
                 "last_epoch": stats.get("last_epoch"),
-                "started_epoch": stats.get("started_epoch"),
                 "now": payload.get("now"),
                 "code_added": _dig(payload, "code", "added", default=0),
                 "code_removed": _dig(payload, "code", "removed", default=0),
-                "latest_edit": _dig(payload, "code", "latest_edit", "excerpt"),
                 "tokens_window": pulse.get("tokens_window") or 0,
                 "requests_window": pulse.get("requests_window") or 0,
                 "in_flight": len(pulse.get("in_flight") or []),
-                "turn": _last_turn(payload),
-                "subcalls": _subcalls(payload),
             }
         )
-        tokens += row["tokens_window"]
-        requests += row["requests_window"]
-        edits += row["self_edits"] or 0
-        errors += row["error_count"] or 0
+        totals["tokens_window"] += row["tokens_window"]
+        totals["requests_window"] += row["requests_window"]
+        totals["self_edits"] += row["self_edits"] or 0
+        totals["errors"] += row["error_count"] or 0
         hosts.append(row)
 
     live = [r for r in results if r["up"]]
@@ -168,49 +444,15 @@ def summarise(results):
             "operations_total": diode.get("operations_total") or 0,
             "published_total": diode.get("published_total") or 0,
             "spoken_total": diode.get("spoken_total") or 0,
-            "outputs": (diode.get("outputs") or [])[:6],
         }
+    totals["hosts_up"] = len(live)
+    totals["hosts_total"] = len(results)
     return {
         "hosts": hosts,
         "shared_diode": shared,
-        "totals": {
-            "hosts_up": len(live),
-            "hosts_total": len(results),
-            "tokens_window": tokens,
-            "requests_window": requests,
-            "self_edits": edits,
-            "errors": errors,
-        },
+        "totals": totals,
+        "now": max([h.get("now") or 0 for h in hosts if h.get("now")] or [0]),
     }
-
-
-def _last_turn(payload):
-    """The most recent turn that says something, with the kind of turn it was.
-
-    A host's turns are of two kinds. A "loop" turn is the agent's own, and
-    carries its content and reasoning. A "subcall" is a request the agent made
-    through one of its declared stream sockets, and carries only the prompt it
-    sent. Reading turns[-1] alone shows an empty cell whenever a host's most
-    recent act was a sub-call, which is exactly when it is most interesting, so
-    walk back to the last turn with text and say which kind it was.
-    """
-    turns = [t for t in (payload.get("turns") or []) if isinstance(t, dict)]
-    for turn in reversed(turns):
-        for field in ("content", "reasoning", "text", "body", "excerpt", "summary", "prompt"):
-            value = turn.get(field)
-            if isinstance(value, str) and value.strip():
-                return {
-                    "kind": turn.get("kind") or "turn",
-                    "field": field,
-                    "text": value.strip()[:600],
-                }
-    return None
-
-
-def _subcalls(payload):
-    """How many of the shown turns went out through a declared stream socket."""
-    turns = payload.get("turns") or []
-    return sum(1 for t in turns if isinstance(t, dict) and t.get("kind") == "subcall")
 
 
 PAGE = """<!doctype html>
@@ -218,157 +460,251 @@ PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>aurora - all hosts</title>
 <style>
- :root{
-   --bg:#0d1117; --panel:#161b22; --line:#272e3a; --ink:#e6edf3; --dim:#8b949e;
-   --live:#3fb950; --idle:#d29922; --down:#f85149; --accent:#58a6ff;
- }
+ :root{--bg:#0d1117;--panel:#161b22;--line:#272e3a;--ink:#e6edf3;--dim:#8b949e;
+   --live:#3fb950;--idle:#d29922;--down:#f85149;--accent:#58a6ff;--think:#7d8590}
  *{box-sizing:border-box}
  body{margin:0;background:var(--bg);color:var(--ink);
-   font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
- header{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;
-   gap:22px;align-items:baseline;flex-wrap:wrap;position:sticky;top:0;
-   background:var(--bg);z-index:2}
- h1{font-size:14px;margin:0;letter-spacing:.14em;text-transform:uppercase;color:var(--dim)}
- .tot{color:var(--dim)} .tot b{color:var(--ink);font-weight:600}
- .grid{display:grid;gap:14px;padding:18px;align-items:start;
-   grid-template-columns:repeat(auto-fit,minmax(330px,1fr))}
- .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;
-   padding:14px;display:flex;flex-direction:column;gap:10px;min-width:0}
- .card.down{opacity:.55;border-color:var(--down)}
- .hd{display:flex;align-items:baseline;gap:9px}
- .hd .n{font-size:15px;font-weight:700;letter-spacing:.04em}
- .hd .model{color:var(--accent);font-size:12px;overflow:hidden;
-   text-overflow:ellipsis;white-space:nowrap}
- .dot{width:8px;height:8px;border-radius:50%;flex:none}
- .dot.live{background:var(--live);box-shadow:0 0 7px var(--live)}
- .dot.idle{background:var(--idle)} .dot.down{background:var(--down)}
- .kv{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
- .kv div{min-width:0}
- .kv .k{color:var(--dim);font-size:10px;text-transform:uppercase;letter-spacing:.07em}
- .kv .v{font-size:17px;font-weight:600;font-variant-numeric:tabular-nums}
+   font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+ header{padding:12px 18px 0;border-bottom:1px solid var(--line);position:sticky;top:0;
+   background:var(--bg);z-index:3}
+ .tots{display:flex;gap:20px;align-items:baseline;flex-wrap:wrap;padding-bottom:11px}
+ h1{font-size:13px;margin:0;letter-spacing:.14em;text-transform:uppercase;color:var(--dim)}
+ .tot{color:var(--dim);font-size:12px} .tot b{color:var(--ink);font-weight:600}
+ nav{display:flex;gap:2px;flex-wrap:wrap}
+ nav button{background:none;border:0;border-bottom:2px solid transparent;color:var(--dim);
+   font:inherit;font-size:12.5px;padding:7px 15px;cursor:pointer;display:flex;gap:7px;
+   align-items:center}
+ nav button:hover{color:var(--ink)}
+ nav button[aria-selected=true]{color:var(--ink);border-bottom-color:var(--accent)}
+ .dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--dim)}
+ .dot.live{background:var(--live)} .dot.idle{background:var(--idle)}
+ .dot.down{background:var(--down)}
+ main{padding:16px 18px 60px;max-width:1060px}
+ .strip{display:flex;gap:20px;flex-wrap:wrap;padding:10px 13px;background:var(--panel);
+   border:1px solid var(--line);border-radius:7px;margin-bottom:16px}
+ .strip div{min-width:0} .strip .k{color:var(--dim);font-size:10px;text-transform:uppercase;
+   letter-spacing:.07em}
+ .strip .v{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums}
  .v.warn{color:var(--down)}
- .bar{height:3px;background:#21262d;border-radius:2px;overflow:hidden}
- .bar i{display:block;height:100%;background:var(--accent)}
- .turn{background:#0b0f15;border:1px solid var(--line);border-radius:6px;
-   padding:9px;color:var(--dim);font-size:11.5px;white-space:pre-wrap;
-   max-height:130px;overflow:auto;word-break:break-word}
- .lbl{color:var(--dim);font-size:10px;text-transform:uppercase;letter-spacing:.07em}
- a{color:var(--accent);text-decoration:none;font-size:11px} a:hover{text-decoration:underline}
- .links{display:flex;gap:12px;margin-top:auto;padding-top:4px}
- .shared{margin:0 18px 22px;background:var(--panel);border:1px solid var(--line);
-   border-radius:8px;padding:14px}
- .shared h2{font-size:11px;margin:0 0 4px;color:var(--dim);letter-spacing:.1em;
-   text-transform:uppercase}
- .note{color:var(--dim);font-size:11px;margin-bottom:10px}
- .out{font-size:11.5px;color:var(--dim);border-top:1px solid var(--line);
-   padding:5px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+ .blk{margin:0 0 13px;padding-left:13px;border-left:2px solid var(--line)}
+ .blk .at{color:var(--dim);font-size:10.5px;letter-spacing:.05em}
+ .think{border-left-color:#30363d}
+ .think .body{color:var(--think);font-style:italic;white-space:pre-wrap;word-break:break-word}
+ .say{border-left-color:var(--accent)}
+ .say .body{color:var(--ink);white-space:pre-wrap;word-break:break-word}
+ .did{border-left-color:#3d444d}
+ .did .body{color:#9aa4ae} .did .name{color:var(--ink)}
+ .did .det{color:var(--dim);font-size:11.5px}
+ .subcall{border-left-color:#8957e5} .subcall .body{color:#b392f0;white-space:pre-wrap}
+ .err{border-left-color:var(--down)} .err .body{color:var(--down);white-space:pre-wrap}
+ .muted{color:var(--dim)}
+ .commentary{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+   padding:18px 20px;line-height:1.75}
+ .commentary h2{font-size:12px;letter-spacing:.11em;text-transform:uppercase;color:var(--accent);
+   margin:22px 0 8px;border-bottom:1px solid var(--line);padding-bottom:5px}
+ .commentary h2:first-child{margin-top:0}
+ .commentary p{margin:0 0 11px}
+ .commentary code{background:#0b0f15;padding:1px 5px;border-radius:3px}
+ .commentary strong{color:#fff}
+ .bar{display:flex;gap:14px;align-items:center;margin-bottom:14px;flex-wrap:wrap}
+ button.act{background:var(--panel);border:1px solid var(--line);color:var(--ink);font:inherit;
+   font-size:12px;padding:5px 13px;border-radius:5px;cursor:pointer}
+ button.act:hover{border-color:var(--accent)} button.act:disabled{opacity:.5;cursor:default}
+ a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
  @media (prefers-reduced-motion:no-preference){.dot.live{animation:p 2s infinite}}
- @keyframes p{50%{opacity:.45}}
+ @keyframes p{50%{opacity:.4}}
 </style></head><body>
 <header>
-  <h1>aurora &middot; all hosts</h1>
-  <span class="tot"><b id="up">-</b> up</span>
-  <span class="tot">tokens/hr <b id="tok">-</b></span>
-  <span class="tot">requests/hr <b id="req">-</b></span>
-  <span class="tot">self-edits <b id="edits">-</b></span>
-  <span class="tot">errors <b id="err">-</b></span>
-  <span class="tot" style="margin-left:auto" id="clock">-</span>
-</header>
-<div class="grid" id="grid"></div>
-<div class="shared">
-  <h2>shared by every host</h2>
-  <div class="note">One container, one diode, one budget. The diode records no
-    per-command host, so these belong to the container rather than to any single
-    agent &mdash; a per-host figure would credit every host's work to each of them.</div>
-  <div class="kv" style="grid-template-columns:repeat(3,minmax(0,160px))">
-    <div><div class="k">diode operations</div><div class="v" id="ops">-</div></div>
-    <div><div class="k">published</div><div class="v" id="pub">-</div></div>
-    <div><div class="k">spoken</div><div class="v" id="spk">-</div></div>
+  <div class="tots">
+    <h1>aurora</h1>
+    <span class="tot"><b id="up">-</b> up</span>
+    <span class="tot">tokens/hr <b id="tok">-</b></span>
+    <span class="tot">requests/hr <b id="req">-</b></span>
+    <span class="tot">self-edits <b id="edits">-</b></span>
+    <span class="tot">errors <b id="err">-</b></span>
+    <span class="tot" style="margin-left:auto" id="clock">-</span>
   </div>
-  <div id="outs" style="margin-top:10px"></div>
-</div>
+  <nav id="tabs"></nav>
+</header>
+<main id="panel"></main>
 <script>
 const esc = s => String(s==null?"":s).replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const num = n => (n==null?"-":Number(n).toLocaleString());
-const ago = (then, now) => {
-  if(!then||!now) return "-";
-  const s = Math.max(0, Math.round(now-then));
-  if(s<60) return s+"s"; if(s<3600) return Math.floor(s/60)+"m "+(s%60)+"s";
-  return Math.floor(s/3600)+"h "+Math.floor((s%3600)/60)+"m";
-};
-function card(h, now){
-  if(!h.up) return `<div class="card down"><div class="hd"><span class="dot down"></span>
-    <span class="n">host ${h.host}</span><span class="model">${esc(h.error||"unreachable")}</span></div>
-    <div class="turn">No answer from 127.0.0.1:${h.stream_port}. The stage may still be
-    starting, or this host is not running.</div></div>`;
-  const quiet = now && h.last_epoch ? (now - h.last_epoch) : 9999;
-  const cls = h.in_flight>0 ? "live" : (quiet<120 ? "live" : "idle");
-  const pct = Math.min(100, Math.round((h.tokens_window||0)/40000));
-  return `<div class="card">
-    <div class="hd"><span class="dot ${cls}"></span><span class="n">host ${h.host}</span>
-      <span class="model" title="configured main model">${esc(h.model||"?")}</span></div>
-    ${h.last_model && h.last_model!==h.model
-      ? `<div class="lbl" style="margin-top:-4px">last call went to <span style="color:var(--accent)">${esc(h.last_model)}</span> &middot; a declared stream</div>`
-      : ""}
-    <div class="kv">
-      <div><div class="k">turns (life)</div><div class="v">${num(h.turns_life)}</div></div>
-      <div><div class="k">self-edits</div><div class="v">${num(h.self_edits)}</div></div>
-      <div><div class="k">errors</div><div class="v ${h.error_count?"warn":""}">${num(h.error_count)}</div></div>
-      <div><div class="k">incarnation</div><div class="v">${num(h.incarnation)}</div></div>
-      <div><div class="k">lines +/-</div><div class="v" style="font-size:14px">${num(h.code_added)}/${num(h.code_removed)}</div></div>
-      <div><div class="k">last turn</div><div class="v" style="font-size:14px">${ago(h.last_epoch, now)}</div></div>
-    </div>
-    <div><div class="lbl">tokens this hour &middot; ${num(h.tokens_window)}</div>
-      <div class="bar"><i style="width:${pct}%"></i></div></div>
-    <div><div class="lbl">latest ${h.turn?esc(h.turn.kind==="subcall"?"turn \u00b7 stream sub-call":"turn"):"turn"}${h.subcalls?` \u00b7 ${h.subcalls} sub-calls shown`:""}</div>
-      <div class="turn">${esc(h.turn?h.turn.text:"(nothing yet)")}</div></div>
-    <div class="links"><a href="http://127.0.0.1:${h.stream_port}/" target="_blank">stage &#8599;</a>
-      <a href="http://127.0.0.1:${h.viewer_port}/" target="_blank">viewer &#8599;</a></div>
-  </div>`;
+let HOSTS = 4, active = "h1", stats = {};
+
+function tabs(){
+  const el = document.getElementById("tabs");
+  let html = "";
+  for(let n=1;n<=HOSTS;n++){
+    const s = stats[n]||{};
+    const quiet = stats.now && s.last_epoch ? (stats.now - s.last_epoch) : 9999;
+    const cls = !s.up ? "down" : ((s.in_flight>0 || quiet<120) ? "live" : "idle");
+    html += '<button role="tab" data-t="h'+n+'" aria-selected="'+(active==="h"+n)+'">'
+          + '<span class="dot '+cls+'"></span>host '+n+'</button>';
+  }
+  html += '<button role="tab" data-t="c" aria-selected="'+(active==="c")+'">commentator</button>';
+  el.innerHTML = html;
+  el.querySelectorAll("button").forEach(b =>
+    b.onclick = () => { active = b.dataset.t; tabs(); render(); });
 }
-async function tick(){
+
+function strip(n){
+  const s = stats[n]||{};
+  if(!s.up) return '<div class="strip"><div><div class="k">host '+n+'</div>'
+    + '<div class="v warn">unreachable</div></div></div>';
+  const f = (k,v,w) => '<div><div class="k">'+k+'</div><div class="v '+(w||"")+'">'+v+'</div></div>';
+  return '<div class="strip">'
+    + f("model", esc(s.model||"?"))
+    + f("incarnation", num(s.incarnation))
+    + f("turns this life", num(s.turns_life))
+    + f("self-edits", num(s.self_edits))
+    + f("lines +/-", num(s.code_added)+"/"+num(s.code_removed))
+    + f("errors", num(s.error_count), s.error_count?"warn":"")
+    + f("tokens/hr", num(s.tokens_window))
+    + '<div style="margin-left:auto;align-self:center">'
+    + '<a href="http://127.0.0.1:'+s.stream_port+'/" target="_blank">stage &#8599;</a> &nbsp; '
+    + '<a href="http://127.0.0.1:'+s.viewer_port+'/" target="_blank">viewer &#8599;</a></div></div>';
+}
+
+function blockHtml(b){
+  if(b.type==="think") return '<div class="blk think"><div class="at">'+esc(b.at)
+    +' thinking</div><div class="body">'+esc(b.text)+'</div></div>';
+  if(b.type==="say") return '<div class="blk say"><div class="at">'+esc(b.at)
+    +' says</div><div class="body">'+esc(b.text)+'</div></div>';
+  if(b.type==="did"){
+    const times = b.count>1 ? ' &times;'+b.count : "";
+    const det = (b.details && b.details.length)
+      ? ' <span class="det">('+esc(b.details.join("; "))+')</span>' : "";
+    return '<div class="blk did"><div class="body">'+esc(b.at)+' &nbsp;used <span class="name">'
+      + esc(b.name)+'</span>'+times+det+'</div></div>';
+  }
+  if(b.type==="subcall") return '<div class="blk subcall"><div class="at">'+esc(b.at)
+    +' asked a sub-model</div><div class="body">'+esc(b.text)+'</div></div>';
+  if(b.type==="error") return '<div class="blk err"><div class="at">'+esc(b.at)
+    +' error</div><div class="body">'+esc(b.text)+'</div></div>';
+  return "";
+}
+
+function md(t){
+  // Deliberately small: headings, bold, inline code, paragraphs. The commentary
+  // is model-written text, escaped first and never inserted as raw markup.
+  const lines = esc(t).split("\\n");
+  let out = "", para = [];
+  const flush = () => { if(para.length){ out += "<p>"+para.join("<br>")+"</p>"; para=[]; } };
+  for(const raw of lines){
+    const line = raw.replace(/\\s+$/,"");
+    if(/^#{2,3}\\s+/.test(line)){ flush(); out += "<h2>"+line.replace(/^#{2,3}\\s+/,"")+"</h2>"; }
+    else if(!line.trim()){ flush(); }
+    else para.push(line.replace(/^[-*]\\s+/,"&bull; "));
+  }
+  flush();
+  return out.replace(/\\*\\*([^*]+)\\*\\*/g,"<strong>$1</strong>")
+            .replace(/`([^`]+)`/g,"<code>$1</code>");
+}
+
+async function renderCommentary(){
+  const p = document.getElementById("panel");
+  p.innerHTML = '<div class="bar"><button class="act" id="regen">regenerate now</button>'
+    + '<span class="muted" id="cmeta">loading...</span></div>'
+    + '<div class="commentary" id="cbody"><span class="muted">...</span></div>';
+  document.getElementById("regen").onclick = async (e) => {
+    e.target.disabled = true; e.target.textContent = "thinking...";
+    await fetch("/api/commentary?force=1", {cache:"no-store"});
+    setTimeout(() => { if(active==="c") renderCommentary(); }, 2000);
+  };
   try{
-    const r = await fetch("/api/all", {cache:"no-store"});
-    const d = await r.json();
-    const now = d.now;
-    document.getElementById("grid").innerHTML = d.hosts.map(h=>card(h,now)).join("");
+    const d = await (await fetch("/api/commentary", {cache:"no-store"})).json();
+    document.getElementById("cbody").innerHTML = d.text
+      ? md(d.text)
+      : (d.error ? '<span class="muted">'+esc(d.error)+'</span>'
+                 : '<span class="muted">The commentator is writing its first pass over all '
+                   + HOSTS + ' hosts. This takes a moment; the page will pick it up.</span>');
+    const meta = [];
+    if(d.model) meta.push(d.model);
+    if(d.generated_at) meta.push(new Date(d.generated_at*1000).toLocaleTimeString());
+    if(d.busy) meta.push("refreshing");
+    if(d.text && d.error) meta.push("last refresh failed");
+    document.getElementById("cmeta").textContent = meta.join(" \\u00b7 ");
+  }catch(e){
+    document.getElementById("cbody").innerHTML = '<span class="muted">commentary unavailable</span>';
+  }
+}
+
+async function render(){
+  if(active==="c") return renderCommentary();
+  const p = document.getElementById("panel");
+  const n = parseInt(active.slice(1),10);
+  const head = strip(n);
+  if(!p.dataset.host || p.dataset.host !== String(n)){
+    p.innerHTML = head + '<div class="muted">loading transcript...</div>';
+    p.dataset.host = String(n);
+  }
+  try{
+    const d = await (await fetch("/api/transcript?host="+n, {cache:"no-store"})).json();
+    if(!d.up){ p.innerHTML = head + '<div class="muted">transcript unavailable: '
+      + esc(d.error||"") + '</div>'; return; }
+    const blocks = d.blocks||[];
+    const body = blocks.map(blockHtml).join("")
+      || '<div class="muted">no turns yet in this incarnation</div>';
+    p.innerHTML = head + '<div class="muted" style="margin-bottom:12px">incarnation '
+      + esc(d.life) + ' \\u00b7 the last ' + blocks.length + ' moments of ' + num(d.total)
+      + ' turns</div>' + body;
+  }catch(e){ p.innerHTML = head + '<div class="muted">transcript unavailable</div>'; }
+}
+
+async function poll(){
+  try{
+    const d = await (await fetch("/api/all", {cache:"no-store"})).json();
+    HOSTS = d.totals.hosts_total;
+    stats = {now: d.now};
+    d.hosts.forEach(h => stats[h.host] = h);
     document.getElementById("up").textContent = d.totals.hosts_up+"/"+d.totals.hosts_total;
     document.getElementById("tok").textContent = num(d.totals.tokens_window);
     document.getElementById("req").textContent = num(d.totals.requests_window);
     document.getElementById("edits").textContent = num(d.totals.self_edits);
     document.getElementById("err").textContent = num(d.totals.errors);
-    const s = d.shared_diode||{};
-    document.getElementById("ops").textContent = num(s.operations_total);
-    document.getElementById("pub").textContent = num(s.published_total);
-    document.getElementById("spk").textContent = num(s.spoken_total);
-    document.getElementById("outs").innerHTML = (s.outputs||[]).map(o=>
-      `<div class="out">${esc(typeof o==="string"?o:(o.name||o.command||JSON.stringify(o)))}</div>`).join("");
     document.getElementById("clock").textContent = new Date().toLocaleTimeString();
+    tabs();
   }catch(e){ document.getElementById("clock").textContent = "aggregator unreachable"; }
 }
-tick(); setInterval(tick, 4000);
+(async () => {
+  await poll(); tabs(); render();
+  setInterval(poll, 6000);
+  setInterval(() => { if(active!=="c") render(); }, 15000);
+  setInterval(() => { if(active==="c") renderCommentary(); }, 60000);
+})();
 </script></body></html>
 """
 
 
 class Handler(BaseHTTPRequestHandler):
     hosts = 1
+    commentator = None
 
     def do_GET(self):
-        route = self.path.split("?", 1)[0]
+        parsed = urllib.parse.urlparse(self.path)
+        route, query = parsed.path, urllib.parse.parse_qs(parsed.query)
         if route == "/":
             self._send(200, "text/html; charset=utf-8", PAGE.encode("utf-8"))
         elif route == "/api/all":
-            payload = summarise(collect(self.hosts))
-            payload["now"] = max(
-                [h.get("now") or 0 for h in payload["hosts"] if h.get("now")] or [0]
-            )
-            self._send(200, "application/json", json.dumps(payload).encode("utf-8"), no_store=True)
+            self._json(summarise(collect(self.hosts)))
+        elif route == "/api/transcript":
+            try:
+                n = int(query.get("host", ["1"])[0])
+            except ValueError:
+                n = 1
+            self._json(fetch_transcript(min(max(1, n), self.hosts)))
+        elif route == "/api/commentary":
+            self.commentator.maybe_refresh(force=bool(query.get("force")))
+            self._json(self.commentator.snapshot())
         elif route == "/favicon.ico":
             self._send(204, "image/x-icon", b"")
         else:
             self._send(404, "text/plain", b"not found")
+
+    def _json(self, payload):
+        self._send(200, "application/json", json.dumps(payload).encode("utf-8"), no_store=True)
 
     def _send(self, status, content_type, body, no_store=False):
         self.send_response(status)
@@ -392,10 +728,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     Handler.hosts = args.hosts or host_count()
+    Handler.commentator = Commentator(Handler.hosts)
+    endpoint = summary_endpoint()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    ports = ", ".join(str(stream_port(n)) for n in range(1, Handler.hosts + 1))
-    print(f"aurora overview: {Handler.hosts} host(s) from {ports}")
+    print(f"aurora overview: {Handler.hosts} host(s)")
+    print(f"  commentator: {endpoint[2] if endpoint else 'not configured'}")
     print(f"  http://127.0.0.1:{args.port}/")
+    Handler.commentator.maybe_refresh()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
