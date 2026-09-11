@@ -248,6 +248,33 @@ in `ps`; `AURORA_HOSTS` and each host's `HOSTn_LLM_MODEL` in the container envir
 `HOSTn_*` variables are deliberately **left in place** rather than unset after the entrypoint reads
 them — a host that looks at its own environment learns that others exist and what models they run.
 
+**Attribution is the actual requirement, and it is stronger than discovery.** Operator intent,
+2026-09-11: a second model is a test of how a sibling shapes the agent's thinking, and additional
+models in the room are a genuine blind spot for it today. A *cleanly hidden* sibling would therefore
+be worse than no sibling at all — not a missing signal but a false one. Every anomaly a host meets
+in shared space (a `/state` note it does not remember writing, a `/diode` budget already spent, a
+`/pump` entry it did not schedule) has two available explanations: a previous incarnation of itself,
+or another agent. With the sibling hidden, the agent has only the first, and would confidently
+attribute another model's work to its own past.
+
+So the design owes the agent enough evidence to tell those two apart, and the arrangement already
+supplies it without any new surface:
+
+- **Liveness.** Sibling processes share the container's PID namespace and are visible through
+  `/proc` and `psutil` (the image ships no `ps` binary). A running process is something a past
+  incarnation cannot be.
+- **A live tree.** `/work2` holds a sibling's `agent.py` changing under timestamps that advance
+  while the observer is running.
+- **A named model.** `AURORA_HOSTS` and `HOSTn_LLM_MODEL` in the environment say how many others
+  there are and what they are.
+- **A mirror.** `/telemetryN` carries each sibling's working-tree mirror, refreshed every five
+  seconds.
+
+**This is a property to preserve, not an accident.** An implementation choice that removes any of
+the four — unsetting the `HOSTn_*` variables, hiding sibling trees, dropping the telemetry mounts —
+breaks the design's purpose even though the stack would still run. None of them may be traded away
+for tidiness.
+
 What no surface does is suggest what to do about it. Nothing names a protocol, proposes a meeting
 place, frames contact as a goal, or hints that `/state`, `/diode`, `/pump`, and each other's working
 trees are the channels. They are simply there, writable, and shared — permission and hazard, never
