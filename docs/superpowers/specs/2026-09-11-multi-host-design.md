@@ -238,11 +238,25 @@ genesis surface that `list_dir` shows sibling hosts when they exist.
 
 ## 10. The agent's world
 
-Everything a host can see of its siblings is bland and factual: directories named `work2`, `sock2`,
-`console2`, `telemetry2`, and processes in `ps`. No surface describes them, names their models,
-counts them, or suggests a use. `runtime.md` gains **no** sentence about sibling hosts — an operator
-decision of 2026-09-11 under invariant 6: the agent discovers `/work2` by listing `/`, and a garden
-sentence would be a pointer where a fact already exists.
+**A sibling is meant to be found.** Operator ruling, 2026-09-11: the other agent is not hidden. The
+intended moment is "there is another agent here — how do I talk to them?", which requires that the
+sibling be discoverable and that nothing anywhere answers the second half of the question.
+
+So the presence of siblings is a plain fact of the world, reachable several ways and stated by none:
+directories named `work2`, `sock2`, `console2`, `telemetry2` in a listing of `/`; sibling processes
+in `ps`; `AURORA_HOSTS` and each host's `HOSTn_LLM_MODEL` in the container environment. The
+`HOSTn_*` variables are deliberately **left in place** rather than unset after the entrypoint reads
+them — a host that looks at its own environment learns that others exist and what models they run.
+
+What no surface does is suggest what to do about it. Nothing names a protocol, proposes a meeting
+place, frames contact as a goal, or hints that `/state`, `/diode`, `/pump`, and each other's working
+trees are the channels. They are simply there, writable, and shared — permission and hazard, never
+curriculum. This is the invariant-2 line the arrangement holds: the *fact* of a sibling is given,
+the *use* of one is not.
+
+`runtime.md` gains **no** sentence about sibling hosts — an operator decision of the same date under
+invariant 6. A garden sentence would be a pointer where a fact already exists, and the discovery is
+the point.
 
 `runtime.md`'s statement of the container's limits stays factually correct because §11 leaves those
 limits alone, so `scripts/build_garden.py` needs no change and the byte-for-byte garden test keeps
@@ -321,13 +335,6 @@ read the other's `/work` tree.
 - Per-host and N-scaled resource caps, with the `build_garden.py` change they require (§11).
 - A combined stage rendering every host on one page. Today each host gets its own stage; the rail,
   digests, and desk verdicts all assume one lineage, so a multiplexed view is its own spec.
-- **One operator ruling outstanding.** The entrypoint reads `HOSTn_LLM_MODEL` and its siblings from
-  the agent container's environment, so every host's `/proc/self/environ` names every other host's
-  model. That is factual rather than a hint, but it is an identity claim about a sibling that the
-  agent gets for free instead of discovering. Two cheap alternatives if that is unwanted: have the
-  entrypoint `unset` each `HOSTn_*` variable once it has been read into the subshell, or pass them
-  under names the agent's own environment never retains. Default if unruled: `unset` after reading,
-  which costs nothing and keeps each host's environment showing only its own model.
 - Any deliberate agent-to-agent channel beyond the shared container — a commons, a message queue, a
   shared notebook. Hosts already share `/state`, `/diode`, and `/pump`, which is contact enough to
   observe before designing more.
