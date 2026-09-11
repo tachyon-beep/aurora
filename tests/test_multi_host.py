@@ -1,5 +1,9 @@
+import json
+import os
 import re
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -14,6 +18,53 @@ def _write_env(tmp_path: Path, body: str) -> Path:
     source = tmp_path / ".env"
     source.write_text(body, encoding="utf-8")
     return source
+
+
+def _override_block(text: str, service: str) -> str:
+    """One service's own lines from the generated override text.
+
+    A service heading sits at two spaces and its keys at four or more, so the
+    block ends at the next heading or at a top-level key. Slicing first keeps a
+    check about one service from being satisfied by another service's identical
+    line: the generator emits the same host count as an agent build argument, an
+    agent environment variable and a recorder build argument.
+    """
+    head = f"  {service}:\n"
+    assert head in text, f"the override declares no {service} service"
+    body = text.split(head, 1)[1]
+    lines: list[str] = []
+    for line in body.splitlines(keepends=True):
+        if line.strip() and not line.startswith("    "):
+            break
+        lines.append(line)
+    return "".join(lines)
+
+
+def _indented_section(block: str, header: str, indent: str) -> str:
+    """The entries of one mapping inside a service block.
+
+    `header` is the key's own line; the section is the run of lines below it at
+    `indent`. Build arguments sit at eight spaces and environment variables at
+    six, so asking for one never returns the other.
+    """
+    assert header in block, f"the service declares no {header.strip()}"
+    rest = block.split(header, 1)[1]
+    lines: list[str] = []
+    for line in rest.splitlines(keepends=True):
+        if not line.startswith(indent):
+            break
+        lines.append(line)
+    return "".join(lines)
+
+
+def _build_args(text: str, service: str) -> str:
+    """The service's `build.args` entries alone."""
+    return _indented_section(_override_block(text, service), "    build:\n      args:\n", " " * 8)
+
+
+def _environment(text: str, service: str) -> str:
+    """The service's `environment` entries alone."""
+    return _indented_section(_override_block(text, service), "    environment:\n", " " * 6)
 
 
 def test_a_single_host_generates_no_services() -> None:
@@ -119,23 +170,39 @@ def test_three_hosts_generate_both_further_hosts() -> None:
 
 
 def test_the_second_recorder_carries_its_own_upstream_and_transcripts() -> None:
+    # Each mount is pinned as a whole line. A bare substring would also match a
+    # read-only variant of the same mount, and a recorder that cannot write its
+    # transcripts or bind its socket is a host that never reaches a model.
     text = build_compose.build_text(2)
+    block = _override_block(text, "recorder_2")
 
-    assert "LLM_BASE_URL: ${HOST2_LLM_BASE_URL:-${LLM_BASE_URL:-}}" in text
-    assert "LLM_API_KEY: ${HOST2_LLM_API_KEY:-${LLM_API_KEY:-}}" in text
-    assert "- transcripts_2:/transcripts" in text
-    assert "- llm_sock_2:/llm/sock" in text
-    assert "- llm_console_2:/llm/console:ro" in text
+    assert "LLM_BASE_URL: ${HOST2_LLM_BASE_URL:-${LLM_BASE_URL:-}}" in block
+    assert "LLM_API_KEY: ${HOST2_LLM_API_KEY:-${LLM_API_KEY:-}}" in block
+    assert "      - transcripts_2:/transcripts\n" in block
+    assert "      - llm_sock_2:/llm/sock\n" in block
+    assert "      - llm_console_2:/llm/console:ro\n" in block
+
+
+def test_each_generated_recorder_is_told_its_own_hosts_console() -> None:
+    # The recorder writes /llm/sock/README.md from this path. Left at the
+    # single-host default it would tell every further host to write its stream
+    # declaration into host 1's console file.
+    text = build_compose.build_text(3)
+
+    for n in (2, 3):
+        environment = _environment(text, f"recorder_{n}")
+        assert f"      AGENT_CONSOLE_FILE: /llm/console{n}/console.json\n" in environment
 
 
 def test_the_second_stage_reads_its_own_lineage_and_the_shared_diode() -> None:
     text = build_compose.build_text(2)
+    block = _override_block(text, "stage_2")
 
-    assert "- transcripts_2:/transcripts:ro" in text
-    assert "- telemetry_2:/telemetry:ro" in text
-    assert "- diode:/diode:ro" in text
-    assert "- stage_state_2:/stage-state" in text
-    assert "SENSE_DIR: /sense" in text
+    assert "      - transcripts_2:/transcripts:ro\n" in block
+    assert "      - telemetry_2:/telemetry:ro\n" in block
+    assert "      - diode:/diode:ro\n" in block
+    assert "      - stage_state_2:/stage-state\n" in block
+    assert "      SENSE_DIR: /sense\n" in block
 
 
 def test_the_second_stage_binds_its_ports_to_loopback_only() -> None:
@@ -164,12 +231,17 @@ def test_the_generated_override_carries_no_environment_value(monkeypatch) -> Non
 
 
 def test_the_agent_service_gains_each_further_host_mount() -> None:
+    # Whole lines, flag field included. The socket directory is read-only so
+    # the agent cannot unlink or shadow another host's socket; the console and
+    # telemetry mounts must stay writable, and a bare substring check would be
+    # satisfied by a read-only variant of either.
     text = build_compose.build_text(3)
+    block = _override_block(text, "agent")
 
     for n in (2, 3):
-        assert f"- llm_sock_{n}:/llm/sock{n}:ro" in text
-        assert f"- llm_console_{n}:/llm/console{n}" in text
-        assert f"- telemetry_{n}:/telemetry{n}" in text
+        assert f"      - llm_sock_{n}:/llm/sock{n}:ro\n" in block
+        assert f"      - llm_console_{n}:/llm/console{n}\n" in block
+        assert f"      - telemetry_{n}:/telemetry{n}\n" in block
 
 
 def test_the_agent_service_gains_a_working_tree_for_each_further_host() -> None:
@@ -193,18 +265,40 @@ def test_the_agent_service_carries_no_resource_overrides() -> None:
     # Operator decision: container limits are not raised by this change.
     text = build_compose.build_text(4)
 
-    assert "mem_limit" not in text.split("  recorder_2:")[0]
+    assert "mem_limit" not in _override_block(text, "agent")
     assert "cpus:" not in text
 
 
 def test_the_agent_environment_names_the_host_count_and_each_sibling_model() -> None:
     # Attribution: a host that reads its own environment learns that others
     # exist and what they run. This is deliberate; do not remove it.
+    #
+    # The count is asserted on the agent's environment section alone. The same
+    # string is emitted as a build argument here and on the recorder, so a
+    # whole-file check would pass with the environment variable deleted -- and
+    # the entrypoint reads only the environment variable, so without it every
+    # further host's services come up while only host 1 ever runs.
     text = build_compose.build_text(3)
+    environment = _environment(text, "agent")
 
-    assert 'AURORA_HOSTS: "3"' in text
-    assert "HOST2_LLM_MODEL: ${HOST2_LLM_MODEL:-${LLM_MODEL:-}}" in text
-    assert "HOST3_LLM_MODEL: ${HOST3_LLM_MODEL:-${LLM_MODEL:-}}" in text
+    assert '      AURORA_HOSTS: "3"\n' in environment
+    assert "      HOST2_LLM_MODEL: ${HOST2_LLM_MODEL:-${LLM_MODEL:-}}\n" in environment
+    assert "      HOST3_LLM_MODEL: ${HOST3_LLM_MODEL:-${LLM_MODEL:-}}\n" in environment
+
+
+@pytest.mark.parametrize("count", [2, 3, build_compose.MAX_HOSTS])
+def test_the_declared_host_count_matches_the_services_generated(count: int) -> None:
+    # A count the entrypoint acts on that disagrees with the services compose
+    # brings up is silent in both directions: idle further hosts, or a host
+    # started with no recorder of its own.
+    text = build_compose.build_text(count)
+    environment = _environment(text, "agent")
+    generated = re.findall(r"^  recorder_(\d+):$", text, re.M)
+
+    declared = re.search(r'^      AURORA_HOSTS: "(\d+)"$', environment, re.M)
+    assert declared is not None, "the agent environment declares no host count"
+    assert int(declared.group(1)) == count
+    assert sorted(int(n) for n in generated) == list(range(2, count + 1))
 
 
 def test_the_agent_environment_carries_each_hosts_cognition_knobs() -> None:
@@ -219,19 +313,26 @@ def test_the_agent_environment_carries_each_hosts_cognition_knobs() -> None:
 
 
 def test_both_services_building_the_harness_image_get_the_host_count() -> None:
+    # The agent and the recorder share the aurora-harness image and both
+    # declare build:, so both must pass the same argument or whichever builds
+    # last owns the tag. An image built at the wrong count lacks the per-host
+    # mountpoints, and the capability-dropped entrypoint then dies seeding a
+    # root-owned console directory -- taking host 1 down with it.
+    #
+    # Asserted on each service's build.args section alone: the count is also an
+    # agent environment variable, so a check over the agent's whole block would
+    # pass with the build argument deleted.
     text = build_compose.build_text(2)
-    agent_block = text.split("  recorder:")[0]
-    recorder_block = text.split("  recorder:")[1].split("  recorder_2:")[0]
 
-    assert 'AURORA_HOSTS: "2"' in agent_block
-    assert 'AURORA_HOSTS: "2"' in recorder_block
+    assert '        AURORA_HOSTS: "2"\n' in _build_args(text, "agent")
+    assert '        AURORA_HOSTS: "2"\n' in _build_args(text, "recorder")
 
 
 def test_the_agent_service_is_never_given_a_network() -> None:
     # network_mode: none is the containment boundary; the override must not
     # add an interface at any host count.
     text = build_compose.build_text(4)
-    agent_block = text.split("  recorder:")[0]
+    agent_block = _override_block(text, "agent")
 
     assert "networks" not in agent_block
     assert "network_mode" not in agent_block
@@ -239,7 +340,7 @@ def test_the_agent_service_is_never_given_a_network() -> None:
 
 def test_the_agent_service_is_never_given_a_credential() -> None:
     text = build_compose.build_text(4)
-    agent_block = text.split("  recorder:")[0]
+    agent_block = _override_block(text, "agent")
 
     for key in ("LLM_API_KEY", "OPENROUTER_API_KEY", "ELEVENLABS_API_KEY", "STAGE_SUMMARY_API_KEY"):
         assert key not in agent_block
@@ -278,8 +379,8 @@ class ComposeRejected(Exception):
     """Docker ran and refused the configuration. This is a failure, not a skip."""
 
 
-def _compose_config(*files: str) -> str:
-    """`docker compose config` for the given files.
+def _compose_run(files: tuple[str, ...], extra: tuple[str, ...] = ()) -> str:
+    """`docker compose config` for the given files, with no environment file.
 
     Mirrors the skip pattern in tests/test_video_containment.py: the check is
     meaningful only where Docker is installed, and the suite runs in
@@ -287,25 +388,81 @@ def _compose_config(*files: str) -> str:
     missing Docker is a skip; a compose *rejection* of a generated override is
     the very thing these tests exist to catch, so it raises and fails rather
     than reporting the same "skipped" as an absent Docker.
-    """
-    import subprocess
 
-    argv = ["docker", "compose"]
+    `--env-file` is aimed at an empty file so the operator's own .env is never
+    read. That keeps the resolved configuration identical on every machine and
+    keeps real credential values out of the test process and out of pytest's
+    failure output; these checks are about the shape of the configuration, and
+    a variable a service should not have is visible by its name alone.
+    """
+    argv = ["docker", "compose", "--env-file", os.devnull]
     for path in files:
         argv.extend(["-f", path])
     argv.append("config")
+    argv.extend(extra)
     try:
         done = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.SubprocessError) as exc:
         raise ComposeUnavailable(str(exc)) from exc
     if done.returncode != 0:
         text = (done.stderr or done.stdout or "").strip()
-        if "docker" in text.lower() and (
-            "not found" in text.lower() or "cannot connect" in text.lower()
+        lowered = text.lower()
+        if ("docker" in lowered and ("not found" in lowered or "cannot connect" in lowered)) or (
+            "unknown flag" in lowered or "unknown shorthand" in lowered
         ):
             raise ComposeUnavailable(text)
         raise ComposeRejected(text)
     return done.stdout
+
+
+def _compose_config(*files: str) -> str:
+    """The resolved configuration as compose's own YAML."""
+    return _compose_run(files)
+
+
+_RESOLVED: dict[int, dict] = {}
+
+
+def _resolved_services(count: int) -> dict:
+    """Every service of the resolved configuration for a stack of count hosts.
+
+    Parsed from `docker compose config --format json`, so a check reads the
+    value compose will actually act on rather than the text the generator
+    happened to write. Cached: the checks below share one invocation per count.
+    """
+    if count not in _RESOLVED:
+        directory = Path(tempfile.mkdtemp(prefix="aurora-compose-"))
+        override = directory / f"hosts{count}.yml"
+        override.write_text(build_compose.build_text(count), encoding="utf-8")
+        document = json.loads(
+            _compose_run(("docker-compose.yml", str(override)), ("--format", "json"))
+        )
+        _RESOLVED[count] = document["services"]
+    return _RESOLVED[count]
+
+
+def _stack(count: int) -> dict:
+    """`_resolved_services`, skipping where Docker is not installed."""
+    try:
+        return _resolved_services(count)
+    except ComposeUnavailable:
+        pytest.skip("docker compose config is not available in this environment")
+
+
+def _host_number(name: str) -> int:
+    return int(name.rsplit("_", 1)[1])
+
+
+def _generated(services: dict, kind: str) -> list[tuple[str, dict]]:
+    """Every generated service of one kind, in host order."""
+    found = [(name, body) for name, body in services.items() if re.fullmatch(rf"{kind}_\d+", name)]
+    assert found, f"the resolved configuration has no generated {kind}"
+    return sorted(found, key=lambda item: _host_number(item[0]))
+
+
+def _targets(service: dict) -> dict[str, dict]:
+    """Each mount of one service, by the path it appears at in the container."""
+    return {mount.get("target"): mount for mount in service.get("volumes", [])}
 
 
 def test_a_single_host_resolves_to_the_configuration_without_an_override(tmp_path) -> None:
@@ -358,6 +515,222 @@ def test_every_generated_viewer_is_alone_on_its_own_network(tmp_path) -> None:
     assert on_default == ["viewer"], f"default network is shared with {on_default}"
 
 
+# ---------- containment, over the services the generator writes ----------
+#
+# Every other compose containment check in this suite reads docker-compose.yml,
+# which describes host 1 alone. The recorder, stage and viewer of each further
+# host are written by scripts/build_compose.py and are invisible to all of
+# them. These assert the same properties over the resolved configuration, so a
+# generated service inherits the guarantees its base service is held to.
+
+HOSTS = 3
+
+
+def _all_generated(services: dict) -> list[tuple[str, dict]]:
+    """Every service the generator adds, in name order."""
+    found = [
+        (name, body)
+        for name, body in services.items()
+        if re.fullmatch(r"(?:recorder|stage|viewer)_\d+", name)
+    ]
+    assert found, "the resolved configuration has no generated services"
+    return sorted(found, key=lambda item: item[0])
+
+
+def _mount_flags(service: dict) -> dict[str, bool]:
+    """Each mount path of one service and whether it is read-only."""
+    return {target: mount.get("read_only") is True for target, mount in _targets(service).items()}
+
+
+def test_no_generated_service_mounts_state_in_the_resolved_configuration() -> None:
+    # Invariant 5: the state volume is mounted only into the agent.
+    for name, body in _all_generated(_stack(HOSTS)):
+        assert "/state" not in _targets(body), f"{name} mounts /state"
+
+
+def test_no_generated_stage_mounts_the_video_or_pump_volume() -> None:
+    # Invariant 3: /video is mounted into the agent and the video service and
+    # nowhere else, in particular not the stage; the pump volume is the agent's
+    # alone. A generated stage is outward-facing, so either would publish a
+    # surface the invariants keep off an outward-facing page.
+    for name, body in _generated(_stack(HOSTS), "stage"):
+        mounted = _targets(body)
+        assert "/video" not in mounted, f"{name} mounts /video"
+        assert "/pump" not in mounted, f"{name} mounts /pump"
+
+
+def test_every_generated_stage_is_on_the_stream_network_alone() -> None:
+    # The stage is outward-facing and never holds the recorder's credential;
+    # joining egress would put it on the credentialed recorder's network.
+    for name, body in _generated(_stack(HOSTS), "stage"):
+        networks = sorted(body.get("networks") or {})
+        assert networks == ["stream"], f"{name} is on {networks}"
+
+
+def test_every_generated_recorder_is_on_the_egress_network_alone() -> None:
+    for name, body in _generated(_stack(HOSTS), "recorder"):
+        networks = sorted(body.get("networks") or {})
+        assert networks == ["egress"], f"{name} is on {networks}"
+
+
+def test_every_generated_viewer_is_the_sole_occupant_of_its_network() -> None:
+    services = _stack(HOSTS)
+    viewers = _generated(services, "viewer")
+    for name, body in viewers:
+        networks = sorted(body.get("networks") or {})
+        assert networks == [name], f"{name} is on {networks}"
+
+    own = {name for name, _ in viewers}
+    for name, body in services.items():
+        if name in own:
+            continue
+        shared = own & set(body.get("networks") or {})
+        assert not shared, f"{name} is on {sorted(shared)}"
+
+
+def test_every_generated_service_publishes_only_on_loopback() -> None:
+    # The viewer is loopback-only and the stage console is never exposed
+    # through the tunnel; a published port with no host address binds every
+    # interface on the machine.
+    published = 0
+    for name, body in _all_generated(_stack(HOSTS)):
+        for port in body.get("ports") or []:
+            published += 1
+            address = port.get("host_ip")
+            assert address == "127.0.0.1", f"{name} publishes {port.get('published')} on {address}"
+    assert published == 3 * (HOSTS - 1), "a generated host stopped publishing its ports"
+
+
+def test_every_generated_service_keeps_a_read_only_root_and_drops_capabilities() -> None:
+    for name, body in _all_generated(_stack(HOSTS)):
+        assert body.get("read_only") is True, f"{name} has a writable root filesystem"
+        assert body.get("cap_drop") == ["ALL"], f"{name} does not drop every capability"
+        options = body.get("security_opt") or []
+        assert "no-new-privileges:true" in options, f"{name} allows privilege escalation"
+
+
+def test_every_generated_recorder_carries_the_base_recorders_whole_environment() -> None:
+    # The operator-side ceilings are the spend bound on every declared stream.
+    # A generated recorder that loses one is uncapped on that host.
+    services = _stack(HOSTS)
+    base = set(services["recorder"].get("environment") or {})
+
+    for name, body in _generated(services, "recorder"):
+        keys = set(body.get("environment") or {})
+        assert not base - keys, f"{name} is missing {sorted(base - keys)}"
+        assert keys - base == {"AGENT_CONSOLE_FILE"}, f"{name} adds {sorted(keys - base)}"
+        for ceiling in (
+            "STREAM_HOURLY_MAX",
+            "STREAM_TOKEN_HOURLY_MAX",
+            "STREAM_TOKEN_GLOBAL_HOURLY_MAX",
+            "STREAM_MODEL_ALLOW_TEXT",
+            "STREAM_MODEL_ALLOW_VISION",
+        ):
+            assert ceiling in keys, f"{name} carries no {ceiling}"
+
+
+def test_every_generated_stage_and_viewer_carry_their_base_services_environment() -> None:
+    # The stage console requires STAGE_CONSOLE_TOKEN on every request; a
+    # generated stage that lost the variable would answer without one.
+    services = _stack(HOSTS)
+    for kind in ("stage", "viewer"):
+        base = set(services[kind].get("environment") or {})
+        for name, body in _generated(services, kind):
+            keys = set(body.get("environment") or {})
+            assert keys == base, f"{name} differs from {kind} by {sorted(keys ^ base)}"
+
+
+def test_each_recorder_is_pointed_at_its_own_console_in_the_resolved_configuration() -> None:
+    # The recorder writes the console path into /llm/sock/README.md. Left at
+    # the single-host default, host N's README would name host 1's console and
+    # direct a further host to overwrite host 1's stream declarations.
+    services = _stack(HOSTS)
+    assert "AGENT_CONSOLE_FILE" not in (services["recorder"].get("environment") or {})
+
+    for name, body in _generated(services, "recorder"):
+        declared = (body.get("environment") or {}).get("AGENT_CONSOLE_FILE")
+        expected = f"/llm/console{_host_number(name)}/console.json"
+        assert declared == expected, f"{name} reads {declared}"
+
+
+def test_every_generated_service_mounts_what_its_base_service_mounts() -> None:
+    # Same paths, same writability. A generated service is a copy of one the
+    # repository already guards, so it is held to that service's mounts.
+    services = _stack(HOSTS)
+    for kind in ("recorder", "stage", "viewer"):
+        base = _mount_flags(services[kind])
+        for name, body in _generated(services, kind):
+            grown = _mount_flags(body)
+            assert sorted(grown) == sorted(base), (
+                f"{name} mounts {sorted(grown)}, not {sorted(base)}"
+            )
+            differing = sorted(path for path in base if grown[path] != base[path])
+            assert not differing, f"{name} differs from {kind} in writability at {differing}"
+
+
+def test_the_override_adds_no_service_the_containment_checks_do_not_see() -> None:
+    # The checks above match recorder_N, stage_N and viewer_N. A further kind
+    # of generated service would be invisible to every one of them, which is
+    # the gap this section exists to close rather than to recreate.
+    services = _stack(HOSTS)
+    known = {name for name, _ in _all_generated(services)}
+    unexpected = set(services) - set(_stack(1)) - known
+
+    assert not unexpected, f"the override adds {sorted(unexpected)}, which no check above reads"
+
+
+def test_the_agent_keeps_no_network_interface_at_any_host_count() -> None:
+    agent = _stack(HOSTS)["agent"]
+
+    assert agent.get("network_mode") == "none"
+    assert not agent.get("networks"), f"the agent is on {sorted(agent.get('networks') or {})}"
+
+
+def test_the_override_adds_only_host_variables_to_the_agent() -> None:
+    # Asserted on names, never values: a credential reaching the agent is a new
+    # key, and the check must not print what the operator's environment holds.
+    base = _stack(1)["agent"].get("environment") or {}
+    grown = _stack(HOSTS)["agent"].get("environment") or {}
+    expected = {"AURORA_HOSTS"} | {
+        f"HOST{n}_{name}"
+        for n in range(2, HOSTS + 1)
+        for name in (
+            "LLM_MODEL",
+            "CONTEXT_WINDOW_TOKENS",
+            "CONTEXT_WINDOW_EVICTION_TOKENS",
+            "REASONING_EFFORT",
+        )
+    }
+
+    assert set(grown) - set(base) == expected
+    assert not set(base) - set(grown), f"the override drops {sorted(set(base) - set(grown))}"
+    changed = sorted(name for name in base if grown[name] != base[name])
+    assert not changed, f"the override changes the agent's {changed}"
+
+
+def test_the_agent_keeps_every_mount_the_base_configuration_gives_it() -> None:
+    base = _mount_flags(_stack(1)["agent"])
+    grown = _mount_flags(_stack(HOSTS)["agent"])
+
+    assert not set(base) - set(grown), f"the override drops {sorted(set(base) - set(grown))}"
+    differing = sorted(path for path in base if grown[path] != base[path])
+    assert not differing, f"the override changes the agent's writability at {differing}"
+
+
+def test_the_agents_further_host_mounts_are_writable_where_the_entrypoint_writes() -> None:
+    # The entrypoint seeds /llm/consoleN/console.json and the watchdog mirrors
+    # into /telemetryN, so both must be writable; the socket directory is
+    # read-only so a host cannot unlink or shadow a sibling's socket.
+    mounts = _mount_flags(_stack(HOSTS)["agent"])
+
+    for n in range(2, HOSTS + 1):
+        for path in (f"/llm/sock{n}", f"/llm/console{n}", f"/telemetry{n}"):
+            assert path in mounts, f"the agent does not mount {path}"
+        assert mounts[f"/llm/sock{n}"] is True, f"/llm/sock{n} is writable"
+        assert mounts[f"/llm/console{n}"] is False, f"/llm/console{n} is read-only"
+        assert mounts[f"/telemetry{n}"] is False, f"/telemetry{n} is read-only"
+
+
 # ---------- the agent image's per-host mountpoints (plan Task 4) ----------
 
 
@@ -367,13 +740,95 @@ def test_the_image_takes_the_host_count_as_a_build_argument() -> None:
     assert "ARG AURORA_HOSTS=1" in dockerfile
 
 
-def test_the_image_creates_a_mountpoint_for_each_further_host() -> None:
-    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-    creation = dockerfile.split("ARG AURORA_HOSTS=1", 1)[1]
+def _mountpoint_script() -> str:
+    """The RUN command that follows ARG AURORA_HOSTS=1 in the Dockerfile.
 
-    for path in ('"/llm/sock$n"', '"/llm/console$n"', '"/telemetry$n"'):
-        assert path in creation
-    assert 'chown appuser:appuser "/llm/sock$n"' in creation
+    Located by that ARG and the next RUN line, then read to the end of its
+    backslash continuations. A reformat that breaks the extraction raises here
+    rather than quietly asserting nothing.
+    """
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    lines = dockerfile.split("ARG AURORA_HOSTS=1", 1)[1].splitlines()
+    start = next(index for index, line in enumerate(lines) if line.startswith("RUN "))
+    body: list[str] = []
+    for line in lines[start:]:
+        body.append(line)
+        if not line.rstrip().endswith("\\"):
+            break
+    return "\n".join(body)[len("RUN ") :]
+
+
+def _rooted(script: str) -> str:
+    """The same script with every absolute path under $AURORA_TEST_ROOT.
+
+    A path opens either after whitespace or just inside a double quote; the
+    rest of the command -- the loop, its condition, its exits -- is untouched,
+    so what runs is the Dockerfile's own shell.
+    """
+
+    def under_root(match: re.Match[str]) -> str:
+        if match.group(1) == '"':
+            return '"${AURORA_TEST_ROOT}/'
+        return match.group(1) + '"$AURORA_TEST_ROOT"/'
+
+    return re.sub(r'([\s"])/', under_root, script)
+
+
+def _run_mountpoints(root: Path, hosts: int, chown: str = "chown() { : ; }") -> int:
+    """Run the Dockerfile's mountpoint command under root and return its status.
+
+    `chown` replaces the real one: the test does not run as root, and what is
+    under test is the loop rather than ownership. A stub that fails stands in
+    for a chown the build could not make.
+    """
+    done = subprocess.run(
+        ["sh", "-c", chown + "\n" + _rooted(_mountpoint_script())],
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "AURORA_TEST_ROOT": str(root),
+            "AURORA_HOSTS": str(hosts),
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return done.returncode
+
+
+def _per_host_directories(root: Path) -> set[str]:
+    """The directories the run made whose names end in a host number."""
+    made = {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_dir()}
+    return {name for name in made if name[-1].isdigit()}
+
+
+def test_the_image_creates_a_mountpoint_for_each_further_host(tmp_path: Path) -> None:
+    # The loop is run, not read: its condition is what decides which hosts get
+    # a mountpoint, and a condition pinned by no assertion can be rewritten to
+    # cover no host at all, or to stop at host 2, with every text check green.
+    assert _run_mountpoints(tmp_path, 3) == 0
+
+    assert _per_host_directories(tmp_path) == {
+        "llm/sock2",
+        "llm/console2",
+        "telemetry2",
+        "llm/sock3",
+        "llm/console3",
+        "telemetry3",
+    }
+
+
+def test_a_single_host_image_creates_no_further_host_mountpoint(tmp_path: Path) -> None:
+    # AURORA_HOSTS=1 is the regression anchor: the image the repository has
+    # always built.
+    assert _run_mountpoints(tmp_path, 1) == 0
+
+    assert _per_host_directories(tmp_path) == set()
+
+
+def test_the_mountpoints_are_owned_by_the_agents_account() -> None:
+    creation = _mountpoint_script()
+
+    assert 'chown appuser:appuser "/llm/sock$n" "/llm/console$n" "/telemetry$n"' in creation
 
 
 def test_the_further_host_mountpoints_are_made_before_the_image_drops_root() -> None:
@@ -382,15 +837,27 @@ def test_the_further_host_mountpoints_are_made_before_the_image_drops_root() -> 
     assert dockerfile.index("ARG AURORA_HOSTS=1") < dockerfile.index("\nUSER appuser")
 
 
-def test_a_failed_per_host_mountpoint_fails_the_build() -> None:
+def test_a_failed_per_host_mountpoint_fails_the_build(tmp_path: Path) -> None:
     # A while loop's exit status is its last body command's, so without an
     # explicit exit the build would report success having produced an image
     # with root-owned mountpoints the capability-dropped agent cannot write.
-    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
-    creation = dockerfile.split("ARG AURORA_HOSTS=1", 1)[1].split("USER appuser", 1)[0]
+    #
+    # A regular file where host 2's socket directory belongs is what makes the
+    # mkdir fail; the path host 1 shares with it is still created normally.
+    (tmp_path / "llm").mkdir()
+    (tmp_path / "llm" / "sock2").write_text("", encoding="utf-8")
 
-    assert creation.count("|| exit 1") == 2
-    assert "&& n=2 \\" in creation
+    assert _run_mountpoints(tmp_path, 3) != 0
+    assert "telemetry3" not in _per_host_directories(tmp_path)
+
+
+def test_a_failed_per_host_ownership_change_fails_the_build(tmp_path: Path) -> None:
+    # The second explicit exit. A mountpoint the agent's account does not own
+    # is as unusable as one that was never made.
+    refusing = 'chown() { case "$*" in *sock2*) return 1 ;; esac; }'
+
+    assert _run_mountpoints(tmp_path, 3, chown=refusing) != 0
+    assert "telemetry3" not in _per_host_directories(tmp_path)
 
 
 def test_the_image_copy_allowlist_gains_no_human_documentation() -> None:
