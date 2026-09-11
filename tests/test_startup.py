@@ -217,3 +217,105 @@ def test_the_workspace_copy_ships_no_transcript_tooling() -> None:
     workspace = next(line for line in dockerfile.splitlines() if " /opt/agent/" in line)
 
     assert "parse_transcripts" not in workspace
+
+
+def test_the_entrypoint_starts_a_loop_for_each_host_past_the_first() -> None:
+    script = _read("entrypoint.sh")
+
+    assert 'while [ "$n" -le "$AURORA_HOSTS" ]' in script
+    assert "python watchdog.py || true" in script
+
+
+def test_every_further_host_gets_its_own_tree_socket_and_telemetry() -> None:
+    script = _read("entrypoint.sh")
+
+    assert 'cp -r /opt/agent/. "/work$n/"' in script
+    assert 'LLM_SOCKET_PATH="/llm/sock$n/core.sock"' in script
+    assert 'TELEMETRY_DIR="/telemetry$n"' in script
+    assert 'BUILD_DIR="/build/host$n"' in script
+
+
+def test_every_further_host_seeds_its_console_only_when_absent() -> None:
+    script = _read("entrypoint.sh")
+
+    assert '[ -e "/llm/console$n/console.json" ]' in script
+
+
+def test_the_further_host_loops_run_before_the_handoff_to_host_one() -> None:
+    script = _read("entrypoint.sh")
+
+    assert script.index('while [ "$n" -le "$AURORA_HOSTS" ]') < script.index(
+        "exec python watchdog.py"
+    )
+
+
+def test_the_build_area_is_scoped_per_host_only_when_a_sibling_exists() -> None:
+    # /build is wiped at every incarnation boundary. Left shared, host 1
+    # finishing a life would destroy a sibling's half-finished build.
+    script = _read("entrypoint.sh")
+
+    assert 'if [ "$AURORA_HOSTS" -gt 1 ]; then' in script
+    assert "export BUILD_DIR=/build/host1" in script
+    assert "export CARGO_HOME=/build/host1/.cargo" in script
+
+
+def test_a_single_host_entrypoint_starts_no_further_loop(tmp_path) -> None:
+    # The loop body must not execute at AURORA_HOSTS=1, which is the whole of
+    # the "works the same" guarantee inside the container.
+    marker = tmp_path / "started"
+    script = f"""set -eu
+AURORA_HOSTS="${{AURORA_HOSTS:-1}}"
+n=2
+while [ "$n" -le "$AURORA_HOSTS" ]; do
+    echo tick >> {marker}
+    n=$((n + 1))
+done
+"""
+    subprocess.run(["sh", "-c", script], check=True, timeout=30)
+
+    assert not marker.exists()
+
+
+def test_a_host_tree_is_emptied_rather_than_removed() -> None:
+    # /workN is a tmpfs mountpoint: rm -rf on it exits 1 with EBUSY, and the
+    # loop body's inherited set -e would end that host for the life of the
+    # container. The test below runs on a plain directory and cannot catch
+    # this, so pin the idiom in the script itself.
+    script = _read("entrypoint.sh")
+
+    assert 'find "/work$n" -mindepth 1 -maxdepth 1 -exec rm -rf {} +' in script
+    assert 'rm -rf "/work$n"' not in script
+
+
+def test_a_crashing_host_watchdog_is_restarted_with_a_fresh_tree(tmp_path) -> None:
+    # The supervisor loop is a further host's equivalent of the container
+    # replacement tier that only host 1 has.
+    work = tmp_path / "work2"
+    seed = tmp_path / "opt"
+    seed.mkdir()
+    (seed / "agent.py").write_text("seed\n", encoding="utf-8")
+    marker = tmp_path / "starts"
+    script = f"""set -eu
+mkdir -p "{work}"
+cp -r "{seed}/." "{work}/"
+(
+    while true; do
+        cd "{work}"
+        cat agent.py >> {marker}
+        sh -c 'echo edited > agent.py; exit 1' || true
+        cd /
+        find "{work}" -mindepth 1 -maxdepth 1 -exec rm -rf {{}} +
+        cp -r "{seed}/." "{work}/"
+        sleep 0.05
+    done
+) &
+sleep 0.4
+kill $! 2>/dev/null || true
+"""
+    subprocess.run(["sh", "-c", script], check=True, timeout=30)
+
+    # Every iteration begins with a tree restored from the image, so each
+    # recorded line is the seed rather than the edit the previous one made.
+    recorded = marker.read_text(encoding="utf-8").split()
+    assert len(recorded) >= 2
+    assert set(recorded) == {"seed"}
