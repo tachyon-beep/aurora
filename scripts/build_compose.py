@@ -81,6 +81,7 @@ def _recorder(n: int) -> str:
       STREAM_MODEL_ALLOW_VISION: {fallback(n, "STREAM_MODEL_ALLOW_VISION")}
       STREAM_UPSTREAM_URL: {fallback(n, "STREAM_UPSTREAM_URL")}
       TRANSCRIPT_DIR: /transcripts
+      AGENT_CONSOLE_FILE: /llm/console{n}/console.json
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

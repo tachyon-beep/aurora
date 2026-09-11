@@ -232,7 +232,6 @@ def test_every_further_host_gets_its_own_tree_socket_and_telemetry() -> None:
     assert 'cp -r /opt/agent/. "/work$n/"' in script
     assert 'LLM_SOCKET_PATH="/llm/sock$n/core.sock"' in script
     assert 'TELEMETRY_DIR="/telemetry$n"' in script
-    assert 'BUILD_DIR="/build/host$n"' in script
 
 
 def test_every_further_host_seeds_its_console_only_when_absent() -> None:
@@ -249,23 +248,57 @@ def test_the_further_host_loops_run_before_the_handoff_to_host_one() -> None:
     )
 
 
-def test_the_build_area_is_scoped_per_host_only_when_a_sibling_exists() -> None:
-    # /build is wiped at every incarnation boundary. Left shared, host 1
-    # finishing a life would destroy a sibling's half-finished build.
+def test_the_build_area_is_one_shared_development_environment() -> None:
+    # Operator ruling, 2026-09-11: /build is shared by every host and
+    # deconflicting it is the hosts' own responsibility, which is the point.
+    # Any host's incarnation boundary clears it for all of them, which also
+    # keeps the garden's statement that /build is cleared when a session ends
+    # true at every host count. Scoping it per host would falsify that.
     script = _read("entrypoint.sh")
 
-    assert 'if [ "$AURORA_HOSTS" -gt 1 ]; then' in script
-    assert "export BUILD_DIR=/build/host1" in script
-    assert "export CARGO_HOME=/build/host1/.cargo" in script
+    assert "/build/host" not in script
+    assert "BUILD_DIR" not in script
+    assert "CARGO_HOME" not in script
+
+
+def test_the_per_host_supervisor_runs_in_the_background() -> None:
+    # Without the trailing &, the entrypoint blocks inside host 2's supervisor
+    # loop, host 1's watchdog is never exec'd, and host 1 has no agent at all.
+    script = _read("entrypoint.sh")
+    loop = script.split('while [ "$n" -le "$AURORA_HOSTS" ]', 1)[1]
+
+    assert "\n    ) &\n" in loop
+    assert loop.index("\n    ) &\n") < loop.index("n=$((n + 1))")
+
+
+def test_a_failed_tree_restore_does_not_end_the_host() -> None:
+    # The loop body inherits set -e. An agent (or a sibling, since hosts share
+    # each other's trees) can leave a mode-000 directory behind, which would
+    # make the wipe exit non-zero and end that host for the life of the
+    # container. Modes are restored first and every step tolerates failure, so
+    # a bad iteration retries rather than terminating the host.
+    script = _read("entrypoint.sh")
+    loop = script.split("while true; do", 1)[1]
+
+    assert 'chmod -R u+rwX "/work$n" 2>/dev/null || true' in loop
+    assert 'find "/work$n" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true' in loop
+    assert 'cp -r /opt/agent/. "/work$n/" || true' in loop
 
 
 def test_a_single_host_entrypoint_starts_no_further_loop(tmp_path) -> None:
     # The loop body must not execute at AURORA_HOSTS=1, which is the whole of
-    # the "works the same" guarantee inside the container.
+    # the "works the same" guarantee inside the container. Run the REAL loop
+    # lifted from entrypoint.sh, not a hand-written copy of it: a copy would
+    # keep passing if the file's own counter started at 1.
     marker = tmp_path / "started"
+    real = _read("entrypoint.sh")
+    counter = next(li for li in real.splitlines() if li.strip().startswith("n="))
+    head = 'AURORA_HOSTS="${AURORA_HOSTS:-1}"'
+    assert head in real
+
     script = f"""set -eu
-AURORA_HOSTS="${{AURORA_HOSTS:-1}}"
-n=2
+{head}
+{counter}
 while [ "$n" -le "$AURORA_HOSTS" ]; do
     echo tick >> {marker}
     n=$((n + 1))
@@ -273,7 +306,16 @@ done
 """
     subprocess.run(["sh", "-c", script], check=True, timeout=30)
 
-    assert not marker.exists()
+    assert not marker.exists(), "a further-host loop ran at AURORA_HOSTS=1"
+
+
+def test_the_further_host_counter_starts_past_host_one() -> None:
+    # Pins the counter the test above lifts, so an off-by-one cannot make both
+    # of them agree on the wrong value.
+    script = _read("entrypoint.sh")
+    loop_start = script.index('while [ "$n" -le "$AURORA_HOSTS" ]')
+
+    assert "\nn=2\n" in script[:loop_start]
 
 
 def test_a_host_tree_is_emptied_rather_than_removed() -> None:

@@ -6,6 +6,13 @@ import threading
 import time
 
 CONSOLE_FILE = os.environ.get("LLM_CONSOLE_FILE", "/llm/console/console.json")
+# The same console file as the agent reaches it. CONSOLE_FILE above is this
+# recorder's own view; with several hosts each recorder mounts its own console
+# volume at /llm/console, while the agent sees that host's console at
+# /llm/consoleN. The README below is written into an agent-readable volume, so
+# it must name the agent's path or it would direct one host to write another's
+# console.
+AGENT_CONSOLE_FILE = os.environ.get("AGENT_CONSOLE_FILE", "/llm/console/console.json")
 POLL_SECONDS = 5
 CONSOLE_MAX_BYTES = 65_536
 MAX_STREAMS = 8
@@ -426,7 +433,7 @@ def compose_body(body_bytes, settings, allowance=0):
     return json.dumps(data).encode("utf-8"), None
 
 
-README_TEXT = """the sockets in this directory are model endpoints. each accepts POST
+README_TEMPLATE = """the sockets in this directory are model endpoints. each accepts POST
 /api/v1/chat/completions and nothing else.
 
 core.sock is always present and forwards requests unmodified.
@@ -435,7 +442,7 @@ core.sock and the declared sockets are served by different upstream
 endpoints: a model identifier accepted on one may not be accepted on the
 other.
 
-additional sockets appear when a declaration in /llm/console/console.json is
+additional sockets appear when a declaration in %CONSOLE% is
 accepted. that file has two fields:
   enable_streams: boolean
   streams: an object mapping a name to its configuration
@@ -477,6 +484,18 @@ streams.json. the model identifiers a declaration may set are listed in
 models.json; each entry states whether that model accepts image content
 in messages.
 """
+
+
+def readme_text(console_path=None):
+    """The socket directory's protocol description, naming the agent's console path.
+
+    Defaults to AGENT_CONSOLE_FILE, which is the single-host path unless the
+    operator's compose override gives this recorder its host's own.
+    """
+    return README_TEMPLATE.replace("%CONSOLE%", console_path or AGENT_CONSOLE_FILE)
+
+
+README_TEXT = readme_text("/llm/console/console.json")
 
 
 def render_state(
@@ -542,7 +561,7 @@ def write_state(path, state):
 def write_readme(sock_dir):
     """Write the socket directory's protocol description."""
     with open(os.path.join(sock_dir, "README.md"), "w", encoding="utf-8") as f:
-        f.write(README_TEXT)
+        f.write(readme_text())
 
 
 def write_models(sock_dir):
