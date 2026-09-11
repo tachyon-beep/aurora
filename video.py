@@ -802,6 +802,16 @@ def _valid_duration(value):
     return total
 
 
+# The manifest reaches ffmpeg as "-frames:v 1", so only a video stream is ever
+# needed and audio is never used. The muxed rendition comes first because the
+# android client this resolver asks still publishes one, which is the path in
+# use; the video-only variants follow so that a video published as separate
+# video-only and audio-only renditions - which is how the upstream now serves
+# live streams, and which blinded the sense service - still resolves rather
+# than yielding a payload with no url and failing silently.
+STILL_FORMAT_SELECTOR = "best[height<=720]/bv*[height<=720]/best/bv*"
+
+
 def resolve_binding(video_id):
     """Resolve a video to its duration and media manifest; None when unavailable.
 
@@ -824,7 +834,7 @@ def resolve_binding(video_id):
             "--extractor-args",
             "youtube:player_client=android",
             "-f",
-            "best[height<=720]",
+            STILL_FORMAT_SELECTOR,
             f"https://www.youtube.com/watch?v={vid}",
         ],
         timeout=RESOLVE_TIMEOUT_SECONDS,

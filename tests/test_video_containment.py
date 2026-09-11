@@ -493,3 +493,25 @@ def test_the_generated_agent_surfaces_name_no_platform():
     assert "youtube" not in rendered.lower()
     assert "googlevideo" not in rendered.lower()
     assert "ytimg" not in rendered.lower()
+
+
+def test_the_still_selector_survives_a_video_only_publication() -> None:
+    # The manifest is consumed as "ffmpeg -frames:v 1", so audio is never
+    # needed. A selector that can only match a combined rendition yields a
+    # payload with no url and resolve_binding fails silently - the failure that
+    # left the sense service blind for hours while reporting its feeds active.
+    source = read("video.py")
+    line = next(li for li in source.splitlines() if li.startswith("STILL_FORMAT_SELECTOR ="))
+    selector = line.split("=", 1)[1].strip().strip('"')
+    alternatives = selector.split("/")
+
+    assert alternatives[0] == "best[height<=720]", "the working muxed path stays first"
+    assert any(a.startswith("bv") for a in alternatives), "a video-only fallback must exist"
+
+
+def test_the_resolver_uses_the_named_selector_not_a_literal() -> None:
+    source = read("video.py")
+    call = source.split("youtube:player_client=android", 1)[1][:120]
+
+    assert "STILL_FORMAT_SELECTOR" in call
+    assert '"best[height<=720]"' not in call
