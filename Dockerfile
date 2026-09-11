@@ -45,8 +45,21 @@ COPY --chown=appuser:appuser garden_export/ /garden/
 
 # Pre-create named-volume mountpoints owned by uid 1000. Docker copies this
 # ownership into each newly created empty volume; startup never clears them.
+# Hosts past the first each carry their own socket, console and telemetry
+# volumes, so the image needs their mountpoints too: a volume created against a
+# missing mountpoint is root-owned, and this container drops every capability.
+# The count is a build argument because the image is built before compose reads
+# it; changing AURORA_HOSTS therefore needs a rebuild, as the stream allow-lists
+# already do.
+ARG AURORA_HOSTS=1
 RUN mkdir -p /diode /transcripts /state /telemetry /llm/sock /llm/console /build /vendor /corpus /sense /pump /video \
-    && chown appuser:appuser /diode /transcripts /state /telemetry /llm /llm/sock /llm/console /build /pump /video
+    && chown appuser:appuser /diode /transcripts /state /telemetry /llm /llm/sock /llm/console /build /pump /video \
+    && n=2 \
+    && while [ "$n" -le "$AURORA_HOSTS" ]; do \
+         mkdir -p "/llm/sock$n" "/llm/console$n" "/telemetry$n" \
+         && chown appuser:appuser "/llm/sock$n" "/llm/console$n" "/telemetry$n"; \
+         n=$((n + 1)); \
+       done
 
 USER appuser
 WORKDIR /opt/agent
