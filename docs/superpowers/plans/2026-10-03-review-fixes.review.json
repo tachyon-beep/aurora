@@ -1,0 +1,732 @@
+{
+  "verdict": "CHANGES_REQUESTED",
+  "summary": "Plan has 11 blocking issues after deduplication across five reviewers and 18 warnings. No hallucinations: every symbol, path and line reference verified. The blockers are fixes that leave their finding partly open (T2/T3 writers, T7 stream_credential_present, T9 whole-body relay, T2 console clobber), tests that fail or hang as specified (T5 AST guard, T1/T2/T4 barrier vs loop-stop, FIFO hang guard, T10 AF_UNIX, T14 semaphore release), and deploy-time consequences the plan does not name (lineage boundary, T11 port hand-off, T7/T9 operator-config outcomes). No ledger ruling is reversed. Ten conflicts resolved; one (Q4 with Task 7) flagged for human confirmation.",
+  "plan_file": "docs/superpowers/plans/2026-10-03-review-fixes.md",
+  "edit_list": "/tmp/claude-1000/-home-john-aurora/c4b6b014-6885-45d8-b51d-7ea4774647f8/scratchpad/planreview/synthesis-edits.md",
+  "reviewed_at": "2026-10-02T23:34:48Z",
+  "reviewers": [
+    "reality",
+    "architecture",
+    "quality",
+    "systems",
+    "general"
+  ],
+  "blocking_issues": [
+    {
+      "id": "B4",
+      "source": [
+        "architecture",
+        "systems",
+        "quality"
+      ],
+      "tasks": [
+        1,
+        3,
+        6,
+        7,
+        9,
+        10,
+        11
+      ],
+      "issue": "No deployment section: deploying groups A and B rebuilds aurora-harness and recreates the agent container (a lineage boundary); Task 11's port-8092 hand-off, rollback orphan and stale override are unordered",
+      "evidence": "Dockerfile:33,34,43 copy proxy.py, recorder_streams.py, watchdog.py, entrypoint.sh, pump.py. stage_console has no depends_on; the override is gitignored, so `up` without prepare_host.sh leaves stage_n on 8092+10(n-1) with no stage_console_n; plain `up -d` on rollback leaves an orphan stage_console holding 8092.",
+      "severity": "High",
+      "likelihood": "Likely",
+      "reversibility": "Irreversible",
+      "priority_score": 18,
+      "resolution": "Add a 'Deployment (operator steps; not executed by this plan)' section naming the lineage boundary and who schedules it, the sequence prepare_host.sh -> build -> up -d --remove-orphans in both directions, the pre-deploy checks from B3, and the cloudflared smoke test. Make depends_on: [stage] required on stage_console (and [stage_n] on stage_console_n)."
+    },
+    {
+      "id": "B2",
+      "source": [
+        "systems",
+        "general",
+        "architecture"
+      ],
+      "tasks": [
+        2
+      ],
+      "issue": "Task 2's 'unreadable' fallback rewrites console.json as {\"commands\": [], \"variables\": {}}, silently wiping the agent's gate variables; the new 1 MiB cap moves files that parse today into this path. The absent-file case (diode recreates, video does not) is also left unresolved.",
+      "evidence": "diode.consume_batch (diode.py:524-534) sets data = {} then _replace_json; video.consume_batch (video.py:349) writes nothing when idle. Systems: in multi-host this reads as a sibling attack. Item 6's test as written does not detect the clobber.",
+      "severity": "High",
+      "likelihood": "Likely",
+      "reversibility": "Difficult",
+      "priority_score": 12,
+      "resolution": "Split the cases. Absent: keep the diode's recreate, stated explicitly. Unreadable, over cap, or non-regular: never rewrite; return ([], {}), one factual output line, reason in state.json, last-good variables for help/state. Item 6's test asserts the file bytes and fetch_history survive a hostile cycle."
+    },
+    {
+      "id": "B6",
+      "source": [
+        "quality",
+        "general"
+      ],
+      "tasks": [
+        14
+      ],
+      "issue": "Task 14 permits releasing the request semaphore in shutdown_request, which the 503 fast path reaches without having acquired",
+      "evidence": "ThreadingMixIn.process_request_thread calls shutdown_request in its own finally; BoundedSemaphore.release raises ValueError on over-release, escaping the accept loop.",
+      "severity": "High",
+      "likelihood": "Certain",
+      "reversibility": "Easy",
+      "priority_score": 9,
+      "resolution": "Release only in an overridden process_request_thread finally; never in shutdown_request. Test the 503 path with a stub socket and full semaphore: no thread spawned, no ValueError on shutdown_request; cover handle_error and shutdown() with permits held."
+    },
+    {
+      "id": "B9",
+      "source": [
+        "general"
+      ],
+      "tasks": [
+        7
+      ],
+      "issue": "A second consumer of STREAM_BASE_URL is untouched: recorder_streams.stream_credential_present() would reject every declaration for a host configured only through HOST_STREAM_BASE_URL",
+      "evidence": "recorder_streams.py:163-176 reads STREAM_BASE_URL and OPENROUTER_API_KEY directly; evaluate_console rejects with 'streams are not available' (:145) and publishes an empty models.json while upstream_for forwards correctly.",
+      "severity": "High",
+      "likelihood": "Certain",
+      "reversibility": "Easy",
+      "priority_score": 9,
+      "resolution": "Task 7 item 2 names stream_credential_present as resolving the same pair via the new _resolve_pair helper; add the test 'host stream URL only: declarations accepted, models.json non-empty'."
+    },
+    {
+      "id": "B3",
+      "source": [
+        "systems",
+        "architecture"
+      ],
+      "tasks": [
+        7,
+        9
+      ],
+      "issue": "Tasks 7 and 9 turn working-by-accident operator configurations into lineage-ending outcomes on the first request after rebuild, and the plan does not name it",
+      "evidence": "chassis.classify_error (chassis.py:208-233): a 3xx (non-4xx) is transient -> 5 retries -> exit 44 -> lineage paused; a 401 from a host URL without its key is invalid_request -> repair -> tombstone -> exit 43 -> tier ladder on every incarnation. Today a redirecting LLM_BASE_URL works (and leaks the key); a HOSTn URL without key borrows host 1's key.",
+      "severity": "Critical",
+      "likelihood": "Possible",
+      "reversibility": "Difficult",
+      "priority_score": 8,
+      "resolution": "Task 7: recorder startup stderr warning when HOST_*_BASE_URL is set with an empty key; a Consequence note. Task 9: a Consequence note and log the redirect target to stderr; assert Location is not relayed. Deployment section: pre-deploy curl for 3xx on every configured base URL and a .env grep for HOSTn_*_BASE_URL without its key. Q4 stays deferred (flagged for human)."
+    },
+    {
+      "id": "B1",
+      "source": [
+        "reality",
+        "architecture",
+        "quality",
+        "general"
+      ],
+      "tasks": [
+        5
+      ],
+      "issue": "Task 5's AST open( guard fails on its first run: legitimate plain open( calls exist outside the allow-list",
+      "evidence": "stage/data.py:166 (_count_lines_locked), :260 (load_tail_turns), :335 (first_transcript_epoch), :960 (_event_lines); stage/diag.py:76 (_scan), :217 (_read_line); stage/llm.py:189 build_opener(_NoRedirect).open(...). All read the recorder-written transcripts volume or are an urllib opener, not agent-written files.",
+      "severity": "Medium",
+      "likelihood": "Certain",
+      "reversibility": "Easy",
+      "priority_score": 6,
+      "resolution": "Rewrite item 4's allow-list by function name with a reason per entry; narrow .open( to path-like receivers or allow-list llm.py:189; add a Global Constraint that Tasks 11, 12 and 14 introduce no open( in stage/ outside the list."
+    },
+    {
+      "id": "B5",
+      "source": [
+        "general",
+        "quality"
+      ],
+      "tasks": [
+        9
+      ],
+      "issue": "Task 9 item 1 'relay the parsed object re-serialised' still relays the F7 payload",
+      "evidence": "OpenRouter error bodies carry error.metadata (raw provider text, sometimes upstream headers). chassis.classify_error (chassis.py:220-221) reads status_code and str(exc), which the SDK builds from error.message only. e.read() on HTTPError (~proxy.py:564) is also uncapped.",
+      "severity": "High",
+      "likelihood": "Likely",
+      "reversibility": "Easy",
+      "priority_score": 6,
+      "resolution": "Relay only {\"error\": {\"message\": <str capped 2 KiB>, \"code\": <status>, \"type\": <str if present>}}; cap the body read at 64 KiB; the sanitised body goes to the transcript and the raw body to stderr; test with a real openai.APIStatusError over an httpx.Response across the matrix 402 JSON / exhaustion JSON / non-JSON 402 / 3xx / 500."
+    },
+    {
+      "id": "B7",
+      "source": [
+        "quality"
+      ],
+      "tasks": [
+        1,
+        2,
+        4
+      ],
+      "issue": "A per-cycle try/except Exception that encloses the sleep swallows the exception the existing tests raise from a stubbed time.sleep to stop the loop; the suite then spins forever",
+      "evidence": "tests/test_diode.py:163,202,245,1538 end run_diode by raising CycleComplete from time.sleep; .venv has no pytest-timeout; pyproject configures no timeout.",
+      "severity": "High",
+      "likelihood": "Likely",
+      "reversibility": "Easy",
+      "priority_score": 6,
+      "resolution": "Global Constraints: the cycle's sleep sits outside the except scope (after the try/except or in a finally). Task 2 item 6's N-cycle test uses the same pattern."
+    },
+    {
+      "id": "B10",
+      "source": [
+        "general"
+      ],
+      "tasks": [
+        2,
+        3
+      ],
+      "issue": "The hostile-input contract covers readers only; writers to predictable paths on agent-writable volumes block forever on a FIFO, with no exception, so neither the barrier nor restart: fires",
+      "evidence": "diode.py:564 write_help opens HELP_FILE 'w'; diode.py:1481 write_readme 'w'; pump.py:544-549 write_readme 'r' then 'w', called from prepare() at pump.py:701 before run_forever's barrier; pump.py:354-358 append_log opens by name. A sibling host could disable the shared diode for every host.",
+      "severity": "High",
+      "likelihood": "Possible",
+      "reversibility": "Difficult",
+      "priority_score": 6,
+      "resolution": "Add a writer clause to the Global contract (mkstemp + os.replace; append-only with O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW|O_NONBLOCK, ENXIO treated as unwritable). Apply in Task 2 to write_help and write_readme and in Task 3 to write_readme and append_log; add a FIFO-at-HELP.md / README.md / log case for each, through the hang guard."
+    },
+    {
+      "id": "B8",
+      "source": [
+        "quality"
+      ],
+      "tasks": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "issue": "The FIFO test has no hang guard: a forgotten O_NONBLOCK blocks open() forever and the elapsed-time assertion never runs",
+      "evidence": "Task 1 item 4: 'Assert it completes under 1 s'.",
+      "severity": "Medium",
+      "likelihood": "Possible",
+      "reversibility": "Easy",
+      "priority_score": 2,
+      "resolution": "tests/hostile_inputs.py exports read_with_hang_guard(fn, timeout): daemon thread, join(timeout), fail on is_alive(), open the FIFO write end O_WRONLY|O_NONBLOCK to release the reader. Every reader's FIFO test uses it."
+    },
+    {
+      "id": "B11",
+      "source": [
+        "quality"
+      ],
+      "tasks": [
+        10
+      ],
+      "issue": "The AF_UNIX test can fail on sun_path length (108 bytes) under pytest tmp_path, and mkfifo/bind can raise PermissionError in a sandbox",
+      "evidence": "Task 10 item 3 binds 'to a short path under tmp_path' without saying how; the ledger notes 'may need a short dir'.",
+      "severity": "Medium",
+      "likelihood": "Possible",
+      "reversibility": "Easy",
+      "priority_score": 2,
+      "resolution": "monkeypatch.chdir(tmp_path) and bind a relative name, or pytest.skip when the path exceeds 100 bytes; pytest.skip on PermissionError from mkfifo or bind."
+    }
+  ],
+  "warnings": [
+    {
+      "id": "W10",
+      "source": [
+        "architecture",
+        "general"
+      ],
+      "tasks": [
+        11
+      ],
+      "issue": "Network choice (one shared console vs per-host) unstated; SENSE_DIR conditional unnecessary; collateral unenumerated: verify_container.sh:251,538,559; README.md:46 mermaid 'console :8092'; tests/test_stage_topology.py:22-30 slice; STAGE_ROLE=both docstring; confirm ConsoleHandler reads no store",
+      "priority_score": 6,
+      "recommendation": "Per-host console_n networks (viewer_n pattern); drop SENSE_DIR; depends_on: [stage]; enumerate each collateral site in the task; record the ConsoleHandler confirmation."
+    },
+    {
+      "id": "W14",
+      "source": [
+        "reality"
+      ],
+      "tasks": [
+        15
+      ],
+      "issue": "The ${...TOKEN substring pattern matches CONTEXT_WINDOW_TOKENS and CONTEXT_WINDOW_EVICTION_TOKENS on the baseline agent env (docker-compose.yml:81-82) and HOSTn_CONTEXT_WINDOW_TOKENS from build_compose._agent(), so the credential test fails on day one",
+      "priority_score": 6,
+      "recommendation": "Anchor on the variable name ending as scripts/verify_container.sh:246 does with (KEY|TOKEN|SECRET|PASSWORD)=."
+    },
+    {
+      "id": "W1",
+      "source": [
+        "systems",
+        "quality",
+        "general",
+        "architecture"
+      ],
+      "tasks": [
+        12
+      ],
+      "issue": "Rotation truncates in place (proxy.rotate_if_needed:135-157, same inode): a shrink-and-regrow past the saved offset within one 2 s poll is never observed as 'size shrank'; Architecture asks whether T12 is needed now",
+      "priority_score": 4,
+      "recommendation": "Keep T12 with a mandatory guard: retain the last complete line's bytes and compare before trusting the offset, rebuild on mismatch; add the rewrite-larger case to the equivalence test; T12 is the group C cut-line. Correct '_count_lines' to data.py:151."
+    },
+    {
+      "id": "W3",
+      "source": [
+        "quality"
+      ],
+      "tasks": [
+        4,
+        8,
+        14
+      ],
+      "issue": "Time-based caches and limits with no clock injection; module-level caches survive monkeypatched DIODE_DIR/TELEMETRY_DIR between tests; 64-entry eviction policy unspecified; tunables not monkeypatchable",
+      "priority_score": 4,
+      "recommendation": "Global Constraint: tunables are module attributes; caches and rate limits read an injectable monotonic clock; a fixture resets module caches; eviction is oldest-insertion and tested."
+    },
+    {
+      "id": "W5",
+      "source": [
+        "systems",
+        "general"
+      ],
+      "tasks": [
+        4
+      ],
+      "issue": "MAX_COMMANDS_PER_CYCLE = 32 is below the summed default hourly allowances (Systems counts 1+20+20 = 41), so a legitimately full batch truncates; the output line does not say how many were dropped",
+      "priority_score": 4,
+      "recommendation": "Set the cap at or above the summed default allowances (confirm the sum from video.py) or state why truncation is acceptable; the line names '<n> of <m> commands in a batch were not run'; state that write-back of the remainder is rejected because it would clobber a newer batch."
+    },
+    {
+      "id": "W7",
+      "source": [
+        "quality"
+      ],
+      "tasks": [
+        2
+      ],
+      "issue": "Diode startup (makedirs(OUTPUT_DIR), write_readme, seed) runs before the loop and outside the barrier; a hostile volume can hold the diode in a restart loop",
+      "priority_score": 4,
+      "recommendation": "Guard each startup step the same way: log one line and still start the loop."
+    },
+    {
+      "id": "W11",
+      "source": [
+        "quality"
+      ],
+      "tasks": [
+        8
+      ],
+      "issue": "Host check edges unaddressed (missing Host on HTTP/1.0, port-less Host, Origin: null); rejected requests are not logged (log_message is pass); 60 s limit has no injectable clock",
+      "priority_score": 4,
+      "recommendation": "Reject all three, pin null explicitly, log one stderr line per rejection, inject the clock, test each edge."
+    },
+    {
+      "id": "W12",
+      "source": [
+        "quality",
+        "systems",
+        "architecture",
+        "general"
+      ],
+      "tasks": [
+        9
+      ],
+      "issue": "Test realism and coverage: classify_error must be driven through a real openai.APIStatusError; the matrix must include 3xx and non-JSON bodies; Location must be asserted absent; the success path (proxy.py:557) still relays every upstream header; a non-JSON 400 with model-error text loses the model-swap path",
+      "priority_score": 4,
+      "recommendation": "Add the matrix and the Location assertion; apply the header allow-list on the success path or state why not; record the non-JSON-400 limitation as accepted."
+    },
+    {
+      "id": "W16",
+      "source": [
+        "architecture"
+      ],
+      "tasks": [
+        1,
+        2,
+        3,
+        4,
+        7
+      ],
+      "issue": "Four reader copies and three _NoRedirect copies will drift; the corpus catches behavioural drift only; proxy.py:43-106 would double four resolver chains",
+      "priority_score": 4,
+      "recommendation": "Scope the identity test to a same-named helper _read_agent_file(path, cap), returning the bytes or the refusal reason, with identical source across the four modules (return shapes stay per-module); one _resolve_pair helper in proxy.py; _NoRedirect identity optional."
+    },
+    {
+      "id": "W8",
+      "source": [
+        "general",
+        "quality"
+      ],
+      "tasks": [
+        1,
+        2
+      ],
+      "issue": "Item 8's expected results are undefined: int(True) == 1 so bool must be rejected explicitly; a 400-digit int does not overflow int() (min(..., diode_limit_max()) at ~:1533 clamps it), only float() overflows; float(parts[0]) ~l.747 and float(properties['time']) ~l.813 must be on the coercion list; NaN literal missing from the corpus",
+      "priority_score": 3,
+      "recommendation": "Define each expected result in item 8; add NaN to tests/hostile_inputs.py; list all 11 int(/float( sites."
+    },
+    {
+      "id": "W13",
+      "source": [
+        "general",
+        "quality",
+        "systems",
+        "reality"
+      ],
+      "tasks": [
+        13
+      ],
+      "issue": "Source of truth is the process environment (create_build_volume.sh reads AURORA_BUILD_IMG and AURORA_BUILD_SIZE; prepare_host.sh does not source .env); rounding for non-GiB sizes unpinned; volumes/build.img is absent in every worktree so tests must inject the capacity; the baked figure goes stale on a resize",
+      "priority_score": 3,
+      "recommendation": "Environment first, honour AURORA_BUILD_IMG, then the script default; floor to whole GiB and pin with a 5000M case; every test injects capacity; note the staleness as a ledger carry-over."
+    },
+    {
+      "id": "W15",
+      "source": [
+        "reality"
+      ],
+      "tasks": [
+        0
+      ],
+      "issue": "Global Constraints line 54 pins 'Co-Authored-By: Claude Opus 5.5'; the harness in this session provides Fable 5.1 and git log shows mixed attributions",
+      "priority_score": 3,
+      "recommendation": "'End with the attribution line your session's harness provides.'"
+    },
+    {
+      "id": "W2",
+      "source": [
+        "systems"
+      ],
+      "tasks": [
+        14
+      ],
+      "issue": "Requests that find the snapshot build lock held queue while holding semaphore slots; the page aborts at 4 s and re-polls every 2 s (pages.py:2188), so 32 slots fill and every viewer sees 503",
+      "priority_score": 2,
+      "recommendation": "Stale-while-revalidate: serve the last cached snapshot when the build lock is held; only the first requester builds."
+    },
+    {
+      "id": "W4",
+      "source": [
+        "systems"
+      ],
+      "tasks": [
+        1
+      ],
+      "issue": "A fault in bind_stream after registry.apply leaves a stream registered but unbound; the next poll's 'added' is empty, so the stream is stuck until the agent rewrites the declaration",
+      "priority_score": 2,
+      "recommendation": "Derive added from accepted - servers.keys() each poll, or barrier per bind and roll the registry entry back; test a bind that raises once and is retried."
+    },
+    {
+      "id": "W6",
+      "source": [
+        "systems"
+      ],
+      "tasks": [
+        4
+      ],
+      "issue": "Foreign-entry pruning in output/ and stills/ runs every cycle with nothing agent-readable saying so (misattribution risk)",
+      "priority_score": 2,
+      "recommendation": "Operator decision, not authored by Task 4: one factual HELP.md sentence. Added to the ledger's deferred list."
+    },
+    {
+      "id": "W9",
+      "source": [
+        "general"
+      ],
+      "tasks": [
+        6
+      ],
+      "issue": "2>/dev/null || true discards the only diagnostic of a failed console seed; the host-n seed spans lines 15-16 so the guard goes on line 16",
+      "priority_score": 2,
+      "recommendation": "Use || echo \"warning: could not seed the llm console\" >&2; the test asserts the step cannot exit the script."
+    },
+    {
+      "id": "W17",
+      "source": [
+        "general"
+      ],
+      "tasks": [
+        5,
+        11,
+        12,
+        14
+      ],
+      "issue": "sensecam.feed_status reads /sense, written by the sense service, so it is beyond the original finding; later stage tasks could reintroduce open( after the guard lands",
+      "priority_score": 2,
+      "recommendation": "State in Task 5 that sensecam is converted for guard uniformity; Global Constraint 1h binds Tasks 11, 12, 14."
+    },
+    {
+      "id": "W18",
+      "source": [
+        "quality"
+      ],
+      "tasks": [
+        3,
+        4
+      ],
+      "issue": "Missing tests: a hostile pump state.json naming pid 1 is not signalled; a symlinked output/ dir pointing outside /video is unlinked not followed; MAX_STDOUT_BYTES lowered in tests; a silent-but-alive child still hits the timeout",
+      "priority_score": 2,
+      "recommendation": "Add each test to the named task."
+    }
+  ],
+  "recommendations": [
+    {
+      "type": "MERGE_GROUPS",
+      "source": "architecture",
+      "suggestion": "Merge in groups A (1-6, 10), B (7, 8, 9, 11), C (12-16; 14 after 11; 16 last; 12 the cut-line); group boundaries are the deploy units."
+    },
+    {
+      "type": "IDENTITY_TEST",
+      "source": "architecture",
+      "suggestion": "tests/test_hostile_reader_identity.py over _read_agent_file in recorder_streams, diode, pump, video; optionally the same for _NoRedirect in stage/llm.py, overview.py, proxy.py."
+    },
+    {
+      "type": "HELPER",
+      "source": "architecture",
+      "suggestion": "_resolve_pair(host_url, host_key, global_url, global_key, default) in proxy.py, used by all four resolvers and by stream_credential_present."
+    },
+    {
+      "type": "STALE_WHILE_REVALIDATE",
+      "source": "systems",
+      "suggestion": "/api/stream serves the cached snapshot when the build lock is held."
+    },
+    {
+      "type": "TEST_MATRIX",
+      "source": "systems",
+      "suggestion": "classify_error over 402 JSON, exhaustion-phrase JSON, non-JSON 402, 3xx, 500 fixed body, built as real openai.APIStatusError."
+    },
+    {
+      "type": "OBSERVABILITY",
+      "source": "quality",
+      "suggestion": "stderr lines flush=True; one line per rejected Host/Origin in overview.py."
+    }
+  ],
+  "conflicts_resolved": [
+    {
+      "issue": "T6 seeding guard form",
+      "plan_view": "2>/dev/null || true",
+      "general_view": "keep a stderr warning",
+      "resolution": "|| echo \"warning: could not seed the llm console\" >&2; failure otherwise leaves streams off with nothing saying why; entrypoint stderr is not agent-readable; existing _seed_command test still passes."
+    },
+    {
+      "issue": "T11 console network",
+      "plan_view": "one shared console network",
+      "architecture_view": "state rationale or match viewer_n",
+      "resolution": "Per-host console / console_n networks: existing generator pattern, no new rationale sentence, more isolated. Ripples to the test assertion, CLAUDE.md sentence and generator shape."
+    },
+    {
+      "issue": "T9 error body relay",
+      "plan_view": "relay parsed JSON re-serialised",
+      "general_quality_view": "error.message only",
+      "resolution": "Message-only with code and type, capped: classify_error reads str(exc) built from error.message, so classification survives; error.metadata is the F7 payload."
+    },
+    {
+      "issue": "T12 defer or keep",
+      "architecture_view": "lowest-ranked; consider deferring",
+      "systems_quality_general_view": "keep with a rotation guard",
+      "resolution": "Keep with the guard mandatory; explicit cut-line of group C; two carried gaps (snapshot build time, EVENTS_MAX_BYTES vs append rate) decide 'why now'."
+    },
+    {
+      "issue": "Deployment section in the plan",
+      "architecture_systems_view": "required; lineage boundary unmitigated",
+      "plan_constraint": "do not run docker",
+      "resolution": "Add as operator-facing text marked 'not executed by this plan'; the constraint forbids running docker, not describing the rebuild's consequences."
+    },
+    {
+      "issue": "Q4 (401/403) with Task 7",
+      "systems_view": "decide with Task 7",
+      "ledger_view": "deferred",
+      "resolution": "Stays deferred; Task 7 names the consequence and adds a startup warning; a wrong key already 401s today. FLAGGED FOR HUMAN DECISION."
+    },
+    {
+      "issue": "T2 absent console",
+      "diode_today": "recreate empty console each cycle",
+      "video_today": "write nothing when idle",
+      "resolution": "Absent: keep the diode's recreate (nothing lost; changing it is a visible world change). Unreadable: never rewrite."
+    },
+    {
+      "issue": "T4 batch cap value",
+      "plan_view": "32",
+      "systems_view": "below summed allowances (41)",
+      "resolution": "At or above the summed default allowances, or state why truncation is acceptable; the controller confirms the sum from video.py; the synthesis does not pick the number."
+    },
+    {
+      "issue": "T14 release site",
+      "plan_view": "process_request_thread / shutdown_request",
+      "quality_general_view": "process_request_thread finally only",
+      "resolution": "process_request_thread finally only; shutdown_request is reached by the never-acquired 503 path."
+    },
+    {
+      "issue": "T10 AF_UNIX severity",
+      "quality_view": "blocking",
+      "ledger_view": "may need a short dir",
+      "resolution": "Kept blocking: cheap to state, and the plan text must say how."
+    }
+  ],
+  "reviewer_summaries": {
+    "reality": {
+      "status": "PASS_WITH_WARNINGS",
+      "blocking": 0,
+      "warnings": 3,
+      "minor": 3,
+      "hallucinations": 0
+    },
+    "architecture": {
+      "status": "ISSUES_FOUND",
+      "blocking": 3,
+      "warnings": 6
+    },
+    "quality": {
+      "status": "ISSUES_FOUND",
+      "blocking": 5,
+      "warnings": 6
+    },
+    "systems": {
+      "status": "ISSUES_FOUND",
+      "blocking": 3,
+      "warnings": 6
+    },
+    "general": {
+      "status": "READY_WITH_CHANGES",
+      "blocking_equivalent": 4,
+      "minor": 9
+    }
+  },
+  "overall_confidence": "Moderate",
+  "confidence_assessment": [
+    {
+      "finding": "B1",
+      "confidence": "High",
+      "basis": "Four reviewers enumerated the same lines; Reality verified each."
+    },
+    {
+      "finding": "B2",
+      "confidence": "High",
+      "basis": "Systems and General read consume_batch and the _replace_json call; Architecture read video.consume_batch."
+    },
+    {
+      "finding": "B3",
+      "confidence": "High on the chain, Low on whether it fires",
+      "basis": "classify_error, create_with_recovery and watchdog exit codes read; whether any live upstream redirects or any HOSTn URL lacks a key is unknown (Systems gaps 1-2)."
+    },
+    {
+      "finding": "B4",
+      "confidence": "Moderate",
+      "basis": "Dockerfile COPY lines verified; compose ordering semantics inferred, not run."
+    },
+    {
+      "finding": "B5",
+      "confidence": "Moderate",
+      "basis": "Depends on upstream error shapes; real 402/429 bodies not available (Quality gap 1)."
+    },
+    {
+      "finding": "B6",
+      "confidence": "High",
+      "basis": "stdlib socketserver semantics; two reviewers independently."
+    },
+    {
+      "finding": "B7",
+      "confidence": "High",
+      "basis": "Stop pattern read in test_diode.py; no pytest-timeout in .venv."
+    },
+    {
+      "finding": "B8",
+      "confidence": "High",
+      "basis": "Mechanism is certain; likelihood depends on implementer error."
+    },
+    {
+      "finding": "B9",
+      "confidence": "High",
+      "basis": "General cites recorder_streams.py:163-176 and :145."
+    },
+    {
+      "finding": "B10",
+      "confidence": "High",
+      "basis": "General cites each writer site; FIFO open('w') semantics are certain."
+    },
+    {
+      "finding": "B11",
+      "confidence": "Moderate",
+      "basis": "sun_path limit certain; tmp_path length varies by environment."
+    }
+  ],
+  "implementation_risk": "High",
+  "implementation_risk_note": "Template maximum across blockers is Critical (B3: lineage paused or tombstone ladder) and that applies to the deploy step of groups A and B if B3/B4 are unaddressed. Quality and Systems each rated the code changes themselves Medium; that rating is preserved for the per-task work.",
+  "reversibility": "Irreversible",
+  "reversibility_note": "Worst across blockers: a lineage end at the harness rebuild cannot be undone. Per task the code reverts Easy; T11 Moderate (needs up -d --remove-orphans); volumes persist throughout.",
+  "risk_assessment": [
+    {
+      "risk": "Live lineage paused or tombstoned on the first request after rebuild (T7/T9)",
+      "severity": "Critical",
+      "likelihood": "Possible",
+      "mitigation": "Pre-deploy curl and .env grep; recorder startup warning; Consequence notes in Tasks 7 and 9."
+    },
+    {
+      "risk": "Agent gate variables silently reset (T2)",
+      "severity": "High",
+      "likelihood": "Likely on a >1 MiB or non-regular console",
+      "mitigation": "Never rewrite an unreadable console; test asserts file bytes survive."
+    },
+    {
+      "risk": "Shared diode or pump hangs on a FIFO at a predictable path; restart never fires (T2/T3)",
+      "severity": "High",
+      "likelihood": "Possible",
+      "mitigation": "Writer clause; FIFO tests through the hang guard."
+    },
+    {
+      "risk": "Test suite hangs (T1/T2/T4 barrier; FIFO)",
+      "severity": "High",
+      "likelihood": "Likely as written",
+      "mitigation": "Sleep outside except; hang guard."
+    },
+    {
+      "risk": "Stage accept loop dies on first 503 (T14)",
+      "severity": "High",
+      "likelihood": "Certain under load as written",
+      "mitigation": "Release only in process_request_thread finally."
+    },
+    {
+      "risk": "Branch blocked by day-one test failures (T5 guard, T15 TOKEN pattern)",
+      "severity": "Medium",
+      "likelihood": "Certain",
+      "mitigation": "Allow-list by function; anchor on name ending."
+    },
+    {
+      "risk": "8092 bind churn and rollback conflict (T11)",
+      "severity": "Medium",
+      "likelihood": "Likely",
+      "mitigation": "depends_on: [stage]; documented sequence with --remove-orphans."
+    },
+    {
+      "risk": "Public page 503 cascade under slow snapshot (T14)",
+      "severity": "Medium",
+      "likelihood": "Possible",
+      "mitigation": "Stale-while-revalidate."
+    }
+  ],
+  "information_gaps": [
+    "[Architecture] The running lineage state and the deploy window.",
+    "[Architecture] cloudflared under read_only/cap_drop needs a smoke test.",
+    "[Architecture] docker compose config output at N=2 and N=3; the tests skip without Docker.",
+    "[Quality] Real 402/429 bodies from the configured providers; settles the relay shape.",
+    "[Quality] CI sandbox capabilities (mkfifo, AF_UNIX): skip vs fail.",
+    "[Quality] Operator intent for T13 rounding.",
+    "[Systems] Whether the live LLM_BASE_URL/STREAM_BASE_URL (and any HOSTn_*) respond with a 3xx; cannot test offline.",
+    "[Systems] Which HOSTn_* variables the live .env sets; not readable here.",
+    "[Systems] Live snapshot build time under current transcript size; sizes the T14 loop and T12's 'why now'.",
+    "[Systems] EVENTS_MAX_BYTES vs append rate; sizes the T12 rotation window.",
+    "[Synthesis] Architecture and General reports are controller-condensed with no stated confidence; inferred Moderate.",
+    "[Synthesis] The summed video default allowances (41) is Systems' count; confirm from video.py before choosing MAX_COMMANDS_PER_CYCLE.",
+    "[Synthesis] Whether the operator wants Q4 pulled into Task 7 (flagged)."
+  ],
+  "caveats": [
+    "This synthesis does not re-verify reviewer findings; Reality's zero-hallucination result is inherited, as is every line number.",
+    "Re-run the plan review after the edits; this pass does not carry forward.",
+    "Confirm each blocker's resolution closes the originating reviewer's finding (the edit list maps B*/W* to task edits).",
+    "Priority = Severity x Likelihood x Reversibility; the formula reflects a generic risk appetite, and B4 scores highest because a lineage end is irreversible, not because it is the hardest edit.",
+    "Reviewer lanes were respected; General overlaps the other four by design and its findings were deduplicated rather than double-counted.",
+    "Out of the five lenses: legal, compliance and accessibility are not covered.",
+    "Assumes compose starts services without depends_on in arbitrary order and that the chassis uses the OpenAI client whose str(e) embeds the relayed message.",
+    "Assumes service stderr reaches only docker logs; the watchdog's stderr is the one agent-readable exception and the plan already constrains its wording."
+  ],
+  "reviewer_confidence_aggregation": {
+    "reality": "High (stated: every symbol verified)",
+    "architecture": "Not stated (condensed); inferred Moderate",
+    "quality": "High (stated)",
+    "systems": "Moderate (stated)",
+    "general": "Not stated (condensed); inferred Moderate"
+  },
+  "deferred_list_additions": [
+    "Watchdog tier-1/2 git return codes unchecked (General).",
+    "blind_eternities.txt as an unlisted invariant-2 exception (General).",
+    "verify_container.sh does not check the garden capacity figures live (General).",
+    "One factual HELP.md sentence on foreign-entry pruning in /video/output and /stills; operator decision (Systems).",
+    "Success-path header allow-list in proxy.py:557 if Task 9 item 6 is declined (General).",
+    "Q4 (401/403 classification) revisited after Task 7's explicit no-key path (Systems; human to confirm).",
+    "cloudflared hardening keys need an operator smoke test under read_only/cap_drop (Architecture)."
+  ]
+}
