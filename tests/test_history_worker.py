@@ -831,6 +831,30 @@ def test_view_follows_the_most_recently_updated_job(host):
     assert (view["activity"], view["job"]["state"]) == ("failed", "failed")
 
 
+def test_evidence_is_read_from_one_state_of_the_index(host, monkeypatch):
+    """The worker runs beside the indexer, which keeps lives and placement for its newest
+    revisions only; a run reads its life, ledger and evidence from one state of the index,
+    so revisions made meanwhile cannot take its rows away."""
+    host.index()
+    original = worker_module.build_ledger
+
+    def ledger_then_index(conn, rev, life_ix):
+        ledger = original(conn, rev, life_ix)
+        for n in range(3):
+            _append(host.live, _entry(host.fixture.base_epoch + 7200 + n, n))
+            host.index()
+        return ledger
+
+    monkeypatch.setattr(worker_module, "build_ledger", ledger_then_index)
+    writer = FakeWriter()
+
+    assert host.worker(writer).cycle()["ran"] == 1
+
+    states = {job["state"] for job in _jobs(host.store).values()}
+    assert "failed" not in states and "done" in states
+    assert len(writer.calls) == 1
+
+
 @pytest.mark.parametrize("builder", ["build_ledger", "build_evidence"])
 def test_builder_failure_fails_the_job_and_the_queue_moves_on(host, monkeypatch, builder):
     rev = host.index()

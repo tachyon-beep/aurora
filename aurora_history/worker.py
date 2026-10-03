@@ -62,6 +62,16 @@ def _transaction(conn):
         yield
 
 
+@contextmanager
+def _reading(conn):
+    """One read transaction: every query inside it sees the same state of the index."""
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        conn.rollback()
+
+
 class SummaryRejected(Exception):
     """A model output that failed validation twice."""
 
@@ -124,7 +134,7 @@ class Worker:
             if self.settings.enabled and self.writer is not None:
                 self._resume(conn)
                 result["enqueued"] = self._enqueue(conn, lives)
-                result["ran"] = self._run_next(conn, rev)
+                result["ran"] = self._run_next(conn)
             return result
         finally:
             conn.close()
@@ -274,8 +284,12 @@ class Worker:
                 (state, self.clock(), job_id),
             )
 
-    def _run_next(self, conn, rev: int) -> int:
+    def _run_next(self, conn) -> int:
         """Run the most urgent due job when its whole run fits the day's request budget.
+
+        The job's life, ledger and evidence are read in one read transaction from the
+        newest revision, so the indexer, which runs beside the worker and prunes older
+        revisions, cannot change them part way through.
 
         The run's requests (a note per chunk when there are several, the final pass and one
         retry) are counted before the first is sent. A run that does not fit leaves its job
@@ -297,24 +311,30 @@ class Worker:
         ).fetchone()
         if job is None:
             return 0
-        life = conn.execute(
-            "SELECT * FROM lives WHERE rev = ? AND identity = ?", (rev, job["life"])
-        ).fetchone()
-        if life is None or life["digest"] != job["digest"]:
-            self._set(conn, job["id"], "cancelled")
-            return 0
         earlier = [
             attempt
             for attempt in json.loads(job["attempt_times"])
             if max([attempt["at"], *attempt["requests"]]) > now - DAY_SECONDS
         ]
-        try:
-            ledger = build_ledger(conn, rev, life["ix"])
-            evidence = build_evidence(
-                conn, rev, life["ix"], self.settings.chunk_chars, self.settings.max_chunks
-            )
-        except Exception as exc:
-            self._fail(conn, job, earlier, exc)
+        failure = None
+        with _reading(conn):
+            rev = self.store.latest_revision(conn)
+            life = conn.execute(
+                "SELECT * FROM lives WHERE rev = ? AND identity = ?", (rev, job["life"])
+            ).fetchone()
+            if life is not None and life["digest"] == job["digest"]:
+                try:
+                    ledger = build_ledger(conn, rev, life["ix"])
+                    evidence = build_evidence(
+                        conn, rev, life["ix"], self.settings.chunk_chars, self.settings.max_chunks
+                    )
+                except Exception as exc:
+                    failure = exc
+        if life is None or life["digest"] != job["digest"]:
+            self._set(conn, job["id"], "cancelled")
+            return 0
+        if failure is not None:
+            self._fail(conn, job, earlier, failure)
             return 1
         chunks = len(evidence.chunks)
         need = chunks + (1 if chunks > 1 else 0) + 1

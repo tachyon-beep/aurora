@@ -5,10 +5,12 @@ It binds the loopback address only and answers GET alone. Every response carries
 same security headers, and JSON is never cached. A request reads its host's index through
 its own connection inside one read transaction, so every query of a view sees one state
 of the index while the indexer writes; nothing a request does indexes, calls a model or
-enqueues a summary job. Indexing and summary writing run on background threads, one per
-host, and only those threads write.
+enqueues a summary job. Indexing and summary writing run on background threads, two per
+host, so a summary waiting on its model never holds back the host's index; only those
+threads write.
 """
 
+import functools
 import json
 import re
 import sys
@@ -127,7 +129,7 @@ def _log(text: str) -> None:
 
 
 def run_cycle(runtime: HostRuntime, ok_status: str = "ok") -> None:
-    """One poll of one host: index what is new, then let the summary worker run a job."""
+    """One index poll of one host: index what is new and set the host's status."""
     try:
         result = runtime.indexer.cycle()
     except Exception as exc:
@@ -137,34 +139,47 @@ def run_cycle(runtime: HostRuntime, ok_status: str = "ok") -> None:
         if error and error.get("reason") == "index_error":
             _log(f"host {runtime.n}: {_describe(step, error)}")
     runtime.status = host_status(result, ok_status)
-    if runtime.worker is not None:
-        try:
-            runtime.worker.cycle()
-        except Exception as exc:
-            _log(f"host {runtime.n}: summary worker: {_clean(f'{type(exc).__name__}: {exc}')}")
 
 
-def _poll(runtime: HostRuntime, poll_seconds: float, stop: threading.Event, ok: str) -> None:
-    """Poll until stopped; no failure in one poll, reporting it included, ends the thread."""
+def run_summary_cycle(runtime: HostRuntime) -> None:
+    """One summary poll of one host: the worker keeps its jobs in step and runs one."""
+    try:
+        runtime.worker.cycle()
+    except Exception as exc:
+        _log(f"host {runtime.n}: summary worker: {_clean(f'{type(exc).__name__}: {exc}')}")
+
+
+def _repeat(runtime: HostRuntime, name: str, step, poll_seconds: float, stop) -> None:
+    """Run step every poll_seconds until stopped; no failure in one run, reporting it
+    included, ends the thread."""
     while not stop.is_set():
         try:
-            run_cycle(runtime, ok)
+            step()
         except Exception as exc:
             try:
-                _log(f"host {runtime.n}: poll: {_clean(type(exc).__name__)}")
+                _log(f"host {runtime.n}: {name}: {_clean(type(exc).__name__)}")
             except Exception:
                 pass
         stop.wait(poll_seconds)
 
 
+def _thread(name: str, target, *args) -> threading.Thread:
+    thread = threading.Thread(target=target, args=args, name=name, daemon=True)
+    thread.start()
+    return thread
+
+
 def start_background(
     runtimes: dict[int, HostRuntime], poll_seconds: float, stop: threading.Event | None = None
 ) -> list[threading.Thread]:
-    """One daemon thread per host with an indexer, polling every poll_seconds until stop.
+    """Daemon threads for each host with an indexer, each polling every poll_seconds until
+    stop: one indexes the host, and one runs its summary worker when it has one.
 
-    A failed cycle keeps the last index readable and only changes the host's status. A
-    demo host stays "demo" while its cycles succeed. A host without an indexer (no token,
-    for one) keeps the status it was given and gets no thread.
+    The worker reads the index through its own connections and the indexer's state, so
+    a model request that takes minutes delays no index cycle. A failed cycle keeps the
+    last index readable and only changes the host's status. A demo host stays "demo"
+    while its cycles succeed. A host without an indexer (no token, for one) keeps the
+    status it was given and gets no thread.
     """
     stop = stop if stop is not None else threading.Event()
     threads = []
@@ -172,14 +187,23 @@ def start_background(
         if runtime.indexer is None:
             continue
         ok = "demo" if (runtime.status or {}).get("status") == "demo" else "ok"
-        thread = threading.Thread(
-            target=_poll,
-            args=(runtime, poll_seconds, stop, ok),
-            name=f"aurora-history-host-{n}",
-            daemon=True,
+        index = functools.partial(run_cycle, runtime, ok)
+        threads.append(
+            _thread(f"aurora-history-host-{n}", _repeat, runtime, "poll", index, poll_seconds, stop)
         )
-        thread.start()
-        threads.append(thread)
+        if runtime.worker is not None:
+            summarise = functools.partial(run_summary_cycle, runtime)
+            threads.append(
+                _thread(
+                    f"aurora-history-summaries-{n}",
+                    _repeat,
+                    runtime,
+                    "summaries",
+                    summarise,
+                    poll_seconds,
+                    stop,
+                )
+            )
     return threads
 
 

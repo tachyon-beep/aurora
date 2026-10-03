@@ -6,6 +6,7 @@ import math
 import os
 import socket
 import threading
+import time
 import urllib.parse
 from contextlib import closing, contextmanager
 
@@ -1276,7 +1277,11 @@ def test_start_background_indexes_and_summarises(tmp_path):
 
     threads = start_background({1: runtime}, 0.05, stop=stop)
     try:
-        assert len(threads) == 1 and threads[0].daemon
+        assert len(threads) == 2 and all(thread.daemon for thread in threads)
+        assert [thread.name for thread in threads] == [
+            "aurora-history-host-1",
+            "aurora-history-summaries-1",
+        ]
         for _ in range(400):
             with closing(host.store.connect()) as conn:
                 done = conn.execute(
@@ -1408,19 +1413,64 @@ def test_background_thread_survives_any_failure(tmp_path, monkeypatch):
     def failing_log(text):
         raise RuntimeError("log failed")
 
+    def failing_cycle():
+        seen.append("summaries")
+        raise RuntimeError("worker failed")
+
     monkeypatch.setattr(history_server, "host_status", failing_status)
     monkeypatch.setattr(history_server, "_log", failing_log)
+    monkeypatch.setattr(runtime.worker, "cycle", failing_cycle)
     stop = threading.Event()
-    (thread,) = start_background({1: runtime}, 0.01, stop=stop)
+    threads = start_background({1: runtime}, 0.01, stop=stop)
     try:
         for _ in range(1000):
-            if len(seen) >= 3:
+            if seen.count("summaries") >= 3 and len(seen) - seen.count("summaries") >= 3:
                 break
             stop.wait(0.01)
-        assert len(seen) >= 3 and thread.is_alive()
+        assert seen.count("summaries") >= 3 and len(seen) - seen.count("summaries") >= 3
+        assert len(threads) == 2 and all(thread.is_alive() for thread in threads)
     finally:
         stop.set()
-        thread.join(timeout=10)
+        for thread in threads:
+            thread.join(timeout=10)
+
+
+def test_a_summary_being_written_does_not_delay_indexing(tmp_path):
+    """The summary worker has its own thread: while a model call blocks for three seconds,
+    the host's index keeps taking new entries at its own cadence."""
+    entered, finished = threading.Event(), threading.Event()
+
+    class Blocking(DemoWriter):
+        def complete(self, messages):
+            entered.set()
+            stop.wait(3.0)
+            finished.set()
+            return super().complete(messages)
+
+    stop = threading.Event()
+    host = Host(tmp_path, writer=Blocking())
+    threads = start_background({1: host.runtime()}, 0.05, stop=stop)
+    try:
+        assert entered.wait(10)
+        host.append(_sub_line(host.fixture.base_epoch + 7200, 1))
+        appended = time.monotonic()
+        key = None
+        while key is None and time.monotonic() - appended < 2.5:
+            stop.wait(0.05)
+            with closing(host.store.connect()) as conn:
+                newest = conn.execute(
+                    "SELECT e.key FROM revisions r JOIN entries e ON e.seq = r.max_seq"
+                    " ORDER BY r.id DESC LIMIT 1"
+                ).fetchone()
+            if newest is not None and newest[0] == _sha(
+                _sub_line(host.fixture.base_epoch + 7200, 1)
+            ):
+                key = newest[0]
+        assert key is not None and not finished.is_set()
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(timeout=10)
 
 
 def test_record_gone_from_its_segment_reads_unavailable(tmp_path):
