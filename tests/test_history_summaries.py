@@ -1,4 +1,5 @@
 import datetime
+import io
 import json
 import os
 import re
@@ -712,6 +713,21 @@ def test_http_writer_reads_at_most_four_mebibytes(monkeypatch):
         HttpWriter(URL, KEY, "m-1", 30.0).complete([{"role": "user", "content": "x"}])
     assert "4 MiB" in str(info.value)
     assert responses[0].asked == 4 * 2**20 + 1
+
+
+def test_http_writer_closes_the_error_response(monkeypatch):
+    body = io.BytesIO(b'{"error": "unauthorized"}')
+    raised = []
+
+    def urlopen(request, timeout):
+        raised.append(urllib.error.HTTPError(URL, 401, "unauthorized", {}, body))
+        raise raised[-1]
+
+    monkeypatch.setattr(summaries.urllib.request, "urlopen", urlopen)
+
+    with pytest.raises(WriterError, match="HTTP 401"):
+        HttpWriter(URL, KEY, "m-1", 30.0).complete([{"role": "user", "content": "x"}])
+    assert body.closed
 
 
 # Configuration.

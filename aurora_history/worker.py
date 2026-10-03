@@ -279,10 +279,12 @@ class Worker:
         The run's requests (a note per chunk when there are several, the final pass and one
         retry) are counted before the first is sent. A run that does not fit leaves its job
         queued and nothing else is tried this cycle; one that could never fit the budget
-        fails without a request. The per-request check stays as a backstop: a run it stops
-        becomes ``budget`` and is not counted as an attempt. ``attempt_times`` holds one
-        ``{"at", "need", "requests"}`` record per run, with one time per model request, so
-        the budget counts requests and the retry limit counts runs.
+        fails without a request, as does one whose ledger or evidence cannot be built, so
+        no job stays at the head of the queue. The per-request check stays as a backstop:
+        a run it stops becomes ``budget`` and is not counted as an attempt.
+        ``attempt_times`` holds one ``{"at", "need", "requests"}`` record per run, with one
+        time per model request, so the budget counts requests and the retry limit counts
+        runs.
         """
         now = self.clock()
         if self._spent(conn):
@@ -300,10 +302,19 @@ class Worker:
         if life is None or life["digest"] != job["digest"]:
             self._set(conn, job["id"], "cancelled")
             return 0
-        ledger = build_ledger(conn, rev, life["ix"])
-        evidence = build_evidence(
-            conn, rev, life["ix"], self.settings.chunk_chars, self.settings.max_chunks
-        )
+        earlier = [
+            attempt
+            for attempt in json.loads(job["attempt_times"])
+            if max([attempt["at"], *attempt["requests"]]) > now - DAY_SECONDS
+        ]
+        try:
+            ledger = build_ledger(conn, rev, life["ix"])
+            evidence = build_evidence(
+                conn, rev, life["ix"], self.settings.chunk_chars, self.settings.max_chunks
+            )
+        except Exception as exc:
+            self._fail(conn, job, earlier, exc)
+            return 1
         chunks = len(evidence.chunks)
         need = chunks + (1 if chunks > 1 else 0) + 1
         if need > self.settings.daily_requests:
@@ -311,11 +322,7 @@ class Worker:
             return 0
         if not self._fits(conn, need):
             return 0
-        attempts = [
-            attempt
-            for attempt in json.loads(job["attempt_times"])
-            if max([attempt["at"], *attempt["requests"]]) > now - DAY_SECONDS
-        ] + [{"at": now, "need": need, "requests": []}]
+        attempts = earlier + [{"at": now, "need": need, "requests": []}]
         with _transaction(conn):
             conn.execute(
                 "UPDATE summary_jobs SET state = 'writing', attempt_times = ?, updated = ?"

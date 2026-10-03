@@ -771,6 +771,7 @@ class HttpWriter:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
             error = f"HTTP {exc.code}"
+            exc.close()
         except Exception as exc:
             reason = getattr(exc, "reason", None)
             detail = f" ({type(reason).__name__})" if isinstance(reason, BaseException) else ""

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import pytest
 
 from aurora_history import config, summaries
+from aurora_history import worker as worker_module
 from aurora_history.store import Store
 from aurora_history.summaries import NOTES_PROMPT, SYSTEM_PROMPT, TEMPLATE, HttpWriter
 from aurora_history.worker import Worker, jobs_resume, jobs_retry, jobs_status, summary_view
@@ -691,6 +692,37 @@ def test_view_follows_the_most_recently_updated_job(host):
     view = _view(host.store, rev, 1)
 
     assert (view["activity"], view["job"]["state"]) == ("failed", "failed")
+
+
+@pytest.mark.parametrize("builder", ["build_ledger", "build_evidence"])
+def test_builder_failure_fails_the_job_and_the_queue_moves_on(host, monkeypatch, builder):
+    rev = host.index()
+    broken = _life(host.store, rev, 4)
+    original = getattr(worker_module, builder)
+
+    def build(conn, rev, life_ix, *args):
+        if life_ix == broken["ix"]:
+            raise RuntimeError(f"cannot read the index for {URL}")
+        return original(conn, rev, life_ix, *args)
+
+    monkeypatch.setattr(worker_module, builder, build)
+    writer = FakeWriter()
+    worker = host.worker(writer)
+
+    assert worker.cycle()["ran"] == 1
+
+    job = _job(host.store, broken["identity"])
+    assert (job["state"], job["attempts"], job["attempt_times"]) == ("failed", 1, "[]")
+    assert job["next_at"] == host.clock.now + 300
+    assert job["last_error"].startswith("RuntimeError: cannot read the index for ")
+    assert "model.invalid" not in job["last_error"]
+    assert writer.calls == []
+    with closing(host.store.connect()) as conn:
+        assert worker._requests_today(conn, host.clock.now) == 0
+
+    assert worker.cycle()["ran"] == 1
+    assert len(writer.calls) == 1
+    assert _job(host.store, _life(host.store, rev, 1)["identity"])["state"] == "done"
 
 
 def test_jobs_status_counts_each_state(host):
