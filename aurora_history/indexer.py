@@ -349,13 +349,15 @@ class Indexer:
         is a boundary rather than an error, so it is not reported as one.
 
         A name the source reports as not_regular, such as a link planted under a
-        tombstone's name, is no note at all: it gets no row and marks no boundary, as if
-        it had never been listed. A directory source never lists such a name, and a
-        console source cannot tell until it reads it. A name that already has a row is
-        given one more cycle first, its row left as it was, since a note rewritten
-        between a console's listing and its download reads the same way for a moment;
-        its row is removed when it is still not_regular on the next cycle. The count of
-        consecutive not_regular reads is kept in meta and cleared when the name reads.
+        tombstone's name, is no note at all: it marks no boundary, as if it had never
+        been listed. A directory source never lists such a name, and a console source
+        cannot tell until it reads it. A name with no row gets none. A name whose row is
+        present is given one more cycle first, its row left as it was, since a note
+        rewritten between a console's listing and its download reads the same way for a
+        moment; when it is still not_regular on the next cycle its row is kept and
+        marked not present, as a removed note's is, so older revisions still show it.
+        The count of consecutive not_regular reads is kept in meta and cleared when the
+        name reads.
 
         A missing folder while tombstones are known is taken as unchanged once, since
         the mirror can remove it for a moment, and as every tombstone removed when it
@@ -401,7 +403,7 @@ class Indexer:
                     changed.append(
                         (info.label, info.mtime, epoch, info.size, None, None, "unknown")
                     )
-                elif row is not None and count < NOT_REGULAR_CYCLES:
+                elif row is not None and row["present"] and count < NOT_REGULAR_CYCLES:
                     held[info.label] = count
                 else:
                     skipped.add(info.label)
@@ -420,12 +422,8 @@ class Indexer:
                 " VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
                 changed,
             )
-            conn.executemany(
-                "DELETE FROM tombstones WHERE label = ?",
-                [(label,) for label in skipped if label in known],
-            )
             for label, row in known.items():
-                if label in skipped or label in held:
+                if label in held:
                     continue
                 present = 1 if label in labels else 0
                 if row["present"] != present:

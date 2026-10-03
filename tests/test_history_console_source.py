@@ -473,7 +473,10 @@ def test_a_known_note_replaced_by_a_link_is_dropped_on_the_second_cycle(fixture,
     dropped = indexer.cycle()
 
     assert dropped["error"] is None and dropped["changed"] is True
-    assert label not in {row[0] for row in _tombstone_table(store)}
+    after = _tombstone_table(store)
+    assert [row[0] for row in after] == [row[0] for row in before]
+    for old, new in zip(before, after):
+        assert new == (old[:-1] + (0,) if old[0] == label else old)
     assert ("after:" + label,) not in _rows(store, lives)
     assert len(_rows(store, lives)) == 4
     assert indexer.cycle()["changed"] is False

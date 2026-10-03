@@ -1088,15 +1088,22 @@ def test_tombstone_that_is_not_a_regular_file_is_skipped(host):
 
     assert result["error"] is None and result["errors"] == CLEAN
     assert result["changed"] is True
-    assert planted not in {row["label"] for row in _tombstone_rows(host.store)}
+    rows = {row["label"]: row for row in _tombstone_rows(host.store)}
+    kept = {row["label"]: row for row in before}[planted]
+    assert rows[planted] == {**kept, "present": 0}
+    assert [row for label, row in rows.items() if label != planted] == [
+        row for row in before if row["label"] != planted
+    ]
     lives = _lives(host.store, result["revision"])
     assert [life["identity"] for life in lives] == ["first"] + [
         f"after:{label}" for label in labels if label != planted
     ]
     assert len(_lives(host.store, first["revision"])) == len(lives) + 1
-    again = indexer.cycle()
-    assert again["error"] is None and again["changed"] is False
-    assert _not_regular_counts(host.store) == {}
+    for _ in range(2):
+        again = indexer.cycle()
+        assert again["error"] is None and again["changed"] is False
+        assert _not_regular_counts(host.store) == {}
+        assert {row["label"]: row for row in _tombstone_rows(host.store)}[planted] == rows[planted]
 
 
 def test_not_regular_count_resets_when_the_note_reads(host):
