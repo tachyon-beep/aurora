@@ -1,0 +1,445 @@
+"""What every history view shares: parameters, the reading revision, life rows, actions
+and the first observation of an entry.
+
+A view reads one revision. The indexer commits entries, calls and search rows in small
+units, so rows above the revision's highest sequence number can exist while a request
+runs; every query here is bounded by that number, and a result first observed above it
+reads as not yet paired. A view never writes, never calls a model and never enqueues a
+summary job: it reads the store, and an entry's exact line through the indexer.
+"""
+
+import json
+import math
+import re
+
+from aurora_history.observe import SHOWN_DIFFERENTLY, observe_whole
+from aurora_history.records import (
+    ELLIPSIS,
+    FIELD_PAGE_CHARS,
+    arg_summary,
+    first_line,
+    parse_line,
+    split_key,
+)
+from aurora_history.sources import SourceUnavailable
+from aurora_history.worker import summary_view
+
+ROW_CAP = 200
+LIFE_PAGE = 50
+STREAM_PAGE = 100
+RESULT_LINE_CHARS = 120
+ERROR_CHARS = 300
+WORKER_ENABLED = "worker_enabled"
+UNREADABLE = "Unreadable entry"
+_WHOLE = re.compile(r"[0-9]{1,12}")
+
+
+class NotFound(Exception):
+    """Nothing at this revision answers the request; error is the code sent back."""
+
+    def __init__(self, error: str):
+        super().__init__(error)
+        self.error = error
+
+
+class RevisionUnavailable(Exception):
+    """The named revision's lives and placement are no longer stored."""
+
+    def __init__(self, newest: int | None):
+        super().__init__(f"revision unavailable; newest is {newest}")
+        self.newest = newest
+
+
+class BadRequest(Exception):
+    """A parameter that is missing or malformed; the message names the parameter only."""
+
+
+class SourceFailed(Exception):
+    """The exact line sits in a source that cannot be read now; asking again may work."""
+
+
+# Parameters.
+
+
+def int_param(params: dict, name: str, default=None, minimum: int = 0, required=False):
+    raw = params.get(name)
+    if raw is None or raw == "":
+        if required:
+            raise BadRequest(f"{name} is required")
+        return default
+    if not isinstance(raw, str) or not _WHOLE.fullmatch(raw):
+        raise BadRequest(f"{name} must be a whole number")
+    value = int(raw)
+    if value < minimum:
+        raise BadRequest(f"{name} must be {minimum} or more")
+    return value
+
+
+def limit_param(params: dict, default: int) -> int:
+    """The row limit a request names, capped at the server's per-request row cap."""
+    return min(int_param(params, "limit", default, minimum=1), ROW_CAP)
+
+
+def key_param(params: dict, name: str = "key") -> str:
+    key = params.get(name)
+    try:
+        split_key(key)
+    except ValueError:
+        raise BadRequest(f"{name} must be an entry key") from None
+    return key
+
+
+def text_param(params: dict, name: str, required: bool = False) -> str | None:
+    value = params.get(name)
+    if value is None or value == "":
+        if required:
+            raise BadRequest(f"{name} is required")
+        return None
+    return value
+
+
+def flag(params: dict, name: str) -> bool:
+    return params.get(name) not in (None, "", "0")
+
+
+def worker_enabled(params: dict) -> bool:
+    """Set by the server, never by a query: a query only ever supplies strings."""
+    return params.get(WORKER_ENABLED) is True
+
+
+def clip(text: str | None, cap: int) -> str | None:
+    if text is None or len(text) <= cap:
+        return text
+    return text[: cap - 1] + ELLIPSIS
+
+
+def pages(chars: int) -> int:
+    return max(1, math.ceil(chars / FIELD_PAGE_CHARS))
+
+
+def field(text: str | None) -> dict | None:
+    """A long field as the stream starts it: its first page and how much there is."""
+    if text is None:
+        return None
+    return {"text": text[:FIELD_PAGE_CHARS], "chars": len(text), "pages": pages(len(text))}
+
+
+def cursor_text(cursor: tuple[int, int, int]) -> str:
+    return ".".join(str(part) for part in cursor)
+
+
+def parse_cursor(params: dict, name: str) -> tuple[int, int, int] | None:
+    raw = params.get(name)
+    if raw is None or raw == "":
+        return None
+    parts = raw.split(".") if isinstance(raw, str) else []
+    if len(parts) != 3 or not all(_WHOLE.fullmatch(part) for part in parts):
+        raise BadRequest(f"{name} must be a stream cursor")
+    life_ix, phase, seq = (int(part) for part in parts)
+    if phase > 2:
+        raise BadRequest(f"{name} must be a stream cursor")
+    return life_ix, phase, seq
+
+
+# The reading revision.
+
+
+class Snapshot:
+    """One revision as a reader sees it: its entry bound, its lives and its tombstones."""
+
+    def __init__(self, conn, rev: int | None, max_seq: int, lives: list):
+        self.conn = conn
+        self.rev = rev
+        self.max_seq = max_seq
+        self.lives = lives
+        self._by_identity = {life["identity"]: life for life in lives}
+        self._first_loop: dict[int, int | None] = {}
+        self._tombstones: dict | None = None
+        self._unplaced: int | None = None
+        self._rows: dict[int, dict] = {}
+
+    @classmethod
+    def load(cls, ctx, conn, params: dict) -> "Snapshot":
+        """The revision a request names, else the newest; a named one must still be stored."""
+        latest = ctx.store.latest_revision(conn)
+        rev = int_param(params, "rev", minimum=1)
+        if rev is None:
+            rev = latest
+        elif rev not in ctx.store.revisions_kept(conn):
+            raise RevisionUnavailable(latest)
+        if rev is None:
+            return cls(conn, None, 0, [])
+        max_seq = conn.execute("SELECT max_seq FROM revisions WHERE id = ?", (rev,)).fetchone()[0]
+        lives = conn.execute("SELECT * FROM lives WHERE rev = ? ORDER BY ix", (rev,)).fetchall()
+        return cls(conn, rev, max_seq, lives)
+
+    @property
+    def unplaced_ix(self) -> int:
+        """The section index the unplaced entries take in cursors, after the last life."""
+        return len(self.lives)
+
+    def life(self, ix: int | None):
+        return self.lives[ix] if ix is not None and 0 <= ix < len(self.lives) else None
+
+    def life_by_identity(self, identity: str | None):
+        return self._by_identity.get(identity)
+
+    def place(self, seq: int):
+        """An entry's placement at this revision, with its kind; None above the bound."""
+        if seq is None or seq > self.max_seq or self.rev is None:
+            return None
+        return self.conn.execute(
+            "SELECT p.seq, p.life_ix, p.turn, p.attempt, p.attempts, p.final, e.kind"
+            " FROM placement p JOIN entries e ON e.seq = p.seq WHERE p.rev = ? AND p.seq = ?",
+            (self.rev, seq),
+        ).fetchone()
+
+    def entry(self, key: str):
+        """The entry a key names, if this revision holds it."""
+        row = self.conn.execute(
+            "SELECT * FROM entries WHERE key = ? AND seq <= ?", (key, self.max_seq)
+        ).fetchone()
+        if row is None or self.place(row["seq"]) is None:
+            raise NotFound("entry_not_found")
+        return row
+
+    def first_loop_seq(self, life_ix: int) -> int | None:
+        """The life's first loop entry, which has no earlier window in its life to compare."""
+        if life_ix not in self._first_loop:
+            self._first_loop[life_ix] = self.conn.execute(
+                "SELECT MIN(p.seq) FROM placement p JOIN entries e ON e.seq = p.seq"
+                " WHERE p.rev = ? AND p.life_ix = ? AND p.seq <= ? AND e.kind = 'loop'",
+                (self.rev, life_ix, self.max_seq),
+            ).fetchone()[0]
+        return self._first_loop[life_ix]
+
+    def tombstones(self) -> dict[str, tuple]:
+        """label -> (epoch, sha256, present), from the revision's own tombstone manifest."""
+        if self._tombstones is None:
+            self._tombstones = {}
+            if self.rev is not None:
+                row = self.conn.execute(
+                    "SELECT m.body FROM revisions r JOIN manifests m ON m.hash = r.tombstones"
+                    " WHERE r.id = ?",
+                    (self.rev,),
+                ).fetchone()
+                for label, epoch, sha, present in json.loads(row[0]) if row else []:
+                    self._tombstones[label] = (epoch, sha, bool(present))
+        return self._tombstones
+
+    def unplaced_count(self) -> int:
+        if self._unplaced is None:
+            self._unplaced = 0
+            if self.rev is not None:
+                self._unplaced = self.conn.execute(
+                    "SELECT COUNT(*) FROM placement WHERE rev = ? AND life_ix IS NULL AND seq <= ?",
+                    (self.rev, self.max_seq),
+                ).fetchone()[0]
+        return self._unplaced
+
+    def life_row(self, ix: int, enabled: bool) -> tuple[dict, dict]:
+        """A life's LifeRow and its SummaryView, read once per request."""
+        if ix not in self._rows:
+            life = self.lives[ix]
+            view = summary_view(self.conn, self.rev, life, enabled)
+            self._rows[ix] = (life_row(life, view), view)
+        return self._rows[ix]
+
+
+def accomplishment(view: dict) -> str | None:
+    """The accomplishment line: the first sentence of the summary's last paragraph."""
+    version = view.get("version")
+    if view.get("status") != "available" or not version or not version["paragraphs"]:
+        return None
+    last = version["paragraphs"][-1]
+    return last[0]["text"] if last else None
+
+
+def life_row(life, view: dict) -> dict:
+    return {
+        "identity": life["identity"],
+        "ix": life["ix"],
+        "ordinal": life["ordinal"],
+        "ending_label": life["end_label"],
+        "ending_kind": life["ending_kind"],
+        "began_epoch": life["began"],
+        "ended_epoch": life["ended"],
+        "first_epoch": life["first_epoch"],
+        "last_epoch": life["last_epoch"],
+        "turns": life["turns"],
+        "subcalls": life["subcalls"],
+        "stream_requests": life["stream_requests"],
+        "errors": life["errors"],
+        "self_edits": life["self_edits"],
+        "empty": life["first_seq"] is None,
+        "open": life["end_label"] is None,
+        "inexact": bool(life["inexact"]),
+        "accomplishment": accomplishment(view),
+        "summary_status": view["status"],
+    }
+
+
+# Entries.
+
+
+def outcome(row) -> str:
+    """What came back for an entry, in the page's fixed vocabulary."""
+    if row["kind"] == "unreadable":
+        return UNREADABLE
+    if row["has_reply"]:
+        return "Reply recorded"
+    if row["status"] is not None:
+        return f"HTTP {row['status']}"
+    return "Request error" if row["error"] is not None else "No reply recorded"
+
+
+def raw_line(ctx, conn, seq: int) -> bytes:
+    """An entry's exact line; never another line in its place."""
+    if ctx.indexer is None:
+        raise SourceFailed()
+    try:
+        return ctx.indexer.raw_line(conn, seq)
+    except LookupError:
+        raise NotFound("record_unavailable") from None
+    except (SourceUnavailable, OSError):
+        raise SourceFailed() from None
+
+
+def message_at(stored_input: str | None, pos: int | None) -> dict | None:
+    """The stored first-observed message at a request position, if the entry stored it."""
+    if stored_input is None or pos is None:
+        return None
+    for message in json.loads(stored_input):
+        if message.get("pos") == pos:
+            return message
+    return None
+
+
+def _no_counts(sent) -> dict:
+    keys = ("prev_sent", "new", "ambiguous", "shown_differently", "not_sent_again")
+    return {"sent": sent, **dict.fromkeys(keys), "identical": False}
+
+
+def observation(ctx, conn, snap: Snapshot, row, place) -> dict | None:
+    """An entry's input: its counts, the messages it first observed, and whether it opens
+    its life.
+
+    The index observes every loop entry against the previous loop entry of the host, so
+    the first loop entry of a later life has its re-seeded prompts stored as carried over.
+    Within its life it has nothing before it, so its whole window is read again from its
+    line. Sub-calls and stream requests have no conversation to continue: their whole
+    request is their input. When the line cannot be read, the counts the index could not
+    give are null rather than borrowed from the host-wide comparison.
+    """
+    if row["kind"] == "unreadable":
+        return None
+    stored = json.loads(row["input"]) if row["input"] else []
+    counts = json.loads(row["input_counts"]) if row["input_counts"] else None
+    first = (
+        row["kind"] == "loop"
+        and place is not None
+        and place["life_ix"] is not None
+        and snap.first_loop_seq(place["life_ix"]) == row["seq"]
+    )
+    if counts is not None and (not first or counts.get("prev_sent") is None):
+        return {"counts": counts, "messages": stored, "first": first}
+    try:
+        whole = observe_whole(parse_line(raw_line(ctx, conn, row["seq"])))
+    except (NotFound, SourceFailed):
+        return {"counts": _no_counts(row["msg_count"]), "messages": stored, "first": first}
+    return {"counts": whole.to_counts(), "messages": whole.stored(), "first": first}
+
+
+def identical_to_attempt(snap: Snapshot, row, place, obs: dict | None) -> int | None:
+    """The refused attempt of the same turn this request repeated unchanged, if any."""
+    if obs is None or obs["first"] or not obs["counts"].get("identical"):
+        return None
+    if place is None or place["life_ix"] is None:
+        return None
+    prev = snap.conn.execute(
+        "SELECT seq FROM entries WHERE kind = 'loop' AND seq < ? ORDER BY seq DESC LIMIT 1",
+        (row["seq"],),
+    ).fetchone()
+    before = snap.place(prev["seq"]) if prev is not None else None
+    if before is None or before["final"]:
+        return None
+    same = (before["life_ix"], before["turn"]) == (place["life_ix"], place["turn"])
+    return before["attempt"] if same else None
+
+
+def first_text(snap: Snapshot, row, place, message: dict) -> str | None:
+    """A shown-differently message's first-observed form, from the entry that first
+    observed it in this life when it can be found, else the previous request's form."""
+    if message.get("status") != SHOWN_DIFFERENTLY:
+        return message.get("first_text")
+    call_id = message.get("tool_call_id")
+    if call_id and place is not None and place["life_ix"] is not None:
+        needle = '"tool_call_id": ' + json.dumps(call_id)
+        earlier = snap.conn.execute(
+            "SELECT e.input FROM placement p JOIN entries e ON e.seq = p.seq"
+            " WHERE p.rev = ? AND p.life_ix = ? AND p.seq < ? AND e.input IS NOT NULL"
+            " AND instr(e.input, ?) > 0 ORDER BY p.seq DESC",
+            (snap.rev, place["life_ix"], row["seq"], needle),
+        )
+        for candidate in earlier:
+            for seen in json.loads(candidate["input"]):
+                if seen.get("tool_call_id") == call_id and seen.get("status") == "new":
+                    return seen.get("text")
+    return message.get("first_text")
+
+
+# Actions.
+
+
+def call_result(snap: Snapshot, call, life_ix: int | None) -> tuple[dict, str | None]:
+    """A call's result as this revision shows it, and the first-observed result text.
+
+    A pair recorded by the index is shown only when its result is within the revision
+    and in the call's own life; one that crosses a life boundary is unmatched.
+    """
+    result = {"state": "none", "turn": None, "life_ordinal": None, "key": None, "line": None}
+    state = call["result_state"]
+    if state == "ambiguous":
+        return result | {"state": "ambiguous"}, None
+    result_seq = call["result_seq"]
+    if state != "paired" or result_seq is None or result_seq > snap.max_seq:
+        return result, None
+    where = snap.place(result_seq)
+    if where is None or where["life_ix"] is None or life_ix is None or where["life_ix"] != life_ix:
+        return result | {"state": "unmatched"}, None
+    entry = snap.conn.execute(
+        "SELECT key, input FROM entries WHERE seq = ?", (result_seq,)
+    ).fetchone()
+    message = message_at(entry["input"], call["result_msg"])
+    text = message.get("text") if message else None
+    return {
+        "state": "paired",
+        "turn": where["turn"],
+        "life_ordinal": snap.lives[where["life_ix"]]["ordinal"],
+        "key": entry["key"],
+        "line": None if text is None else first_line(text, RESULT_LINE_CHARS),
+    }, text
+
+
+def edit_size(call) -> dict | None:
+    if call["edit_kind"] is None:
+        return None
+    return {"kind": call["edit_kind"], "added": call["added"], "removed": call["removed"]}
+
+
+def actions(snap: Snapshot, seq: int, key: str, life_ix: int | None) -> list[dict]:
+    """An entry's tool calls in recorded order, each with its result at this revision."""
+    calls = snap.conn.execute("SELECT * FROM calls WHERE seq = ? ORDER BY pos", (seq,))
+    return [
+        {
+            "pos": call["pos"],
+            "id": f"{key}:call:{call['pos']}",
+            "call_id": call["call_id"],
+            "name": call["name"],
+            "arg": arg_summary(call["name"], call["arguments"]),
+            "self_edit": bool(call["self_edit"]),
+            "edit": edit_size(call),
+            "result": call_result(snap, call, life_ix)[0],
+        }
+        for call in calls.fetchall()
+    ]
