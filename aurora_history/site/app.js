@@ -22,7 +22,7 @@ import {
 } from "./navigator.js";
 import { toggleHelp } from "./keyboard.js";
 import { closeInspector, currentPin, restorePin } from "./inspector.js";
-import { resetOverview, showView } from "./overview.js";
+import { followPosition, resetOverview, showView } from "./overview.js";
 import { closePreview } from "./preview.js";
 // ---------------------------------------------------------------- constants
 export const NAV_MIN = 220;
@@ -618,6 +618,7 @@ export function onPopState() {
     if (pinId && (!open || open.id !== pinId)) restorePin(pinId);
     else if (!pinId && open) closeInspector({ silent: true });
     showView(url.view === "overview" ? "overview" : "turns", { url: false, reposition: false });
+    if (opened) followPosition();
     // The stream rewrote the address before the view was restored; state it once more.
     if (opened) replaceUrl();
   });

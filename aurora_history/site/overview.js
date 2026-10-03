@@ -412,6 +412,12 @@ function markCurrent() {
   updateReadButton();
 }
 
+/* A restored history entry names its own position; Overview's current life follows it. */
+export function followPosition() {
+  if (S.pos && S.pos.life) ovState().life = S.pos.life;
+  markCurrent();
+}
+
 function badges(head, view) {
   if (view.coverage === "all") head.append(el("span", "badge ok", "All indexed inputs"));
   else if (view.coverage === "partial") head.append(el("span", "badge warn", "Partial inputs"));
