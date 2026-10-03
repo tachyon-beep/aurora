@@ -265,13 +265,14 @@ def test_spent_budget_runs_nothing_and_leaves_queued_jobs_alone(host):
     rev = host.index()
     life = _life(host.store, rev, 1)["identity"]
     writer = FakeWriter()
-    worker = host.worker(writer, daily_requests=1)
+    worker = host.worker(writer, daily_requests=2)
 
     assert worker.cycle()["ran"] == 1
     assert worker.cycle()["ran"] == 0
 
     assert len(writer.calls) == 1
-    assert _job(host.store, life)["state"] == "queued"
+    job = _job(host.store, life)
+    assert (job["state"], job["attempts"], job["attempt_times"]) == ("queued", 0, "[]")
     assert _view(host.store, rev, 1)["activity"] == "queued"
     assert jobs_status(host.store)["budget"] == 0
     host.clock.now += DAY
@@ -431,67 +432,122 @@ def test_multi_chunk_life_writes_notes_then_a_final_pass(host):
     assert attempt["requests"] == [host.clock.now] * len(writer.calls)
 
 
-def test_budget_is_checked_before_every_request(host):
+CHUNKED = {"chunk_chars": 300, "max_chunks": 8}
+
+
+def _need(host, rev: int, ordinal: int) -> int:
+    """Requests a whole run of a life needs: notes per chunk, the final pass and a retry."""
+    _, evidence = _materials(host.store, rev, ordinal - 1, **CHUNKED)
+    chunks = len(evidence.chunks)
+    return chunks + (1 if chunks > 1 else 0) + 1
+
+
+def test_run_that_does_not_fit_the_budget_waits_queued_without_a_request(host):
     rev = host.index()
-    life = _life(host.store, rev, 4)
-    _, evidence = _materials(host.store, rev, 3, chunk_chars=300, max_chunks=8)
-    assert len(evidence.chunks) + 1 >= 4
+    needs = {n: _need(host, rev, n) for n in (1, 2, 4)}
+    assert needs[4] < needs[1] < needs[2]
     writer = FakeWriter()
-    worker = host.worker(writer, chunk_chars=300, max_chunks=8, daily_requests=3)
+    budget = needs[2] + 1
+    worker = host.worker(writer, daily_requests=budget, **CHUNKED)
 
     assert worker.cycle()["ran"] == 1
+    made = len(writer.calls)
+    assert made + needs[1] > budget
 
-    assert len(writer.calls) == 3
+    assert worker.cycle() == {"enqueued": 0, "ran": 0, "withdrawn": 0}
+    assert len(writer.calls) == made
+    for n in (1, 2):
+        job = _job(host.store, _life(host.store, rev, n)["identity"])
+        assert (job["state"], job["attempts"], job["attempt_times"]) == ("queued", 0, "[]")
+    assert _view(host.store, rev, 1)["activity"] == "queued"
+
+
+def test_run_larger_than_the_daily_budget_fails_without_a_request(host):
+    rev = host.index()
+    life = _life(host.store, rev, 4)["identity"]
+    need = _need(host, rev, 4)
+    writer = FakeWriter()
+    worker = host.worker(writer, daily_requests=need - 1, **CHUNKED)
+
+    assert worker.cycle()["ran"] == 0
+
+    assert writer.calls == []
+    job = _job(host.store, life)
+    assert (job["state"], job["attempts"], job["attempt_times"]) == ("failed", 0, "[]")
+    assert job["last_error"] == f"the run needs {need} requests; the daily budget is {need - 1}"
+    assert job["next_at"] == host.clock.now + 6 * 3600
+
+
+class _SpendingWriter(FakeWriter):
+    """On its first request, another process sharing the store spends `extra` requests."""
+
+    def __init__(self, store: Store, extra: int, at: float):
+        super().__init__()
+        self.store, self.extra, self.at = store, extra, at
+
+    def complete(self, messages):
+        if not self.calls:
+            spent = json.dumps([{"at": self.at, "requests": [self.at] * self.extra}])
+            with closing(self.store.connect()) as conn, conn:
+                conn.execute(
+                    "INSERT INTO summary_jobs(life, digest, template, state, priority,"
+                    " attempt_times, created, updated) VALUES ('elsewhere', 'd', 't', 'done',"
+                    " 9, ?, ?, ?)",
+                    (spent, self.at, self.at),
+                )
+        return super().complete(messages)
+
+
+def _paused(host) -> tuple[dict, FakeWriter, Worker, int, int]:
+    """Life 4's run stopped part-way by the per-request backstop."""
+    rev = host.index()
+    life = _life(host.store, rev, 4)
+    need = _need(host, rev, 4)
+    budget = need + 3
+    writer = _SpendingWriter(host.store, extra=budget - 4, at=host.clock.now - DAY / 2)
+    worker = host.worker(writer, daily_requests=budget, **CHUNKED)
+    assert worker.cycle()["ran"] == 1
+    return life, writer, worker, rev, need
+
+
+def test_budget_backstop_pauses_a_run_without_counting_an_attempt(host):
+    life, writer, worker, rev, _ = _paused(host)
+
+    assert len(writer.calls) == 4
     job = _job(host.store, life["identity"])
-    assert job["state"] == "budget"
-    assert job["last_error"] is None
+    assert (job["state"], job["attempts"], job["last_error"]) == ("budget", 0, None)
     (attempt,) = json.loads(job["attempt_times"])
-    assert len(attempt["requests"]) == 3
+    assert len(attempt["requests"]) == 4
     assert _rows(host.store, "SELECT * FROM summary_versions") == []
     assert life["identity"] not in _current(host.store)
     assert worker.cycle()["ran"] == 0
-    assert len(writer.calls) == 3
+    assert len(writer.calls) == 4
     assert _view(host.store, rev, 4)["activity"] == "budget"
     others = [_job(host.store, _life(host.store, rev, n)["identity"]) for n in (1, 2)]
     assert [job["state"] for job in others] == ["queued", "queued"]
 
 
-def _paused(host) -> tuple[dict, FakeWriter, Worker, int]:
-    """Life 4's job stopped part-way by a budget of three requests."""
-    rev = host.index()
-    life = _life(host.store, rev, 4)
-    writer = FakeWriter()
-    worker = host.worker(writer, chunk_chars=300, max_chunks=8, daily_requests=3)
-    worker.cycle()
-    assert _job(host.store, life["identity"])["state"] == "budget"
-    return life, writer, worker, rev
-
-
-def test_budget_paused_job_resumes_on_its_own_when_the_day_has_room(host):
-    life, writer, worker, rev = _paused(host)
+def test_budget_paused_job_resumes_when_the_day_has_room_for_its_whole_run(host):
+    life, writer, worker, rev, need = _paused(host)
     paused_at = host.clock.now
 
-    host.clock.now = paused_at + 3_600
+    host.clock.now = paused_at + DAY / 2 + 1
     assert worker.cycle()["ran"] == 0
+    with closing(host.store.connect()) as conn:
+        assert worker._requests_today(conn, host.clock.now) == 4
     assert _job(host.store, life["identity"])["state"] == "budget"
-    assert len(writer.calls) == 3
+    assert len(writer.calls) == 4
 
     host.clock.now = paused_at + DAY
     assert worker.cycle()["ran"] == 1
-    assert len(writer.calls) == 6
     job = _job(host.store, life["identity"])
-    assert job["attempts"] == 2
-    (attempt,) = json.loads(job["attempt_times"])
-    assert (attempt["at"], len(attempt["requests"])) == (host.clock.now, 3)
-
-    roomy = host.worker(writer, chunk_chars=300, max_chunks=8, daily_requests=50)
-    assert roomy.cycle()["ran"] == 1
-    assert _job(host.store, life["identity"])["state"] == "done"
+    assert (job["state"], job["attempts"]) == ("done", 1)
+    assert len(writer.calls) == 4 + need - 1
     assert _view(host.store, rev, 4)["status"] == "available"
 
 
 def test_jobs_resume_requeues_a_paused_job_for_the_operator(host):
-    life, writer, worker, _ = _paused(host)
+    life, writer, worker, _, _ = _paused(host)
 
     assert jobs_status(host.store)["budget"] == 1
     assert jobs_resume(host.store) == 1
@@ -499,7 +555,142 @@ def test_jobs_resume_requeues_a_paused_job_for_the_operator(host):
     assert _job(host.store, life["identity"])["state"] == "queued"
     assert worker.cycle()["ran"] == 0
     assert _job(host.store, life["identity"])["state"] == "queued"
-    assert len(writer.calls) == 3
+    assert len(writer.calls) == 4
+
+
+class _SlowWriter(FakeWriter):
+    """Each request takes thirty seconds of the test clock."""
+
+    def __init__(self, clock):
+        super().__init__()
+        self.clock = clock
+
+    def complete(self, messages):
+        self.clock.now += 30.0
+        return super().complete(messages)
+
+
+def test_rolling_budget_drips_each_run_through_once_without_waste(host):
+    rev = host.index()
+    needs = {n: _need(host, rev, n) for n in (1, 2, 4)}
+    writer = _SlowWriter(host.clock)
+    worker = host.worker(writer, daily_requests=12, **CHUNKED)
+    start, states = host.clock.now, set()
+
+    while host.clock.now < start + 3 * DAY:
+        worker.cycle()
+        states |= {job["state"] for job in _jobs(host.store).values()}
+        host.clock.now += 600.0
+
+    assert "budget" not in states
+    jobs = _jobs(host.store)
+    assert {job["state"] for job in jobs.values()} == {"done"}
+    for n, need in needs.items():
+        job = jobs[_life(host.store, rev, n)["identity"]]
+        assert job["attempts"] == 1
+        (attempt,) = json.loads(job["attempt_times"])
+        assert (attempt["need"], len(attempt["requests"])) == (need, need - 1)
+    assert len(writer.calls) == sum(need - 1 for need in needs.values())
+    assert len(_rows(host.store, "SELECT * FROM summary_versions")) == 3
+
+
+def test_failure_backoff_is_capped_at_six_hours_and_never_overflows(host):
+    rev = host.index()
+    life = _life(host.store, rev, 4)["identity"]
+    worker = host.worker(FakeWriter([RuntimeError("upstream unavailable")] * 4))
+    worker.cycle()
+    for attempts in (7, 10_000):
+        with closing(host.store.connect()) as conn, conn:
+            conn.execute(
+                "UPDATE summary_jobs SET state = 'queued', attempts = ?, attempt_times = '[]'"
+                " WHERE life = ?",
+                (attempts, life),
+            )
+        assert worker.cycle()["ran"] == 1
+        job = _job(host.store, life)
+        assert (job["state"], job["attempts"]) == ("failed", attempts + 1)
+        assert job["next_at"] == host.clock.now + 6 * 3600
+
+
+def test_failed_regeneration_keeps_the_old_version_current(host):
+    rev = host.index()
+    worker = host.worker(FakeWriter())
+    _drain(worker)
+    life = _life(host.store, rev, 2)
+    old = _current(host.store)[life["identity"]]["id"]
+    path = host.tombstones / life["end_label"]
+    mtime = path.stat().st_mtime
+    path.write_text("A different note.", encoding="utf-8")
+    os.utime(path, (mtime, mtime))
+    rev = host.index()
+    failing = host.worker(FakeWriter([RuntimeError("upstream unavailable")]))
+
+    assert failing.cycle()["ran"] == 1
+
+    assert _job(host.store, life["identity"])["state"] == "failed"
+    assert _current(host.store)[life["identity"]]["id"] == old
+    view = _view(host.store, rev, 2)
+    assert (view["status"], view["freshness"], view["activity"]) == ("available", "older", "failed")
+    assert view["version"]["id"] == old
+
+
+def test_store_failure_marks_the_job_failed(host):
+    rev = host.index()
+    life = _life(host.store, rev, 4)
+    material = f"{life['identity']}\n{life['digest']}\n{TEMPLATE}\n{host.clock.now!r}"
+    taken = hashlib.sha256(material.encode()).hexdigest()[:24]
+    with closing(host.store.connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO summary_versions(id, life, digest, template, coverage, body, ledger,"
+            " manifest) VALUES (?, 'elsewhere', 'd', 't', 'all', '{}', '{}', '{}')",
+            (taken,),
+        )
+    worker = host.worker(FakeWriter())
+
+    assert worker.cycle()["ran"] == 1
+
+    job = _job(host.store, life["identity"])
+    assert job["state"] == "failed"
+    assert job["last_error"].startswith("IntegrityError: ")
+    assert life["identity"] not in _current(host.store)
+
+
+def test_stale_digest_at_run_time_cancels_the_job(host, monkeypatch):
+    rev = host.index()
+    worker = host.worker(FakeWriter())
+    worker.cycle()
+    life = _life(host.store, rev, 1)
+    path = host.tombstones / life["end_label"]
+    mtime = path.stat().st_mtime
+    path.write_text("A different note.", encoding="utf-8")
+    os.utime(path, (mtime, mtime))
+    host.index()
+    monkeypatch.setattr(Worker, "_withdraw", lambda self, conn, lives: 0)
+    monkeypatch.setattr(Worker, "_enqueue", lambda self, conn, lives: 0)
+    writer = FakeWriter()
+    stale = host.worker(writer)
+
+    assert stale.cycle()["ran"] == 0
+
+    job = _job(host.store, life["identity"])
+    assert (job["digest"], job["state"], job["attempts"]) == (life["digest"], "cancelled", 0)
+    assert writer.calls == []
+
+
+def test_view_follows_the_most_recently_updated_job(host):
+    rev = host.index()
+    life = _life(host.store, rev, 1)
+    with closing(host.store.connect()) as conn, conn:
+        for digest, state, updated in (("b", "failed", 100.0), ("a", "queued", 50.0)):
+            conn.execute(
+                "INSERT INTO summary_jobs(life, digest, template, state, priority, created,"
+                " updated) VALUES (?, ?, ?, ?, 2, ?, ?)",
+                (life["identity"], digest, TEMPLATE, state, updated, updated),
+            )
+
+    view = _view(host.store, rev, 1)
+
+    assert (view["activity"], view["job"]["state"]) == ("failed", "failed")
 
 
 def test_jobs_status_counts_each_state(host):

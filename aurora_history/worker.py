@@ -6,6 +6,7 @@ durable in the host's store, deduplicated by life, source digest and template, a
 after a restart. The view reads stored versions only.
 """
 
+import functools
 import hashlib
 import json
 import re
@@ -32,6 +33,7 @@ ERROR_CHARS = 300
 READY_SECONDS = 120.0
 FRESH_SECONDS = 3_600.0
 BACKOFF_SECONDS = 300.0
+BACKOFF_CAP_SECONDS = 21_600.0
 DAY_SECONDS = 86_400.0
 DAILY_ATTEMPTS = 5
 JOB_STATES = ("queued", "writing", "failed", "budget", "done", "cancelled")
@@ -243,30 +245,44 @@ class Worker:
     def _spent(self, conn) -> bool:
         return self._requests_today(conn, self.clock()) >= self.settings.daily_requests
 
-    def _resume(self, conn) -> None:
-        """Requeue jobs stopped by the budget once the last 24 hours leave room again."""
-        if self._spent(conn):
-            return
-        with _transaction(conn):
-            conn.execute(
-                "UPDATE summary_jobs SET state = 'queued', updated = ? WHERE state = 'budget'",
-                (self.clock(),),
-            )
+    def _fits(self, conn, need: int) -> bool:
+        """Whether a whole run of ``need`` requests fits the last 24 hours' budget."""
+        return self._requests_today(conn, self.clock()) + need <= self.settings.daily_requests
 
-    def _pause(self, conn, job_id: int) -> None:
+    def _resume(self, conn) -> None:
+        """Requeue each job the budget stopped once its whole run fits the day again."""
+        paused = conn.execute(
+            "SELECT id, attempt_times FROM summary_jobs WHERE state = 'budget'"
+        ).fetchall()
+        fallback = self.settings.max_chunks + 2
+        ready = []
+        for job in paused:
+            runs = json.loads(job["attempt_times"])
+            if self._fits(conn, runs[-1].get("need", fallback) if runs else fallback):
+                ready.append((self.clock(), job["id"]))
+        if ready:
+            with _transaction(conn):
+                conn.executemany(
+                    "UPDATE summary_jobs SET state = 'queued', updated = ? WHERE id = ?", ready
+                )
+
+    def _set(self, conn, job_id: int, state: str) -> None:
         with _transaction(conn):
             conn.execute(
-                "UPDATE summary_jobs SET state = 'budget', updated = ? WHERE id = ?",
-                (self.clock(), job_id),
+                "UPDATE summary_jobs SET state = ?, updated = ? WHERE id = ?",
+                (state, self.clock(), job_id),
             )
 
     def _run_next(self, conn, rev: int) -> int:
-        """Run the most urgent due job, unless the day's request budget is spent.
+        """Run the most urgent due job when its whole run fits the day's request budget.
 
-        A spent budget leaves every job as it is; only a run the budget stopped part-way
-        becomes ``budget``. ``attempt_times`` holds one ``{"at", "requests"}`` record per
-        run, with one time per model request, so the budget counts requests and the retry
-        limit counts runs.
+        The run's requests (a note per chunk when there are several, the final pass and one
+        retry) are counted before the first is sent. A run that does not fit leaves its job
+        queued and nothing else is tried this cycle; one that could never fit the budget
+        fails without a request. The per-request check stays as a backstop: a run it stops
+        becomes ``budget`` and is not counted as an attempt. ``attempt_times`` holds one
+        ``{"at", "need", "requests"}`` record per run, with one time per model request, so
+        the budget counts requests and the retry limit counts runs.
         """
         now = self.clock()
         if self._spent(conn):
@@ -281,31 +297,51 @@ class Worker:
         life = conn.execute(
             "SELECT * FROM lives WHERE rev = ? AND identity = ?", (rev, job["life"])
         ).fetchone()
+        if life is None or life["digest"] != job["digest"]:
+            self._set(conn, job["id"], "cancelled")
+            return 0
+        ledger = build_ledger(conn, rev, life["ix"])
+        evidence = build_evidence(
+            conn, rev, life["ix"], self.settings.chunk_chars, self.settings.max_chunks
+        )
+        chunks = len(evidence.chunks)
+        need = chunks + (1 if chunks > 1 else 0) + 1
+        if need > self.settings.daily_requests:
+            self._refuse(conn, job["id"], need)
+            return 0
+        if not self._fits(conn, need):
+            return 0
         attempts = [
             attempt
             for attempt in json.loads(job["attempt_times"])
             if max([attempt["at"], *attempt["requests"]]) > now - DAY_SECONDS
-        ] + [{"at": now, "requests": []}]
+        ] + [{"at": now, "need": need, "requests": []}]
         with _transaction(conn):
             conn.execute(
-                "UPDATE summary_jobs SET state = 'writing', attempts = attempts + 1,"
-                " attempt_times = ?, updated = ? WHERE id = ?",
+                "UPDATE summary_jobs SET state = 'writing', attempt_times = ?, updated = ?"
+                " WHERE id = ?",
                 (json.dumps(attempts), now, job["id"]),
             )
         try:
-            if life is None or life["digest"] != job["digest"]:
-                raise LookupError("the life no longer has this digest")
-            written = self._write(
-                conn, rev, life, lambda messages: self._ask(conn, job, attempts, messages)
-            )
+            ask = functools.partial(self._ask, conn, job, attempts)
+            output = self._write(evidence, ledger, ask)
+            self._store(conn, job, life, output, ledger, evidence)
         except BudgetSpent:
-            self._pause(conn, job["id"])
-            return 1
+            self._set(conn, job["id"], "budget")
         except Exception as exc:
             self._fail(conn, job, attempts, exc)
-            return 1
-        self._store(conn, job, life, *written)
         return 1
+
+    def _refuse(self, conn, job_id: int, need: int) -> None:
+        """Fail a job whose run could never fit the daily budget, without a request."""
+        now = self.clock()
+        error = f"the run needs {need} requests; the daily budget is {self.settings.daily_requests}"
+        with _transaction(conn):
+            conn.execute(
+                "UPDATE summary_jobs SET state = 'failed', last_error = ?, next_at = ?,"
+                " updated = ? WHERE id = ?",
+                (error, now + BACKOFF_CAP_SECONDS, now, job_id),
+            )
 
     def _ask(self, conn, job, attempts: list[dict], messages: list[dict]) -> str:
         """One model request, refused before it is sent when the day's budget is spent."""
@@ -319,12 +355,8 @@ class Worker:
             )
         return self.writer.complete(messages)
 
-    def _write(self, conn, rev: int, life, ask: Callable) -> tuple[dict, dict, Evidence]:
+    def _write(self, evidence: Evidence, ledger: dict, ask: Callable) -> dict:
         """Notes per chunk when there are several, then the summary, retried once if invalid."""
-        ledger = build_ledger(conn, rev, life["ix"])
-        evidence = build_evidence(
-            conn, rev, life["ix"], self.settings.chunk_chars, self.settings.max_chunks
-        )
         notes = None
         if len(evidence.chunks) > 1:
             notes = [ask(build_notes_messages(evidence, n)) for n in range(len(evidence.chunks))]
@@ -341,20 +373,23 @@ class Worker:
             errors = validate(output, evidence.manifest, evidence.coverage)
         if errors:
             raise SummaryRejected("; ".join(errors))
-        return output, ledger, evidence
+        return output
 
     def _fail(self, conn, job, attempts: list[dict], exc: Exception) -> None:
-        """Back off from 300 s, doubling; five runs in a day wait for the oldest to age out."""
+        """Back off from 300 s, doubling up to six hours; five runs in a day wait for the
+        oldest to age out."""
         now = self.clock()
-        next_at = now + BACKOFF_SECONDS * 2 ** job["attempts"]
+        tries = job["attempts"] + 1
+        backoff = min(BACKOFF_SECONDS * 2 ** min(tries - 1, 16), BACKOFF_CAP_SECONDS)
+        next_at = now + backoff
         started = [attempt["at"] for attempt in attempts if attempt["at"] > now - DAY_SECONDS]
         if len(started) >= DAILY_ATTEMPTS:
             next_at = max(next_at, min(started) + DAY_SECONDS)
         with _transaction(conn):
             conn.execute(
-                "UPDATE summary_jobs SET state = 'failed', last_error = ?, next_at = ?,"
-                " updated = ? WHERE id = ?",
-                (_error_text(exc), next_at, now, job["id"]),
+                "UPDATE summary_jobs SET state = 'failed', attempts = ?, last_error = ?,"
+                " next_at = ?, updated = ? WHERE id = ?",
+                (tries, _error_text(exc), next_at, now, job["id"]),
             )
 
     def _store(self, conn, job, life, output: dict, ledger: dict, evidence: Evidence) -> None:
@@ -393,8 +428,8 @@ class Worker:
                 conn.execute(INSERT_VERSION, row)
                 conn.execute(SET_CURRENT, (identity, row["id"]))
             conn.execute(
-                "UPDATE summary_jobs SET state = ?, last_error = NULL, next_at = NULL,"
-                " updated = ? WHERE id = ?",
+                "UPDATE summary_jobs SET state = ?, attempts = attempts + 1, last_error = NULL,"
+                " next_at = NULL, updated = ? WHERE id = ?",
                 (state, written, job["id"]),
             )
 
@@ -467,7 +502,7 @@ def summary_view(conn, rev: int, life_row, enabled: bool) -> dict:
     current = conn.execute(f"{CURRENT_VERSION} WHERE c.life = ?", (identity,)).fetchone()
     job = conn.execute(
         "SELECT state, attempts, last_error FROM summary_jobs WHERE life = ?"
-        " ORDER BY id DESC LIMIT 1",
+        " ORDER BY updated DESC, id DESC LIMIT 1",
         (identity,),
     ).fetchone()
     if life_row["end_label"] is None:

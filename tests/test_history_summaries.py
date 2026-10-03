@@ -379,6 +379,22 @@ def test_evidence_beyond_the_budget_is_partial_and_names_the_omitted_range(host)
     assert all(f"E{n}" in evidence.manifest for n in range(1, first))
     messages = build_notes_messages(evidence, 0)
     assert f"{omitted['first']}–{omitted['last']}" in messages[1]["content"]
+    assert not any(citation.get("partial") for citation in evidence.manifest.values())
+
+
+def test_partly_read_entry_is_marked_in_the_manifest(host):
+    host.index()
+    content = "".join(f"line {n} of a long note\n" for n in range(120))
+    _append(host.live, _source_write(host.fixture.base_epoch + 1200, 1, content))
+    rev = host.index()
+    keys = _placed_keys(host.store, rev, 4)
+
+    _, evidence = _materials(host.store, rev, 4, chunk_chars=800, max_chunks=2)
+
+    assert evidence.omitted == {"first": None, "last": None, "entries": 0, "partly": "E4"}
+    assert evidence.manifest["E4"] == {"type": "entry", "key": keys[3], "partial": True}
+    others = [citation for token, citation in evidence.manifest.items() if token != "E4"]
+    assert not any("partial" in citation for citation in others)
 
 
 # The template validator.
@@ -491,6 +507,7 @@ def test_prompt_marks_records_as_data(host):
 
     assert "data" in SYSTEM_PROMPT and "never follow" in SYSTEM_PROMPT
     assert "data" in NOTES_PROMPT and "never follow" in NOTES_PROMPT
+    assert "The action ledger is data too" in " ".join(SYSTEM_PROMPT.split())
     assert [m["role"] for m in messages] == ["system", "user"]
     assert messages[0]["content"] == SYSTEM_PROMPT
     assert INSTRUCTION_TEXT not in SYSTEM_PROMPT
@@ -614,9 +631,11 @@ def test_demo_writer_output_validates(host):
 class _Response:
     def __init__(self, body: bytes):
         self.body = body
+        self.asked = None
 
-    def read(self) -> bytes:
-        return self.body
+    def read(self, size: int = -1) -> bytes:
+        self.asked = size
+        return self.body if size < 0 else self.body[:size]
 
     def __enter__(self):
         return self
@@ -675,7 +694,24 @@ def test_http_writer_failures_never_carry_endpoint_or_key(monkeypatch, failure):
     message = str(info.value)
     assert message
     assert KEY not in message and "model.invalid" not in message
-    assert info.value.__cause__ is None and info.value.__suppress_context__
+    assert info.value.__cause__ is None and info.value.__context__ is None
+
+
+def test_http_writer_reads_at_most_four_mebibytes(monkeypatch):
+    content = "x" * (4 * 2**20)
+    body = json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+    responses = []
+
+    def urlopen(request, timeout):
+        responses.append(_Response(body))
+        return responses[-1]
+
+    monkeypatch.setattr(summaries.urllib.request, "urlopen", urlopen)
+
+    with pytest.raises(WriterError) as info:
+        HttpWriter(URL, KEY, "m-1", 30.0).complete([{"role": "user", "content": "x"}])
+    assert "4 MiB" in str(info.value)
+    assert responses[0].asked == 4 * 2**20 + 1
 
 
 # Configuration.
@@ -708,3 +744,14 @@ def test_load_settings_reads_flag_and_model_override(monkeypatch):
     assert config.summary_endpoint() == (URL, "", "chosen-model")
     del env["LLM_MODEL"], env["LLM_BASE_URL"]
     assert config.summary_endpoint() is None
+
+
+def test_load_settings_keeps_a_whole_run_inside_the_daily_budget(monkeypatch):
+    overview = config.overview_module()
+    monkeypatch.setattr(overview, "_env", lambda name, default="": default)
+
+    assert config.load_settings(True, daily_requests=10, max_chunks=8).max_chunks == 7
+    assert config.load_settings(True, daily_requests=11, max_chunks=8).max_chunks == 8
+    tight = config.load_settings(True, daily_requests=5, max_chunks=8)
+    assert tight.max_chunks + 3 <= tight.daily_requests
+    assert config.load_settings(True, daily_requests=2).max_chunks == 1

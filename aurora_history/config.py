@@ -62,10 +62,16 @@ def summary_endpoint() -> tuple[str, str, str] | None:
     return url, key, overview._env("HISTORY_SUMMARY_MODEL") or model
 
 
-def load_settings(enable_flag: bool) -> Settings:
-    """Summaries are on with --enable-summaries or HISTORY_SUMMARIES=1 in `.env`."""
+def load_settings(enable_flag: bool, **overrides) -> Settings:
+    """Summaries are on with --enable-summaries or HISTORY_SUMMARIES=1 in `.env`.
+
+    ``max_chunks`` is clamped so a whole run (a note per chunk, the final pass and one
+    retry) fits the daily request budget with room to spare.
+    """
     overview = overview_module()
     enabled = enable_flag or overview._env("HISTORY_SUMMARIES") == "1"
     endpoint = overview.summary_endpoint()
     model = overview._env("HISTORY_SUMMARY_MODEL") or (endpoint[2] if endpoint else None)
-    return Settings(enabled=enabled, model=model)
+    settings = Settings(enabled=enabled, model=model, **overrides)
+    settings.max_chunks = max(1, min(settings.max_chunks, settings.daily_requests - 3))
+    return settings
