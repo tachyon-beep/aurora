@@ -9,17 +9,24 @@ read, so a rotation between two reads is detected rather than read across.
 The tombstones sit in a mirror of the agent's own working tree, where the agent can
 plant links. A directory source therefore lists only regular files that are not links,
 and opens every file through the stage's open_contained, so what it reads is the file
-it opened and that file lies inside the directory the operator named.
+it opened and that file lies inside the directory the operator named. A console source
+relies on the console for the same containment, and applies the same name patterns and
+read caps itself, so both sources index a host identically.
 """
 
 import hashlib
+import http.client
+import json
 import os
 import re
 import shutil
 import stat
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlencode
 
 from stage.data import open_contained
 
@@ -30,6 +37,11 @@ READ_CHUNK = 64 * 1024
 COPY_CHUNK = 1 << 20
 TOMBSTONE_MAX_BYTES = 64 * 1024
 MAX_LINE_BYTES = 64 * 2**20
+CONSOLE_HOST = "127.0.0.1"
+LISTING_MAX_BYTES = 16 * 2**20
+ERROR_BODY_BYTES = 4096
+LIVE_MISSING = "no live file"
+HEAD_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
 @dataclass(frozen=True)
@@ -274,3 +286,240 @@ class DirectorySource:
         path = self.tombstones / _plain_name(label, TOMBSTONE_PATTERN)
         with _open_regular(self.telemetry, path) as f:
             return f.read(TOMBSTONE_MAX_BYTES)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses every redirect, so the token header is never carried to another address."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _failure(exc: BaseException) -> str:
+    """A short reason for a failed request; it never repeats a URL or a header."""
+    reason = getattr(exc, "reason", None)
+    if isinstance(exc, urllib.error.URLError) and isinstance(reason, BaseException):
+        exc = reason
+    if isinstance(exc, OSError) and exc.strerror:
+        return exc.strerror
+    return type(exc).__name__
+
+
+def _requestable(name: object, pattern: re.Pattern) -> bool:
+    """A plain listed name that a query string can carry back to the console unchanged."""
+    if not is_plain_name(name, pattern):
+        return False
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _malformed(root: str) -> SourceUnavailable:
+    return SourceUnavailable("bad_response", f"malformed listing of {root}")
+
+
+class ConsoleSource:
+    """A host's transcripts and telemetry mirror read through its stage console.
+
+    The console is loopback-only and needs its token on every request. The token goes
+    only in the X-Console-Token header, never in a URL, and no failure detail names it
+    or a URL. Proxy settings in the environment are ignored and redirects are refused,
+    so the header is only ever sent to the console itself.
+    """
+
+    def __init__(self, port: int, token: str, timeout: float = 20.0):
+        if not token:
+            raise SourceUnavailable("no_token", "no console token is set")
+        self.port = int(port)
+        self.timeout = timeout
+        self._token = token
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+    def __repr__(self) -> str:
+        return f"ConsoleSource(port={self.port})"
+
+    def _where(self) -> str:
+        return f"console {CONSOLE_HOST}:{self.port}"
+
+    def _unreachable(self, exc: BaseException) -> SourceUnavailable:
+        return SourceUnavailable("unreachable", f"{self._where()}: {_failure(exc)}")
+
+    def _open(self, route: str, params: dict, allow: tuple[int, ...] = ()):
+        """The response to one GET; an error status in allow is returned, not raised."""
+        url = f"http://{CONSOLE_HOST}:{self.port}{route}?{urlencode(params)}"
+        request = urllib.request.Request(url, headers={"X-Console-Token": self._token})
+        try:
+            return self._opener.open(request, timeout=self.timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code in allow:
+                return exc
+            exc.close()
+            if exc.code in (401, 403):
+                raise SourceUnavailable(
+                    "unauthorized", f"{self._where()} answered {exc.code}"
+                ) from None
+            raise SourceUnavailable(
+                "bad_response", f"{self._where()} answered {exc.code} for {route}"
+            ) from None
+        except (OSError, http.client.HTTPException) as exc:
+            raise self._unreachable(exc) from None
+
+    def _read(self, response, size: int) -> bytes:
+        try:
+            return response.read(size)
+        except (OSError, http.client.HTTPException) as exc:
+            raise self._unreachable(exc) from None
+
+    def _length(self, response) -> int:
+        value = response.headers.get("Content-Length", "")
+        if not value.isascii() or not value.isdigit():
+            raise SourceUnavailable("bad_response", f"{self._where()} sent no content length")
+        return int(value)
+
+    def _body(self, response, cap: int, truncate: bool = False) -> bytes:
+        """The body, or its first cap bytes when truncate; a short body is unreachable.
+
+        A read cut short by a dropped connection returns what arrived rather than
+        raising, so the length is checked here: a tombstone cut short would otherwise
+        be stored as read and never fetched again.
+        """
+        length = self._length(response)
+        if length > cap and not truncate:
+            raise SourceUnavailable("bad_response", f"{self._where()} sent too much")
+        want = min(length, cap)
+        data = self._read(response, want)
+        if len(data) != want:
+            raise SourceUnavailable("unreachable", f"{self._where()}: incomplete response")
+        return data
+
+    def _listing(self, path: str, root: str, pattern: re.Pattern) -> list[tuple] | None:
+        """The (name, size, mtime) of each listed file whose name matches, or None on 404.
+
+        Names are checked before anything else is: one that is not plain, does not
+        match, or could not be requested back unchanged is skipped, as a directory
+        source skips it.
+        """
+        with self._open("/api/browse", {"root": root, "path": path}, allow=(404,)) as response:
+            if response.status == 404:
+                return None
+            body = self._body(response, LISTING_MAX_BYTES)
+        try:
+            entries = json.loads(body)["entries"]
+        except (ValueError, KeyError, TypeError):
+            raise _malformed(root) from None
+        if not isinstance(entries, list):
+            raise _malformed(root)
+        found = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise _malformed(root)
+            name, is_dir = entry.get("name"), entry.get("is_dir")
+            if not _requestable(name, pattern) or is_dir is True:
+                continue
+            size, mtime = entry.get("size"), entry.get("mtime")
+            if is_dir is not False or not _count(size):
+                raise _malformed(root)
+            if isinstance(mtime, bool) or not isinstance(mtime, int | float):
+                raise _malformed(root)
+            found.append((name, size, float(mtime)))
+        return sorted(found)
+
+    def list_archives(self) -> list[ArchiveInfo]:
+        listed = self._listing("", "transcripts", ARCHIVE_PATTERN)
+        if listed is None:
+            raise SourceUnavailable("unreachable", "transcripts directory not found")
+        return [ArchiveInfo(name=name, size=size) for name, size, _ in listed]
+
+    def fetch_archive(self, name: str, dest: Path) -> None:
+        name = _plain_name(name, ARCHIVE_PATTERN)
+        params = {"root": "transcripts", "path": name}
+        with self._open("/download", params, allow=(404,)) as response:
+            if response.status == 404:
+                raise _removed(name)
+            length = self._length(response)
+            copied = 0
+            with open(dest, "wb") as dst:
+                while block := self._read(response, COPY_CHUNK):
+                    dst.write(block)
+                    copied += len(block)
+        if copied != length:
+            raise SourceUnavailable("unreachable", f"{self._where()}: incomplete download")
+
+    def read_live(self, offset: int, max_bytes: int) -> LiveChunk:
+        """Complete lines from the console's live route, cut to max_bytes as a directory
+        source cuts them, since the route reads at least 1 KiB.
+
+        A missing live file reads as an empty one, as it does from a directory; any
+        other 404 means the console does not serve the live file, and is reported.
+        """
+        if offset < 0 or max_bytes < 1:
+            raise ValueError("offset must be 0 or more and max_bytes 1 or more")
+        params = {"offset": str(offset), "max": str(max_bytes)}
+        with self._open("/api/history/live", params, allow=(404, 413)) as response:
+            if response.status == 413:
+                raise SourceUnavailable("bad_response", "line too long")
+            if response.status == 404:
+                if not self._live_missing(response):
+                    raise SourceUnavailable(
+                        "bad_response", f"{self._where()} does not serve the live file"
+                    )
+                return LiveChunk(data=b"", size=0, head=None, offset=offset, next_offset=offset)
+            size, head, start, end = self._live_headers(response)
+            if start != offset or end < start or self._length(response) != end - start:
+                raise SourceUnavailable("bad_response", "live range does not match the request")
+            if end - start > max(max_bytes, MAX_LINE_BYTES):
+                raise SourceUnavailable("bad_response", "line too long")
+            data = self._body(response, end - start)
+        if data and not data.endswith(b"\n"):
+            raise SourceUnavailable("bad_response", "live range does not end a line")
+        if len(data) > max_bytes:
+            cut = data.rfind(b"\n", 0, max_bytes)
+            if cut < 0:
+                cut = data.find(b"\n")
+            data = data[: cut + 1]
+        return LiveChunk(
+            data=data, size=size, head=head, offset=offset, next_offset=offset + len(data)
+        )
+
+    def _live_missing(self, response) -> bool:
+        """Whether a 404 from the live route says the live file does not exist."""
+        body = self._body(response, ERROR_BODY_BYTES, truncate=True)
+        try:
+            return json.loads(body).get("error") == LIVE_MISSING
+        except (ValueError, AttributeError):
+            return False
+
+    def _live_headers(self, response) -> tuple[int, str | None, int, int]:
+        values = []
+        for name in ("X-Live-Size", "X-Live-Offset", "X-Live-Next"):
+            value = response.headers.get(name, "")
+            if not value.isascii() or not value.isdigit():
+                raise SourceUnavailable("bad_response", f"malformed {name}")
+            values.append(int(value))
+        head = response.headers.get("X-Live-Head", "")
+        if head != "none" and not HEAD_PATTERN.fullmatch(head):
+            raise SourceUnavailable("bad_response", "malformed X-Live-Head")
+        size, start, end = values
+        return size, (None if head == "none" else head), start, end
+
+    def list_tombstones(self) -> list[TombstoneInfo] | None:
+        """The notes in the tombstones folder, or None when the console finds no folder."""
+        listed = self._listing("work/tombstones", "telemetry", TOMBSTONE_PATTERN)
+        if listed is None:
+            return None
+        return [TombstoneInfo(label=name, mtime=mtime, size=size) for name, size, mtime in listed]
+
+    def read_tombstone(self, label: str) -> bytes:
+        """The first TOMBSTONE_MAX_BYTES of a note, the cap a directory source applies."""
+        label = _plain_name(label, TOMBSTONE_PATTERN)
+        params = {"root": "telemetry", "path": f"work/tombstones/{label}"}
+        with self._open("/download", params, allow=(404,)) as response:
+            if response.status == 404:
+                raise _removed(label)
+            return self._body(response, TOMBSTONE_MAX_BYTES, truncate=True)
