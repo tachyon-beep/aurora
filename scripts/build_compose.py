@@ -166,6 +166,7 @@ def _stage(n: int) -> str:
       STAGE_COMMENTARY_INTERVAL_SECONDS: {fallback(n, "STAGE_COMMENTARY_INTERVAL_SECONDS")}
       STAGE_ANALYSIS_MODEL: {fallback(n, "STAGE_ANALYSIS_MODEL")}
       STAGE_ANALYSIS_DURATION_SECONDS: {fallback(n, "STAGE_ANALYSIS_DURATION_SECONDS")}
+      STAGE_PUBLISH_BLOG: {fallback(n, "STAGE_PUBLISH_BLOG", "1")}
     volumes:
       - transcripts_{n}:/transcripts:ro
       - diode:/diode:ro

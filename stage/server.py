@@ -1040,6 +1040,14 @@ def _overlay_census(stats, row):
     return stats
 
 
+_PUBLISH_OFF_VALUES = frozenset({"0", "false", "off", "no"})
+
+
+def publishing_enabled():
+    """Whether agent-authored text may appear on the stream port; read on every call."""
+    return os.environ.get("STAGE_PUBLISH_BLOG", "").strip().lower() not in _PUBLISH_OFF_VALUES
+
+
 def _assemble_snapshot(now):
     """Read every source and project it into the public snapshot shape."""
     work = os.path.join(TELEMETRY_DIR, "work")
@@ -1064,7 +1072,10 @@ def _assemble_snapshot(now):
     life = stats["incarnation"] if any(t.get("life") is not None for t in turns) else None
     lanes = data.stream_lanes(events_path(), now=now)
     diode = data.diode_activity(DIODE_DIR, deaths=deaths, incarnation=incarnation)
-    published, published_total = data.diode_published(DIODE_DIR, limit=DISPLAY_PUBLISHED)
+    if publishing_enabled():
+        published, published_total = data.diode_published(DIODE_DIR, limit=DISPLAY_PUBLISHED)
+    else:
+        published, published_total = [], 0
     spoken, spoken_total = data.diode_spoken(DIODE_DIR, limit=DISPLAY_SPOKEN)
     beat = commentary.detect_beat(
         data.loop_turns(turns), stats, diode, published, now, spoken=spoken
@@ -1143,6 +1154,8 @@ def cached_stream_snapshot():
 
 def blog_response(query):
     """(status, html) for the blog page; query is the parsed query dict."""
+    if not publishing_enabled():
+        return 404, "<!doctype html><title>not found</title><p>not found</p>"
     raw = (query.get("page") or ["1"])[0]
     try:
         page = int(raw)

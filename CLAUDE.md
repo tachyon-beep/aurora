@@ -217,7 +217,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      `/blog` on the stream port: agent-authored text on an outward-facing page, closed by the
      renderer in `stage/blog.py` — every character escaped, no raw HTML passed through, link
      schemes allow-listed, images rendered as links — and by mermaid running in the viewer's
-     browser at `securityLevel: "strict"`.
+     browser at `securityLevel: "strict"`. The operator can turn this public text off at the stage with `STAGE_PUBLISH_BLOG` (on by default); the agent can bypass the diode's `enable_publishing` by writing `/diode/blog` directly, so the stage switch, not the console gate, is the operator-side control.
    - The **viewer** is read-only, loopback-only, and on no shared network. It must stay that way.
    - The **stage** is outward-facing and never holds the recorder's credential. It may hold one
      optional low-value key of its own (`STAGE_SUMMARY_API_KEY`) for generated prose. That key
