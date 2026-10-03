@@ -23,6 +23,7 @@ import json
 import re
 import shutil
 import time
+import zlib
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
@@ -31,10 +32,13 @@ from aurora_history.observe import AMBIGUOUS, NEW, observe
 from aurora_history.placement import EntryMeta, Tomb, place
 from aurora_history.records import Call, Record, entry_key, message_text, parse_line
 from aurora_history.sources import (
+    ARCHIVE_PATTERN,
     TOMBSTONE_MAX_BYTES,
+    TOMBSTONE_PATTERN,
     ArchiveInfo,
     Source,
     SourceUnavailable,
+    is_plain_name,
 )
 from aurora_history.store import Store
 from stage.data import _ending_kind
@@ -48,6 +52,10 @@ COPY_CHUNK = 1 << 20
 SELF_EDIT_TOOLS = ("write_file", "migrate")
 LINE_EDITS = {"replace": (1, 1), "insert": (1, 0), "delete": (0, 1)}
 SOURCE_NEWLINES = 2
+MISSING_FOLDER_CYCLES = 2
+ARCHIVE_NOT_FOUND = "archive not found; entries retained"
+CORRUPT_TEXT = "archive could not be decompressed"
+CORRUPT_ARCHIVE = (gzip.BadGzipFile, EOFError, zlib.error)
 _TOMBSTONE_STAMP = re.compile(r"^incarnation-(\d{8}_\d{6}_\d{6})-")
 
 
@@ -191,6 +199,7 @@ class Indexer:
         self.live_bytes_per_cycle = live_bytes_per_cycle
         self._state: dict | None = None
         self._new = 0
+        self._error: dict | None = None
         self._forget()
 
     def _forget(self) -> None:
@@ -227,27 +236,20 @@ class Indexer:
     def cycle(self) -> dict:
         """Read what is new, then record a revision if anything a reader sees changed.
 
-        A source that cannot be read, or any other failure while reading it, is reported
-        in ``error`` as ``{"reason", "detail"}`` rather than raised; what was committed
-        before it stays indexed and is covered by the revision this cycle records.
+        Tombstones, archives and the live file are read as three separate steps, and a
+        failure in one never stops the others: the tombstones sit in a tree the agent
+        can write, so a note it makes unreadable must not halt the transcript index. A
+        source that cannot be read, or any other failure while reading it, is reported
+        in ``error`` as ``{"reason", "detail"}`` (the first one of the cycle) rather than
+        raised; what was committed stays indexed and is covered by this cycle's revision.
         """
         conn = self.store.connect()
         try:
             self._new = 0
-            error = None
-            waiting = None
-            complete = False
-            try:
-                self._tombstones(conn)
-                self._archives(conn)
-                waiting, complete = self._live(conn)
-            except SourceUnavailable as exc:
-                self._forget()
-                error = {"reason": exc.reason, "detail": exc.detail}
-            except Exception as exc:
-                self._forget()
-                detail = f"{type(exc).__name__}: {exc}"[:ERROR_DETAIL_CHARS]
-                error = {"reason": "index_error", "detail": detail}
+            self._error = None
+            self._step(self._tombstones, conn)
+            self._step(self._archives, conn)
+            waiting, complete = self._step(self._live, conn) or (None, False)
             if waiting is None:
                 waiting = bool(self.store.get_meta(conn, "waiting_for_archive", False))
             with _write(conn):
@@ -260,11 +262,28 @@ class Indexer:
                 "changed": changed,
                 "waiting_for_archive": waiting,
                 "live_complete": complete,
-                "error": error,
+                "error": self._error,
             }
             return dict(self._state)
         finally:
             conn.close()
+
+    def _step(self, step, conn):
+        """Run one read step, recording its failure instead of raising it."""
+        try:
+            return step(conn)
+        except SourceUnavailable as exc:
+            self._forget()
+            self._note(exc.reason, exc.detail)
+        except Exception as exc:
+            self._forget()
+            self._note("index_error", f"{type(exc).__name__}: {exc}")
+        return None
+
+    def _note(self, reason: str, detail: str) -> None:
+        """Keep the cycle's first error; later ones are what the next cycle will meet."""
+        if self._error is None:
+            self._error = {"reason": reason, "detail": detail[:ERROR_DETAIL_CHARS]}
 
     def raw_line(self, conn, seq: int) -> bytes:
         """An entry's exact line, read from where the index says it now is.
@@ -295,8 +314,33 @@ class Indexer:
     # Step 1: tombstones.
 
     def _tombstones(self, conn) -> None:
+        """Bring the stored tombstones up to the listing; a failure changes no row.
+
+        A missing folder while tombstones are known is taken as unchanged once, since
+        the mirror can remove it for a moment, and as every tombstone removed when it
+        is still missing on the next cycle.
+        """
         listed = self.source.list_tombstones()
-        known = {row["label"]: row for row in conn.execute("SELECT * FROM tombstones")}
+        known = {
+            row["label"]: row
+            for row in conn.execute("SELECT label, size, mtime, present FROM tombstones")
+        }
+        missing = self.store.get_meta(conn, "tombstones_missing", 0)
+        if listed is None:
+            missing += 1
+            if missing < MISSING_FOLDER_CYCLES and any(r["present"] for r in known.values()):
+                with _write(conn):
+                    self.store.set_meta(conn, "tombstones_missing", missing)
+                return
+            listed = []
+        else:
+            missing = 0
+        refused = [
+            info.label for info in listed if not is_plain_name(info.label, TOMBSTONE_PATTERN)
+        ]
+        if refused:
+            self._note("bad_response", f"refused tombstone name: {refused[0]!r}")
+        listed = [info for info in listed if info.label not in refused]
         now = self.clock()
         changed = []
         for info in listed:
@@ -318,6 +362,7 @@ class Indexer:
             )
         labels = {info.label for info in listed}
         with _write(conn):
+            self.store.set_meta(conn, "tombstones_missing", missing)
             conn.executemany(
                 "INSERT OR REPLACE INTO tombstones"
                 "(label, mtime, epoch, size, sha256, text, ending_kind, present)"
@@ -335,10 +380,16 @@ class Indexer:
 
     def _archives(self, conn) -> None:
         listed = self.source.list_archives()
+        refused = [info.name for info in listed if not is_plain_name(info.name, ARCHIVE_PATTERN)]
+        if refused:
+            self._note("bad_response", f"refused archive name: {refused[0]!r}")
+        listed = [info for info in listed if info.name not in refused]
         names = {info.name for info in listed}
         known = {
             row["name"]: row
-            for row in conn.execute("SELECT name, present FROM segments WHERE kind = 'archive'")
+            for row in conn.execute(
+                "SELECT name, present, size, error FROM segments WHERE kind = 'archive'"
+            )
         }
         with _write(conn):
             for name, row in known.items():
@@ -346,30 +397,66 @@ class Indexer:
                 if row["present"] != present:
                     conn.execute("UPDATE segments SET present = ? WHERE name = ?", (present, name))
         for info in listed:
-            if info.name in known:
+            row = known.get(info.name)
+            if row is not None and (row["error"] is None or row["size"] == info.size):
                 continue
             newest = conn.execute(
-                "SELECT MAX(name) FROM segments WHERE kind = 'archive' AND out_of_order = 0"
+                "SELECT MAX(name) FROM segments"
+                " WHERE kind = 'archive' AND out_of_order = 0 AND error IS NULL"
             ).fetchone()[0]
             if newest is not None and info.name < newest:
                 with _write(conn):
                     conn.execute(
-                        "INSERT INTO segments(name, kind, size, present, out_of_order)"
+                        "INSERT OR REPLACE INTO segments(name, kind, size, present, out_of_order)"
                         " VALUES (?, 'archive', ?, 1, 1)",
                         (info.name, info.size),
                     )
                 continue
             self._ingest_archive(conn, info)
 
-    def _ingest_archive(self, conn, info: ArchiveInfo) -> None:
+    def _fetch_archive(self, conn, info: ArchiveInfo) -> tuple[Path, str] | None:
+        """Download and decompress an archive into the cache; None when it is corrupt.
+
+        A download shorter or longer than the listing is a transfer fault and is tried
+        again next cycle. An archive that arrives whole but cannot be decompressed is
+        recorded with its error and fetched again only once its listed size changes.
+        """
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         part = self.cache_dir / f"{info.name}.part"
         cache = self.cache_path(info.name)
-        self.source.fetch_archive(info.name, part)
-        digest, size = _file_digest(part)
-        with gzip.open(part, "rb") as src, open(cache, "wb") as dst:
-            shutil.copyfileobj(src, dst, COPY_CHUNK)
-        part.unlink()
+        try:
+            self.source.fetch_archive(info.name, part)
+            digest, size = _file_digest(part)
+            if size != info.size:
+                raise SourceUnavailable("bad_response", f"incomplete download: {info.name}")
+            try:
+                with gzip.open(part, "rb") as src, open(cache, "wb") as dst:
+                    shutil.copyfileobj(src, dst, COPY_CHUNK)
+            except CORRUPT_ARCHIVE as exc:
+                cache.unlink(missing_ok=True)
+                with _write(conn):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO segments(name, kind, size, sha256, present, error)"
+                        " VALUES (?, 'archive', ?, ?, 1, ?)",
+                        (info.name, size, digest, f"{CORRUPT_TEXT}: {type(exc).__name__}"),
+                    )
+                return None
+        finally:
+            part.unlink(missing_ok=True)
+        return cache, digest
+
+    def _ingest_archive(self, conn, info: ArchiveInfo) -> None:
+        """Index one in-order archive, moving into it the live generation it holds.
+
+        The recorder archives each generation before the next, so an in-order archive
+        that does not hold the live generation means that generation's own archive can
+        no longer arrive in order. The generation is then retired with its entries kept
+        and marked, rather than leaving the live file waiting for it indefinitely.
+        """
+        fetched = self._fetch_archive(conn, info)
+        if fetched is None:
+            return
+        cache, digest = fetched
         with open(cache, "rb") as f:
             first = f.readline()
         head = _sha(first[:-1] if first.endswith(b"\n") else first) if first else None
@@ -378,9 +465,9 @@ class Indexer:
         archived = self.store.get_meta(conn, "archived_heads", [])
         with _write(conn):
             conn.execute(
-                "INSERT INTO segments(name, kind, size, sha256, head, present, ingested)"
+                "INSERT OR REPLACE INTO segments(name, kind, size, sha256, head, present, ingested)"
                 " VALUES (?, 'archive', ?, ?, ?, 1, ?)",
-                (info.name, size, digest, head, self.clock()),
+                (info.name, info.size, digest, head, self.clock()),
             )
             generation = []
             if head is not None and head == live_head:
@@ -406,20 +493,26 @@ class Indexer:
                     self._ingest(conn, raw, info.name, number, offset)
             if remapped < len(generation):
                 conn.execute("UPDATE segments SET mismatch = 1 WHERE name = ?", (info.name,))
-            if head is not None and head not in archived:
-                self.store.set_meta(conn, "archived_heads", archived + [head])
+            heads = list(archived)
+            if head is not None and head not in heads:
+                heads.append(head)
             if head is not None and head == live_head:
                 self._retire_generation(conn, live_head)
+            elif live_head is not None and live_head not in archived:
+                heads.append(live_head)
+                self._retire_generation(conn, live_head, ARCHIVE_NOT_FOUND)
+            self.store.set_meta(conn, "archived_heads", heads)
 
-    def _retire_generation(self, conn, head: str) -> None:
-        """The live generation is archived: read the live file afresh from its start."""
+    def _retire_generation(self, conn, head: str, error: str | None = None) -> None:
+        """The live generation will not be read again: read the live file afresh."""
         self.store.set_meta(conn, "live_head", None)
         self.store.set_meta(conn, "live_offset", 0)
         self.store.set_meta(conn, "live_line", 0)
+        self.store.set_meta(conn, "waiting_for_archive", False)
         name = live_segment(head)
         left = conn.execute("SELECT COUNT(*) FROM entries WHERE segment = ?", (name,)).fetchone()[0]
         if left:
-            conn.execute("UPDATE segments SET present = 0 WHERE name = ?", (name,))
+            conn.execute("UPDATE segments SET present = 0, error = ? WHERE name = ?", (error, name))
         else:
             conn.execute("DELETE FROM segments WHERE name = ?", (name,))
 
@@ -524,7 +617,8 @@ class Indexer:
         seq = conn.execute(INSERT_ENTRY, values).lastrowid
         self._new += 1
         for call in rec.calls:
-            conn.execute(INSERT_CALL, vars(call) | {"seq": seq} | self._edit(conn, call))
+            edit = self._edit(conn, call, loop=rec.kind == "loop")
+            conn.execute(INSERT_CALL, vars(call) | {"seq": seq} | edit)
 
         texts = []
         if observation is not None:
@@ -566,14 +660,16 @@ class Indexer:
                     [(row["seq"], row["pos"]) for row in candidates],
                 )
 
-    def _edit(self, conn, call: Call) -> dict:
+    def _edit(self, conn, call: Call, loop: bool) -> dict:
         """Whether a call edits the agent's own source, and by how many lines.
 
-        A genesis write_file changes one line; a write or migrate carrying a string
-        that spans lines is a whole source, measured against the previous one.
+        Only the agent loop's own calls edit its source; a sub-call or stream reply
+        naming write_file is a model's answer to a tool, not the agent acting. A genesis
+        write_file changes one line; a write or migrate carrying a string that spans
+        lines is a whole source, measured against the previous one.
         """
         edit = dict.fromkeys(("edit_kind", "added", "removed", "prev_seq", "prev_pos"))
-        edit["self_edit"] = int(call.name in SELF_EDIT_TOOLS)
+        edit["self_edit"] = int(loop and call.name in SELF_EDIT_TOOLS)
         args = _arguments(call.arguments) if edit["self_edit"] else None
         if args is None:
             return edit
@@ -610,12 +706,19 @@ class Indexer:
     # Step 5: the revision.
 
     def _revise(self, conn) -> tuple[int, bool]:
-        """Record a revision when the manifest changed, with its lives and placement."""
+        """Record a revision when the manifest changed, with its lives and placement.
+
+        The segment and tombstone manifests are stored once each, by content digest, so
+        a run of revisions that only add entries shares one tombstone manifest.
+        """
         with _write(conn):
             max_seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM entries").fetchone()[0]
-            segments = json.dumps([list(row) for row in conn.execute(SEGMENT_MANIFEST)])
-            tombstones = json.dumps([list(row) for row in conn.execute(TOMBSTONE_MANIFEST)])
-            manifest = (max_seq, segments, tombstones)
+            bodies = [
+                json.dumps([list(row) for row in conn.execute(query)])
+                for query in (SEGMENT_MANIFEST, TOMBSTONE_MANIFEST)
+            ]
+            hashes = [_sha(body.encode("utf-8")) for body in bodies]
+            manifest = (max_seq, *hashes)
             latest = conn.execute("SELECT * FROM revisions ORDER BY id DESC LIMIT 1").fetchone()
             if latest is not None:
                 if (latest["max_seq"], latest["segments"], latest["tombstones"]) == manifest:
@@ -627,6 +730,9 @@ class Indexer:
                 entries.append(EntryMeta(**dict(row) | flags))
             tombs = [Tomb(**dict(row)) for row in conn.execute(PRESENT_TOMBSTONES)]
             placement = place(entries, tombs)
+            conn.executemany(
+                "INSERT OR IGNORE INTO manifests(hash, body) VALUES (?, ?)", zip(hashes, bodies)
+            )
             rev = conn.execute(
                 "INSERT INTO revisions(created, max_seq, segments, tombstones) VALUES (?, ?, ?, ?)",
                 (self.clock(), *manifest),

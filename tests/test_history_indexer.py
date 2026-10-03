@@ -688,3 +688,271 @@ def test_unavailable_source_is_reported_not_raised(host):
     keys = _keys(host.store)
     assert len(keys) == host.fixture.facts["archive_lines"]
     assert entry_key(_sha(UNREADABLE_LINE), 2) in keys
+
+
+def _tombstone_rows(store):
+    return _rows(store, "SELECT * FROM tombstones ORDER BY label")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode 000 file")
+def test_unreadable_tombstone_does_not_stop_transcript_indexing(host):
+    indexer = host.indexer()
+    indexer.cycle()
+    before = _tombstone_rows(host.store)
+    bad = host.tombstones / "incarnation-20260928_140000_000000-1.txt"
+    bad.write_text("unreadable note")
+    bad.chmod(0)
+    _append(host.live, _extra(1))
+
+    try:
+        result = indexer.cycle()
+    finally:
+        bad.chmod(0o644)
+
+    assert result["error"]["reason"] == "bad_response"
+    assert "permission denied" in result["error"]["detail"]
+    assert result["new_entries"] == 1
+    assert result["live_complete"] is True
+    assert _sha(_extra(1)) in _keys(host.store)
+    assert _tombstone_rows(host.store) == before
+
+
+def test_tombstone_folder_replaced_by_a_link_does_not_stop_indexing(host, tmp_path):
+    indexer = host.indexer()
+    indexer.cycle()
+    before = _tombstone_rows(host.store)
+    elsewhere = tmp_path / "elsewhere"
+    host.tombstones.rename(elsewhere)
+    host.tombstones.symlink_to(elsewhere)
+    _append(host.live, _extra(1), _extra(2))
+
+    result = indexer.cycle()
+
+    assert result["error"]["reason"] == "bad_response"
+    assert result["new_entries"] == 2
+    assert result["live_complete"] is True
+    assert _tombstone_rows(host.store) == before
+
+
+class _PassThrough:
+    def __init__(self, inner):
+        self.inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def test_the_first_error_is_kept_and_later_steps_still_run(host):
+    class Failing(_PassThrough):
+        def list_tombstones(self):
+            raise SourceUnavailable("unreachable", "tombstones unavailable")
+
+        def list_archives(self):
+            raise SourceUnavailable("unreachable", "archives unavailable")
+
+    indexer = Indexer(host.store, Failing(host.source), host.state / "segments")
+
+    result = indexer.cycle()
+
+    assert result["error"] == {"reason": "unreachable", "detail": "tombstones unavailable"}
+    assert result["new_entries"] == len(host.live.read_bytes().splitlines())
+    assert result["live_complete"] is True
+    assert result["changed"] is True
+
+
+def test_generation_whose_archive_never_arrives_is_retired(host):
+    indexer = host.indexer()
+    indexer.cycle()
+    before = _keys(host.store)
+    segment = _rows(host.store, "SELECT name, head FROM segments WHERE kind = 'live'")[0]
+    first = _archive(host, host.live.read_bytes(), stamp="20260928_130000")
+    host.live.write_bytes(_extra(1) + b"\n" + _extra(2) + b"\n")
+    _archive(host, host.live.read_bytes(), stamp="20260928_140000")
+    host.live.write_bytes(_extra(3) + b"\n")
+    first.unlink()
+
+    result = indexer.cycle()
+
+    assert result["error"] is None
+    assert result["waiting_for_archive"] is False
+    assert result["live_complete"] is True
+    assert result["new_entries"] == 3
+    keys = _keys(host.store)
+    assert {key: keys[key] for key in before} == before
+    newest = _rows(host.store, "SELECT sha FROM entries ORDER BY seq DESC LIMIT 3")
+    assert [row["sha"] for row in reversed(newest)] == [_sha(_extra(n)) for n in (1, 2, 3)]
+    (live,) = _rows(host.store, "SELECT * FROM segments WHERE name = ?", segment["name"])
+    assert live["present"] == 0
+    assert live["error"] == "archive not found; entries retained"
+    kept = _rows(host.store, "SELECT seq FROM entries WHERE segment = ?", segment["name"])
+    assert len(kept) == len(before) - host.fixture.facts["archive_lines"]
+    with closing(host.store.connect()) as conn:
+        assert segment["head"] in host.store.get_meta(conn, "archived_heads")
+        assert host.store.get_meta(conn, "waiting_for_archive") is False
+    assert indexer.cycle()["new_entries"] == 0
+
+
+def test_waiting_generation_is_retired_by_a_later_archive(host):
+    indexer = host.indexer()
+    indexer.cycle()
+    host.live.write_bytes(_extra(1) + b"\n")
+    assert indexer.cycle()["waiting_for_archive"] is True
+    _archive(host, host.live.read_bytes(), stamp="20260928_150000")
+    host.live.write_bytes(_extra(2) + b"\n")
+
+    result = indexer.cycle()
+
+    assert result["waiting_for_archive"] is False
+    assert result["new_entries"] == 2
+    newest = _rows(host.store, "SELECT sha FROM entries ORDER BY seq DESC LIMIT 2")
+    assert [row["sha"] for row in reversed(newest)] == [_sha(_extra(1)), _sha(_extra(2))]
+
+
+class _CountingFetches(_PassThrough):
+    def __init__(self, inner):
+        super().__init__(inner)
+        self.fetched = []
+
+    def fetch_archive(self, name, dest):
+        self.fetched.append(name)
+        return self.inner.fetch_archive(name, dest)
+
+
+def test_corrupt_archive_is_recorded_and_not_fetched_again(host):
+    source = _CountingFetches(host.source)
+    indexer = Indexer(host.store, source, host.state / "segments")
+    indexer.cycle()
+    before = _keys(host.store)
+    generation = host.live.read_bytes()
+    corrupt = Path(proxy.archive_name(str(host.live), stamp=NEXT_STAMP))
+    corrupt.write_bytes(b"not a gzip stream")
+    host.live.write_bytes(_extra(1) + b"\n")
+
+    result = indexer.cycle()
+
+    assert result["error"] is None
+    assert result["new_entries"] == 0
+    assert result["waiting_for_archive"] is True
+    (row,) = _rows(host.store, "SELECT * FROM segments WHERE name = ?", corrupt.name)
+    assert row["error"].startswith("archive could not be decompressed")
+    assert row["size"] == corrupt.stat().st_size
+    assert not list((host.state / "segments").glob(f"{corrupt.name}*"))
+    assert source.fetched.count(corrupt.name) == 1
+
+    indexer.cycle()
+    assert source.fetched.count(corrupt.name) == 1
+
+    corrupt.write_bytes(gzip.compress(generation, mtime=0))
+    repaired = indexer.cycle()
+
+    assert source.fetched.count(corrupt.name) == 2
+    assert repaired["error"] is None
+    assert repaired["new_entries"] == 1
+    assert repaired["waiting_for_archive"] is False
+    keys = _keys(host.store)
+    assert {key: keys[key] for key in before} == before
+    (row,) = _rows(host.store, "SELECT * FROM segments WHERE name = ?", corrupt.name)
+    assert row["error"] is None
+    assert row["mismatch"] == 0
+
+
+def test_unchanged_tombstones_share_one_manifest_row(host):
+    indexer = host.indexer()
+    indexer.cycle()
+    for n in range(50):
+        _append(host.live, _extra(n, minute=31))
+        assert indexer.cycle()["changed"] is True
+
+    revisions = _rows(host.store, "SELECT segments, tombstones FROM revisions")
+    assert len(revisions) == 51
+    assert len({row["tombstones"] for row in revisions}) == 1
+    segments = {row["segments"] for row in revisions}
+    (count,) = _rows(host.store, "SELECT COUNT(*) AS n FROM manifests")
+    assert count["n"] == 1 + len(segments)
+    tombstones = revisions[0]["tombstones"]
+    (body,) = _rows(host.store, "SELECT body FROM manifests WHERE hash = ?", tombstones)
+    assert _sha(body["body"].encode("utf-8")) == tombstones
+    assert len(json.loads(body["body"])) == 4
+
+
+def test_missing_tombstone_folder_counts_as_removed_on_the_second_cycle(host, tmp_path):
+    indexer = host.indexer()
+    first = indexer.cycle()
+    lives = len(_lives(host.store, first["revision"]))
+    host.tombstones.rename(tmp_path / "moved")
+
+    once = indexer.cycle()
+
+    assert once["error"] is None
+    assert once["changed"] is False
+    assert all(row["present"] == 1 for row in _tombstone_rows(host.store))
+
+    twice = indexer.cycle()
+
+    assert twice["changed"] is True
+    assert all(row["present"] == 0 for row in _tombstone_rows(host.store))
+    assert len(_lives(host.store, twice["revision"])) == 1
+
+    (tmp_path / "moved").rename(host.tombstones)
+    back = indexer.cycle()
+    assert all(row["present"] == 1 for row in _tombstone_rows(host.store))
+    assert len(_lives(host.store, back["revision"])) == lives
+
+
+def test_missing_tombstone_folder_with_nothing_known_is_empty(tmp_path):
+    host = _host(tmp_path)
+    for path in host.tombstones.iterdir():
+        path.unlink()
+    host.tombstones.rmdir()
+
+    result = host.indexer().cycle()
+
+    assert result["error"] is None
+    assert len(_lives(host.store, result["revision"])) == 1
+
+
+def test_calls_outside_the_loop_are_never_self_edits(host):
+    indexer = host.indexer()
+    indexer.cycle()
+    arguments = json.dumps({"content": "a\nb\nc\n"})
+    call = {"id": "call_sub_1", "type": "function"}
+    call["function"] = {"name": "write_file", "arguments": arguments}
+    message = {"role": "assistant", "content": "", "tool_calls": [call]}
+    entry = {
+        "timestamp": "2026-09-28T12:45:00Z",
+        "stream": "scout",
+        "request": {"model": "m", "messages": [{"role": "user", "content": "edit"}]},
+        "response": {"choices": [{"index": 0, "message": message}]},
+    }
+    line = json.dumps(entry).encode("utf-8")
+    _append(host.live, line)
+
+    indexer.cycle()
+
+    call_row = _call(host.store, _keys(host.store)[_sha(line)], 1)
+    assert call_row["self_edit"] == 0
+    assert call_row["edit_kind"] is None
+    assert (call_row["added"], call_row["removed"]) == (None, None)
+
+
+def test_blank_lines_are_skipped_and_keep_physical_line_numbers(tmp_path):
+    host = _host(tmp_path)
+    archive = host.fixture.transcripts / ARCHIVE_NAME
+    archived = gzip.decompress(archive.read_bytes()).splitlines(keepends=True)
+    archive.write_bytes(gzip.compress(b"\n" + archived[0] + b"  \n" + b"".join(archived[1:])))
+    live = host.live.read_bytes().splitlines(keepends=True)
+    host.live.write_bytes(live[0] + b"\n" + b"\t\n" + b"".join(live[1:]))
+    indexer = host.indexer()
+
+    result = indexer.cycle()
+
+    assert result["error"] is None
+    assert result["new_entries"] == len(archived) + len(live)
+    rows = _rows(host.store, "SELECT seq, segment, line FROM entries ORDER BY seq")
+    archive_lines = [row["line"] for row in rows if row["segment"] == ARCHIVE_NAME]
+    assert archive_lines == [2] + list(range(4, len(archived) + 3))
+    live_lines = [row["line"] for row in rows if row["segment"].startswith("live:")]
+    assert live_lines == [1] + list(range(4, len(live) + 3))
+    with closing(host.store.connect()) as conn:
+        for row in rows:
+            assert _sha(indexer.raw_line(conn, row["seq"]))

@@ -71,20 +71,36 @@ class SourceUnavailable(Exception):
 
 
 class Source(Protocol):
+    """What the indexer reads. Failures to read raise SourceUnavailable.
+
+    list_tombstones returns None when the tombstones folder does not exist, which is
+    not the same as an empty folder: a mirror pass can remove the folder for a moment.
+    """
+
     def list_archives(self) -> list[ArchiveInfo]: ...
 
     def fetch_archive(self, name: str, dest: Path) -> None: ...
 
     def read_live(self, offset: int, max_bytes: int) -> LiveChunk: ...
 
-    def list_tombstones(self) -> list[TombstoneInfo]: ...
+    def list_tombstones(self) -> list[TombstoneInfo] | None: ...
 
     def read_tombstone(self, label: str) -> bytes: ...
 
 
+def is_plain_name(name: str, pattern: re.Pattern) -> bool:
+    """Whether a listed name can be used as one path component: it matches the pattern
+    and names no other directory."""
+    return (
+        isinstance(name, str)
+        and pattern.fullmatch(name) is not None
+        and not any(c in name for c in ("/", "\\", "\x00"))
+        and name not in (".", "..")
+    )
+
+
 def _plain_name(name: str, pattern: re.Pattern) -> str:
-    """A listed name used as a path component: it must match and name no other directory."""
-    if not pattern.fullmatch(name) or "/" in name or "\\" in name or "\x00" in name:
+    if not is_plain_name(name, pattern):
         raise ValueError("not a listed name")
     return name
 
@@ -95,15 +111,28 @@ def _inside(root: Path, path: Path) -> bool:
     return real == root_real or real.startswith(root_real + os.sep)
 
 
+def _removed(name: str) -> SourceUnavailable:
+    return SourceUnavailable("unreachable", f"removed before it was read: {name}")
+
+
 def _regular_files(directory: Path, pattern: re.Pattern) -> list[tuple[str, os.stat_result]]:
     """Matching names that are regular files themselves, never links or special files."""
     found = []
-    with os.scandir(directory) as entries:
-        for entry in entries:
-            if pattern.fullmatch(entry.name):
-                info = entry.stat(follow_symlinks=False)
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not is_plain_name(entry.name, pattern):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
                 if stat.S_ISREG(info.st_mode):
                     found.append((entry.name, info))
+    except FileNotFoundError:
+        raise _removed(directory.name) from None
+    except OSError as exc:
+        raise SourceUnavailable("bad_response", f"cannot list {directory.name}: {exc.strerror}")
     return sorted(found, key=lambda item: item[0])
 
 
@@ -112,12 +141,25 @@ def _open_regular(root: Path, path: Path):
 
     The name is checked first, then open_contained checks the descriptor it opens, so
     a name replaced by a link in between is still refused when it leads outside root.
+    A refusal says why, without following a link to find out.
     """
-    if stat.S_ISREG(os.lstat(path).st_mode):
-        handle = open_contained(root, path)
-        if handle is not None:
-            return handle
-    raise SourceUnavailable("bad_response", "not a regular file inside the source directory")
+    name = path.name
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:
+        raise _removed(name) from None
+    except OSError as exc:
+        raise SourceUnavailable("bad_response", f"cannot read {name}: {exc.strerror}") from None
+    if not stat.S_ISREG(mode):
+        raise SourceUnavailable("bad_response", f"not a regular file: {name}")
+    handle = open_contained(root, path)
+    if handle is not None:
+        return handle
+    if not os.path.lexists(path):
+        raise _removed(name)
+    if not os.access(path, os.R_OK, follow_symlinks=False):
+        raise SourceUnavailable("bad_response", f"permission denied: {name}")
+    raise SourceUnavailable("bad_response", f"not a regular file inside the source: {name}")
 
 
 def first_line_sha(f, size: int) -> str | None:
@@ -218,9 +260,10 @@ class DirectorySource:
             raise SourceUnavailable("bad_response", "tombstones folder is outside the mirror")
         return os.path.isdir(self.tombstones)
 
-    def list_tombstones(self) -> list[TombstoneInfo]:
+    def list_tombstones(self) -> list[TombstoneInfo] | None:
+        """The notes in the tombstones folder, or None when there is no such folder."""
         if not self._tombstone_folder():
-            return []
+            return None
         return [
             TombstoneInfo(label=name, mtime=info.st_mtime, size=info.st_size)
             for name, info in _regular_files(self.tombstones, TOMBSTONE_PATTERN)

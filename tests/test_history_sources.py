@@ -146,3 +146,80 @@ def test_indexer_records_a_line_too_long_without_looping(fixture, tmp_path, monk
         assert result["new_entries"] == 0
         assert result["live_complete"] is False
         assert result["revision"] == first["revision"]
+
+
+def test_missing_tombstones_folder_is_none_and_an_empty_one_is_empty(fixture):
+    folder = _tombstones(fixture)
+    for path in folder.iterdir():
+        path.unlink()
+
+    assert _source(fixture).list_tombstones() == []
+    folder.rmdir()
+    assert _source(fixture).list_tombstones() is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode 000 file")
+def test_unreadable_tombstone_is_reported_as_permission_denied(fixture):
+    path = _tombstones(fixture) / "incarnation-20260928_130000_000000-996.txt"
+    path.write_bytes(b"note")
+    path.chmod(0)
+    try:
+        with pytest.raises(SourceUnavailable) as raised:
+            _source(fixture).read_tombstone(path.name)
+    finally:
+        path.chmod(0o644)
+
+    assert raised.value.reason == "bad_response"
+    assert raised.value.detail == f"permission denied: {path.name}"
+
+
+def test_files_removed_after_listing_raise_source_unavailable(fixture, tmp_path):
+    source = _source(fixture)
+    label = source.list_tombstones()[0].label
+    (_tombstones(fixture) / label).unlink()
+    (fixture.transcripts / ARCHIVE_NAME).unlink()
+
+    with pytest.raises(SourceUnavailable) as tombstone:
+        source.read_tombstone(label)
+    with pytest.raises(SourceUnavailable) as archive:
+        source.fetch_archive(ARCHIVE_NAME, tmp_path / "copy")
+
+    for raised, name in ((tombstone, label), (archive, ARCHIVE_NAME)):
+        assert raised.value.reason == "unreachable"
+        assert raised.value.detail == f"removed before it was read: {name}"
+
+
+class _ListsUnsafeNames:
+    def __init__(self, inner):
+        self.inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def list_archives(self):
+        unsafe = sources.ArchiveInfo(name="agent_life_transcript-../../x.jsonl.gz", size=10)
+        return [unsafe] + self.inner.list_archives()
+
+    def list_tombstones(self):
+        unsafe = sources.TombstoneInfo(label="incarnation-a/../b.txt", mtime=1.0, size=1)
+        return [unsafe] + self.inner.list_tombstones()
+
+
+def test_indexer_refuses_names_that_are_not_plain(fixture, tmp_path):
+    store = Store(tmp_path / "state" / "index.sqlite")
+    segments = tmp_path / "state" / "segments"
+    reference = Store(tmp_path / "reference" / "index.sqlite")
+    Indexer(reference, _source(fixture), tmp_path / "reference" / "segments").cycle()
+
+    result = Indexer(store, _ListsUnsafeNames(_source(fixture)), segments).cycle()
+
+    assert result["error"]["reason"] == "bad_response"
+    assert result["error"]["detail"].startswith("refused")
+    with closing(store.connect()) as conn, closing(reference.connect()) as ref:
+        query = "SELECT key, seq FROM entries ORDER BY seq"
+        assert [tuple(r) for r in conn.execute(query)] == [tuple(r) for r in ref.execute(query)]
+        query = "SELECT label FROM tombstones ORDER BY label"
+        assert [tuple(r) for r in conn.execute(query)] == [tuple(r) for r in ref.execute(query)]
+        names = [row[0] for row in conn.execute("SELECT name FROM segments")]
+    assert not [name for name in names if "/" in name]
+    assert not (tmp_path / "x.jsonl.gz.part").exists()

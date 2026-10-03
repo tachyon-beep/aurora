@@ -17,7 +17,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS segments(name TEXT PRIMARY KEY, kind TEXT, size INTEGER, sha256 TEXT,
                                     head TEXT, present INTEGER, mismatch INTEGER DEFAULT 0,
-                                    out_of_order INTEGER DEFAULT 0, ingested REAL);
+                                    out_of_order INTEGER DEFAULT 0, ingested REAL, error TEXT);
 CREATE TABLE IF NOT EXISTS entries(seq INTEGER PRIMARY KEY, sha TEXT NOT NULL, occ INTEGER NOT NULL,
                                    key TEXT NOT NULL UNIQUE, segment TEXT NOT NULL,
                                    line INTEGER NOT NULL, offset INTEGER NOT NULL,
@@ -40,6 +40,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(text, field UNINDEXED, seq UNI
 CREATE TABLE IF NOT EXISTS tombstones(label TEXT PRIMARY KEY, mtime REAL, epoch REAL, size INTEGER,
                                       sha256 TEXT, text TEXT, ending_kind TEXT,
                                       present INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS manifests(hash TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS revisions(id INTEGER PRIMARY KEY, created REAL, max_seq INTEGER,
                                      segments TEXT, tombstones TEXT);
 CREATE TABLE IF NOT EXISTS lives(rev INTEGER, ix INTEGER, identity TEXT, ordinal INTEGER,
