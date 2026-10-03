@@ -138,13 +138,34 @@ def _fill_life(life: LifeInfo, members: list[EntryMeta], slots: dict[int, Slot])
     life.last_epoch = max(epochs) if epochs else None
 
 
+def _straddled_lives(ordered: list[EntryMeta], slots: dict[int, Slot]) -> set[int]:
+    """The lives of the nearest placed entries before and after each untimed entry."""
+    straddled: set[int] = set()
+    previous: int | None = None
+    waiting = False
+    for entry in ordered:
+        life_ix = slots[entry.seq].life_ix
+        if life_ix is None:
+            if previous is not None:
+                straddled.add(previous)
+            waiting = True
+            continue
+        if waiting:
+            straddled.add(life_ix)
+            waiting = False
+        previous = life_ix
+    return straddled
+
+
 def place(entries: list[EntryMeta], tombstones: list[Tomb]) -> Placement:
     """Place every entry in a life, or in the unplaced list when it has no usable time.
 
     Each datable tombstone ends one life and the last life stays open. An entry belongs
-    to the first life whose ending is at or after its time. A tombstone that cannot be
-    dated sets no boundary, so every life is marked inexact rather than silently
-    absorbing the entries that boundary would have separated.
+    to the life whose interval contains its time; one stamped exactly at a tombstone's
+    time starts the next life, as in the stage census. A tombstone that cannot be dated
+    sets no boundary, so every life is marked inexact rather than silently absorbing the
+    entries that boundary would have separated. An untimed entry marks inexact the lives
+    on either side of it in index order, since it may belong to either.
     """
     ordered = sorted(entries, key=lambda entry: entry.seq)
     datable = sorted(
@@ -161,10 +182,11 @@ def place(entries: list[EntryMeta], tombstones: list[Tomb]) -> Placement:
             slots[entry.seq] = Slot(entry.seq, None, None, None, None, False)
             unplaced.append(entry.seq)
             continue
-        ix = bisect.bisect_left(ends, entry.epoch)
+        ix = bisect.bisect_right(ends, entry.epoch)
         slots[entry.seq] = Slot(entry.seq, ix, None, None, None, False)
         members[ix].append(entry)
 
+    straddled = _straddled_lives(ordered, slots)
     lives: list[LifeInfo] = []
     for ix, life_entries in enumerate(members):
         start = datable[ix - 1] if ix > 0 else None
@@ -178,7 +200,7 @@ def place(entries: list[EntryMeta], tombstones: list[Tomb]) -> Placement:
             began=None,
             ended=end.epoch if end else None,
             ending_kind=end.ending_kind if end else None,
-            inexact=undatable > 0,
+            inexact=undatable > 0 or ix in straddled,
         )
         _fill_life(life, life_entries, slots)
         life.began = start.epoch if start else life.first_epoch

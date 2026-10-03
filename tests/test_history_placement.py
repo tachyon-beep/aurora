@@ -2,6 +2,7 @@ import hashlib
 import json
 
 from aurora_history.placement import EntryMeta, Tomb, place
+from stage.data import classify_life
 
 BASE = 1_790_000_000.0
 
@@ -83,12 +84,17 @@ def test_entries_place_by_tombstone_time():
     assert (placement.slots[7].life_ix, placement.slots[7].turn) == (2, 1)
 
 
-def test_entry_at_tombstone_time_belongs_to_the_ending_life():
-    tombs = [_tomb("incarnation-a.txt", BASE + 50)]
-    placement = place([_entry(1, BASE + 50), _entry(2, BASE + 50.001)], tombs)
+def test_entry_at_tombstone_time_belongs_to_the_next_life():
+    tombs = [_tomb("incarnation-a.txt", BASE + 50), _tomb("incarnation-b.txt", BASE + 90)]
+    epochs = [BASE + 49.999, BASE + 50, BASE + 50.001, BASE + 90, BASE + 95]
+    entries = [_entry(seq, epoch) for seq, epoch in enumerate(epochs, start=1)]
 
-    assert placement.slots[1].life_ix == 0
-    assert placement.slots[2].life_ix == 1
+    placement = place(entries, tombs)
+
+    assert [placement.slots[seq].life_ix for seq in range(1, 6)] == [0, 1, 1, 2, 2]
+    deaths = sorted(t.epoch for t in tombs)
+    for seq, epoch in enumerate(epochs, start=1):
+        assert placement.slots[seq].life_ix == classify_life(epoch, deaths, len(tombs) + 1) - 1
 
 
 def test_empty_life_between_tombstones():
@@ -236,6 +242,32 @@ def test_untimed_entry_is_unplaced():
     assert placement.lives[0].seqs == [1, 4]
     assert placement.lives[0].turns == 2
     assert placement.lives[1].seqs == []
+    assert [life.inexact for life in placement.lives] == [True, False]
+
+
+def _inexact(epochs, tomb_epochs):
+    entries = [_entry(seq, epoch) for seq, epoch in enumerate(epochs, start=1)]
+    tombs = [_tomb(f"incarnation-{n}.txt", epoch) for n, epoch in enumerate(tomb_epochs)]
+    return [life.inexact for life in place(entries, tombs).lives]
+
+
+def test_untimed_entry_marks_neighbouring_lives_inexact():
+    ends = [BASE + 100, BASE + 200, BASE + 300]
+
+    straddling = [BASE + 10, None, BASE + 110, BASE + 210, BASE + 310]
+    assert _inexact(straddling, ends) == [True, True, False, False]
+
+    at_start = [None, BASE + 110, BASE + 310]
+    assert _inexact(at_start, ends) == [False, True, False, False]
+
+    at_end = [BASE + 10, BASE + 210, None, None]
+    assert _inexact(at_end, ends) == [False, False, True, False]
+
+    skipping_an_empty_life = [BASE + 10, None, BASE + 210]
+    assert _inexact(skipping_an_empty_life, ends) == [True, False, True, False]
+
+    assert _inexact([None, None], ends) == [False, False, False, False]
+    assert _inexact([BASE + 10, BASE + 110], ends) == [False, False, False, False]
 
 
 def test_undatable_tombstone_marks_lives_inexact():
