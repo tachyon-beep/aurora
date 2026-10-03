@@ -1049,20 +1049,41 @@ def test_a_later_step_error_is_the_first_overall_when_earlier_steps_are_clean(ho
     assert result["errors"] == {**CLEAN, "live": result["error"]}
 
 
+class _NotRegularWhen(_PassThrough):
+    """Reads one label as not_regular while flagged, as a console reads a planted link."""
+
+    def __init__(self, inner, label):
+        super().__init__(inner)
+        self.label = label
+        self.flagged = True
+
+    def read_tombstone(self, label):
+        if label == self.label and self.flagged:
+            raise SourceUnavailable("not_regular", label)
+        return self.inner.read_tombstone(label)
+
+
+def _not_regular_counts(store):
+    with closing(store.connect()) as conn:
+        return store.get_meta(conn, "tombstones_not_regular", {})
+
+
 def test_tombstone_that_is_not_a_regular_file_is_skipped(host):
     indexer = host.indexer()
     first = indexer.cycle()
+    before = _tombstone_rows(host.store)
     labels = sorted(path.name for path in host.tombstones.iterdir())
     planted = labels[1]
-
-    class NotRegular(_PassThrough):
-        def read_tombstone(self, label):
-            if label == planted:
-                raise SourceUnavailable("not_regular", label)
-            return self.inner.read_tombstone(label)
-
     _append(host.tombstones / planted, b"changed")
-    indexer = Indexer(host.store, NotRegular(host.source), host.state / "segments")
+    indexer = Indexer(host.store, _NotRegularWhen(host.source, planted), host.state / "segments")
+
+    held = indexer.cycle()
+
+    assert held["error"] is None and held["errors"] == CLEAN
+    assert held["changed"] is False and held["revision"] == first["revision"]
+    assert _tombstone_rows(host.store) == before
+    assert _not_regular_counts(host.store) == {planted: 1}
+
     result = indexer.cycle()
 
     assert result["error"] is None and result["errors"] == CLEAN
@@ -1075,6 +1096,22 @@ def test_tombstone_that_is_not_a_regular_file_is_skipped(host):
     assert len(_lives(host.store, first["revision"])) == len(lives) + 1
     again = indexer.cycle()
     assert again["error"] is None and again["changed"] is False
+    assert _not_regular_counts(host.store) == {}
+
+
+def test_not_regular_count_resets_when_the_note_reads(host):
+    host.indexer().cycle()
+    label = sorted(path.name for path in host.tombstones.iterdir())[1]
+    source = _NotRegularWhen(host.source, label)
+    indexer = Indexer(host.store, source, host.state / "segments")
+
+    for flagged, count in ((True, 1), (False, None), (True, 1)):
+        _append(host.tombstones / label, b"changed")
+        source.flagged = flagged
+        result = indexer.cycle()
+        assert result["error"] is None
+        assert _not_regular_counts(host.store).get(label) == count
+        assert label in {row["label"] for row in _tombstone_rows(host.store)}
 
 
 def test_first_line_over_the_limit_is_reported(tmp_path, monkeypatch):

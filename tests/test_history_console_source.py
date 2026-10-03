@@ -412,3 +412,68 @@ def test_a_link_to_a_file_in_the_mirror_adds_no_life_through_either_source(
     for result in (c_result, d_result, c_indexer.cycle(), d_indexer.cycle()):
         assert result["error"] is None
         assert result["errors"] == {"tombstones": None, "archives": None, "live": None}
+
+
+class _RewritesAfterListing(ConsoleSource):
+    """Rewrites a note between the listing and its download, once."""
+
+    rewrite: tuple | None = None
+
+    def list_tombstones(self):
+        listed = super().list_tombstones()
+        if self.rewrite is not None:
+            path, text = self.rewrite
+            path.write_text(text)
+            self.rewrite = None
+        return listed
+
+
+def _tombstone_table(store):
+    return _rows(store, "SELECT * FROM tombstones ORDER BY label")
+
+
+def test_a_known_note_rewritten_during_a_read_is_kept_for_that_cycle(fixture, console, tmp_path):
+    remote = _RewritesAfterListing(console, TOKEN)
+    store, indexer, first = _index(tmp_path, "console", remote)
+    before = _tombstone_table(store)
+    note = _tombstones(fixture) / sorted(info.label for info in remote.list_tombstones())[1]
+    note.write_text("ended deliberately. rewritten once.")
+    remote.rewrite = (note, "ended deliberately. rewritten twice, and longer.")
+
+    held = indexer.cycle()
+
+    assert held["error"] is None and held["changed"] is False
+    assert held["revision"] == first["revision"]
+    assert _tombstone_table(store) == before
+
+    settled = indexer.cycle()
+
+    assert settled["error"] is None and settled["changed"] is True
+    assert len(_tombstone_table(store)) == len(before)
+    stored = _rows(store, f"SELECT text FROM tombstones WHERE label = '{note.name}'")
+    assert stored == [("ended deliberately. rewritten twice, and longer.",)]
+
+
+def test_a_known_note_replaced_by_a_link_is_dropped_on_the_second_cycle(fixture, console, tmp_path):
+    remote = ConsoleSource(console, TOKEN)
+    store, indexer, first = _index(tmp_path, "console", remote)
+    before = _tombstone_table(store)
+    label = sorted(info.label for info in remote.list_tombstones())[1]
+    (fixture.telemetry / "work" / "agent.py").write_text(SOURCE_TEXT)
+    (_tombstones(fixture) / label).unlink()
+    (_tombstones(fixture) / label).symlink_to("../agent.py")
+    lives = "SELECT identity FROM lives WHERE rev = (SELECT MAX(id) FROM revisions) ORDER BY ix"
+
+    held = indexer.cycle()
+
+    assert held["error"] is None and held["changed"] is False
+    assert _tombstone_table(store) == before
+    assert len(_rows(store, lives)) == 5
+
+    dropped = indexer.cycle()
+
+    assert dropped["error"] is None and dropped["changed"] is True
+    assert label not in {row[0] for row in _tombstone_table(store)}
+    assert ("after:" + label,) not in _rows(store, lives)
+    assert len(_rows(store, lives)) == 4
+    assert indexer.cycle()["changed"] is False

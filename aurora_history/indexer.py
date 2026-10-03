@@ -55,6 +55,8 @@ SELF_EDIT_TOOLS = ("write_file", "migrate")
 LINE_EDITS = {"replace": (1, 1), "insert": (1, 0), "delete": (0, 1)}
 SOURCE_NEWLINES = 2
 MISSING_FOLDER_CYCLES = 2
+NOT_REGULAR_CYCLES = 2
+NOT_REGULAR_META = "tombstones_not_regular"
 STEPS = ("tombstones", "archives", "live")
 ARCHIVE_NOT_FOUND = "archive not found; entries retained"
 CORRUPT_TEXT = "archive could not be decompressed"
@@ -347,9 +349,13 @@ class Indexer:
         is a boundary rather than an error, so it is not reported as one.
 
         A name the source reports as not_regular, such as a link planted under a
-        tombstone's name, is no note at all: it gets no row and marks no boundary, and
-        any row it had is removed, as if it had never been listed. A directory source
-        never lists such a name, and a console source cannot tell until it reads it.
+        tombstone's name, is no note at all: it gets no row and marks no boundary, as if
+        it had never been listed. A directory source never lists such a name, and a
+        console source cannot tell until it reads it. A name that already has a row is
+        given one more cycle first, its row left as it was, since a note rewritten
+        between a console's listing and its download reads the same way for a moment;
+        its row is removed when it is still not_regular on the next cycle. The count of
+        consecutive not_regular reads is kept in meta and cleared when the name reads.
 
         A missing folder while tombstones are known is taken as unchanged once, since
         the mirror can remove it for a moment, and as every tombstone removed when it
@@ -379,6 +385,8 @@ class Indexer:
         now = self.clock()
         changed = []
         skipped = set()
+        counts = self.store.get_meta(conn, NOT_REGULAR_META, {})
+        held = {}
         for info in listed:
             row = known.get(info.label)
             unchanged = row is not None and (row["size"], row["mtime"]) == (info.size, info.mtime)
@@ -388,12 +396,15 @@ class Indexer:
             try:
                 data = self.source.read_tombstone(info.label)
             except SourceUnavailable as exc:
-                if exc.reason == NOT_REGULAR:
-                    skipped.add(info.label)
-                else:
+                count = counts.get(info.label, 0) + 1
+                if exc.reason != NOT_REGULAR:
                     changed.append(
                         (info.label, info.mtime, epoch, info.size, None, None, "unknown")
                     )
+                elif row is not None and count < NOT_REGULAR_CYCLES:
+                    held[info.label] = count
+                else:
+                    skipped.add(info.label)
                 continue
             text = data[:TOMBSTONE_MAX_BYTES].decode("utf-8", errors="replace")
             changed.append(
@@ -402,6 +413,7 @@ class Indexer:
         labels = {info.label for info in listed} - skipped
         with _write(conn):
             self.store.set_meta(conn, "tombstones_missing", missing)
+            self.store.set_meta(conn, NOT_REGULAR_META, held)
             conn.executemany(
                 "INSERT OR REPLACE INTO tombstones"
                 "(label, mtime, epoch, size, sha256, text, ending_kind, present)"
@@ -413,7 +425,7 @@ class Indexer:
                 [(label,) for label in skipped if label in known],
             )
             for label, row in known.items():
-                if label in skipped:
+                if label in skipped or label in held:
                     continue
                 present = 1 if label in labels else 0
                 if row["present"] != present:
