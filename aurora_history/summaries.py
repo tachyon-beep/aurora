@@ -838,6 +838,11 @@ class DemoWriter:
         return json.dumps({"paragraphs": _demo_paragraphs(header, ledger)})
 
 
+def _counted(count: int, noun: str) -> str:
+    """A count with its noun in the matching number: "1 call", "2 calls"."""
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
 def _cited(items: list[dict]) -> list[str]:
     return [item["entry"] for item in items if item["entry"]][:3] or ["L"]
 
@@ -855,13 +860,13 @@ def _demo_paragraphs(header: dict, ledger: dict) -> list[list[dict]]:
     tools = ledger["tools"]
     if tools:
         total, top = sum(tool["count"] for tool in tools), tools[0]
-        text = f"It made {total} tool calls to {len(tools)} tools, including {top['count']}"
-        did.append((f"{text} calls to {top['name']}.", ["L"]))
+        made = f"It made {_counted(total, 'tool call')} to {_counted(len(tools), 'tool')}"
+        did.append((f"{made}, including {_counted(top['count'], 'call')} to {top['name']}.", ["L"]))
     else:
         did.append(("It made no tool calls.", ["L"]))
     edits, count = _listed(ledger, "self_edits")
     if edits:
-        did.append((f"It made {count} self-edit calls.", _cited(edits)))
+        did.append((f"It made {_counted(count, 'self-edit call')}.", _cited(edits)))
     named, count = _listed(ledger, "calls_naming_state_pump_or_diode")
     if named:
         first = f"the first was {named[0]['tool']} naming {named[0]['target']}"

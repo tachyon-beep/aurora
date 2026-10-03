@@ -613,6 +613,45 @@ def test_recorded_names_cannot_forge_the_records_delimiter(host):
 # Writers.
 
 
+def _demo_text(tools, edits=0, named=0, refused=0) -> list[str]:
+    """The demo summary's sentences for a prompt ledger with these counts."""
+    item = {"entry": "E1", "turn": 1}
+    ledger = {
+        "tools": [{"name": name, "count": count} for name, count in tools],
+        "errors": 0,
+        "self_edits": [item] * edits,
+        "calls_naming_state_pump_or_diode": [item | {"tool": "w", "target": "/state/a"}] * named,
+        "refused_requests": [item | {"outcome": "HTTP 429"}] * refused,
+    }
+    header = {"tombstones": [], "coverage": "all", "ending": None}
+    paragraphs = summaries._demo_paragraphs(header, ledger)
+    return [sentence["text"] for paragraph in paragraphs for sentence in paragraph]
+
+
+def test_demo_writer_counts_agree_with_their_nouns():
+    one = _demo_text([("read_file", 1)], edits=1, named=1, refused=1)
+    assert "It made 1 tool call to 1 tool, including 1 call to read_file." in one
+    assert "It made 1 self-edit call." in one
+    assert (
+        "1 of its calls named a /state, /pump or /diode path; the first was w naming /state/a."
+        in one
+    )
+    assert "1 of its requests got no reply (HTTP 429)." in one
+
+    many = _demo_text([("read_file", 3), ("validate", 2)], edits=2, named=2, refused=2)
+    assert "It made 5 tool calls to 2 tools, including 3 calls to read_file." in many
+    assert "It made 2 self-edit calls." in many
+    assert (
+        "2 of its calls named a /state, /pump or /diode path; the first was w naming /state/a."
+        in many
+    )
+    assert "2 of its requests got no reply (HTTP 429)." in many
+
+    for text in one + many:
+        assert not re.search(r"\b1 \w+(?:-\w+)* (?:calls|tools)\b", text)
+        assert not re.search(r"\b1 (?:calls|tools|self-edit calls)\b", text)
+
+
 def test_demo_writer_output_validates(host):
     rev = host.index()
     writer = DemoWriter()
