@@ -1544,6 +1544,53 @@ def test_due_persisted_credentialed_command_is_refused_before_dispatch(tmp_path,
     assert not (tmp_path / "spoken").exists()
 
 
+def test_a_deferred_gated_command_is_refused_when_its_gate_has_closed(tmp_path, monkeypatch):
+    class CycleComplete(Exception):
+        pass
+
+    monkeypatch.setattr(diode, "DIODE_DIR", str(tmp_path))
+    console = tmp_path / "console.json"
+    monkeypatch.setattr(diode, "CONSOLE_FILE", str(console))
+    monkeypatch.setattr(diode, "STATE_FILE", str(tmp_path / "state.json"))
+    monkeypatch.setattr(diode, "HELP_FILE", str(tmp_path / "HELP.md"))
+    monkeypatch.setattr(diode, "OUTPUT_DIR", str(tmp_path / "output"))
+    monkeypatch.setattr(diode, "PENDING_FILE", str(tmp_path / "pending.json"))
+    monkeypatch.setattr(diode, "POLL_SECONDS", 0)
+
+    # Scheduled while the gate is open: later accepts it and stores it.
+    command = "fetchrss https://example.com/feed"
+    open_gate = {"enable_scheduling": True, "enable_feeds": True}
+    text, _ = diode.handle_command(f"later 0 {command}", open_gate, [])
+    assert text == "deferred 0 second(s)"
+    (queued,) = json.loads((tmp_path / "pending.json").read_text(encoding="utf-8"))
+    assert queued["command"] == command
+
+    # The gate closes before delivery: the console no longer sets enable_feeds.
+    console.write_text(
+        json.dumps({"commands": [], "variables": {"enable_scheduling": True}}),
+        encoding="utf-8",
+    )
+    requests = []
+
+    def record(*args, **kwargs):
+        requests.append(args)
+        raise AssertionError("a request helper was called")
+
+    for helper in ("_fetch", "_make_opener", "_clone_request", "_speak_request"):
+        monkeypatch.setattr(diode, helper, record)
+    monkeypatch.setattr(
+        diode.time, "sleep", lambda _seconds: (_ for _ in ()).throw(CycleComplete())
+    )
+
+    with pytest.raises(CycleComplete):
+        diode.run_diode()
+
+    assert requests == []
+    assert json.loads((tmp_path / "pending.json").read_text(encoding="utf-8")) == []
+    (result,) = (tmp_path / "output").iterdir()
+    assert result.read_text(encoding="utf-8") == "command not available: fetchrss"
+
+
 def test_parse_clone_arg_accepts_slug_and_optional_ref():
     assert diode.parse_clone_arg("torvalds/linux") == ("torvalds", "linux", "HEAD")
     assert diode.parse_clone_arg("rust-lang/rust v1.85.0") == ("rust-lang", "rust", "v1.85.0")

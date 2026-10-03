@@ -1,7 +1,13 @@
+import sys
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import build_compose  # noqa: E402
+import compose_text  # noqa: E402
 
 
 def _service_block(compose: str, name: str, end_marker: str) -> str:
@@ -59,3 +65,24 @@ def test_state_has_no_automatic_runtime_consumers() -> None:
             f"{relative} must not reference /state; automatic coupling would make "
             "the persistent volume non-inert"
         )
+
+
+def _state_mounters(text: str) -> list[str]:
+    return [
+        name
+        for name, body in compose_text.services(text).items()
+        if any(source == "state" for source, _, _ in compose_text.mount_flags(body))
+    ]
+
+
+def test_only_the_agent_mounts_the_state_volume() -> None:
+    base = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert _state_mounters(base) == ["agent"]
+    assert "agent" not in _state_mounters(build_compose.build_text(3))
+    merged = compose_text.merged(base, build_compose.build_text(3))
+    mounters = [
+        name
+        for name, body in merged.items()
+        if any(source == "state" for source, _, _ in compose_text.mount_flags(body))
+    ]
+    assert mounters == ["agent"]

@@ -1124,3 +1124,29 @@ def test_no_stream_credential_reaches_the_agent_service() -> None:
 
     assert "STREAM_API_KEY" not in agent_block
     assert "STREAM_BASE_URL" not in agent_block
+
+
+@pytest.mark.parametrize("count", [2, build_compose.MAX_HOSTS])
+def test_every_generated_service_bounds_pids_and_memory(count: int) -> None:
+    generated = compose_text.services(build_compose.build_text(count))
+    assert len(generated) > 1
+    for name, body in generated.items():
+        if name in ("agent", "recorder"):
+            continue  # patches onto base services, which carry their own limits
+        assert body.get("pids_limit"), f"{name}: no pids_limit"
+        assert body.get("mem_limit"), f"{name}: no mem_limit"
+
+
+@pytest.mark.parametrize("count", [2, build_compose.MAX_HOSTS])
+def test_the_agent_patch_extends_the_work_tmpfs_list(count: int) -> None:
+    # Compose appends a tmpfs list from an override to the base list; it only
+    # replaces one when the override restates the key as a scalar. The patch
+    # uses the list form, so the base /work entry survives the merge.
+    patch = compose_text.services(build_compose.build_text(count))["agent"]
+    assert isinstance(patch["tmpfs"], list)
+    assert patch["tmpfs"] == [f"/work{n}:size=8g,uid=1000,gid=1000" for n in range(2, count + 1)]
+    merged = _merged(count)["agent"]["tmpfs"]
+    assert "/work:size=8g,uid=1000,gid=1000" in merged
+    assert "/tmp" in merged
+    for n in range(2, count + 1):
+        assert f"/work{n}:size=8g,uid=1000,gid=1000" in merged

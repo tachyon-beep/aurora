@@ -1371,3 +1371,30 @@ def test_a_host_stream_key_without_a_host_url_enables_nothing(monkeypatch):
     monkeypatch.setenv("HOST_STREAM_API_KEY", "sk-host")
 
     assert rs.stream_credential_present() is False
+
+
+def test_the_composed_and_budget_field_sets_are_pinned():
+    # Widening either set widens what an agent-written declaration can change
+    # in a request sent under the recorder's credential.
+    assert set(rs.COMPOSED_FIELDS) == {
+        "model",
+        "reasoning_effort",
+        "temperature",
+        "top_p",
+        "max_tokens",
+    }
+    assert set(rs.BUDGET_FIELDS) == {"budget", "token_budget"}
+    assert len(rs.COMPOSED_FIELDS) == 5
+    assert len(rs.BUDGET_FIELDS) == 2
+
+
+def test_compose_replaces_the_requests_temperature_and_top_p():
+    body = json.dumps(
+        {"model": "m", "messages": [], "temperature": 1.9, "top_p": 0.99, "user": "kept"}
+    ).encode("utf-8")
+    composed, error = rs.compose_body(body, {"temperature": 0.2, "top_p": 0.5})
+    assert error is None
+    data = json.loads(composed.decode("utf-8"))
+    assert data["temperature"] == 0.2
+    assert data["top_p"] == 0.5
+    assert data["user"] == "kept"

@@ -57,14 +57,41 @@ def test_no_emoji_in_source():
         assert ch not in text, f"emoji {ch} still present"
 
 
+VOICED_FRAGMENTS = ["annoying", "Man,", "!", "😀"]
+
+
 def test_tool_descriptions_have_no_authorial_voice():
     import agent
 
-    banned = ["annoying", "Man,", "!", "😀"]
     for schema in agent.tools.schemas:
         desc = schema["function"]["description"]
-        for b in banned:
+        for b in VOICED_FRAGMENTS:
             assert b not in desc, f"voiced fragment {b!r} in: {desc}"
+
+
+def test_tool_parameter_descriptions_have_no_authorial_voice():
+    import agent
+
+    checked = 0
+    for schema in agent.tools.schemas:
+        for name, prop in schema["function"]["parameters"].get("properties", {}).items():
+            desc = prop.get("description", "")
+            checked += bool(desc)
+            for b in VOICED_FRAGMENTS:
+                assert b not in desc, f"voiced fragment {b!r} in {name}: {desc}"
+    assert checked
+
+
+def test_chassis_string_literals_have_no_authorial_voice():
+    with open("chassis.py", encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    checked = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            checked += 1
+            for b in VOICED_FRAGMENTS:
+                assert b not in node.value, f"voiced fragment {b!r} in: {node.value!r}"
+    assert checked
 
 
 def test_agent_and_stock_are_byte_identical():
