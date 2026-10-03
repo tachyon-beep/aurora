@@ -102,6 +102,49 @@ def test_worker_failure_stores_no_endpoint_or_key(monkeypatch, host):
 # The worker.
 
 
+def test_version_view_lists_the_stored_manifest_as_citations():
+    """Every covered source is listed in manifest order with its type, apart from the
+    sentences' citations, and a partly read entry keeps its partial mark."""
+    manifest = {
+        "T1": {"type": "tombstone", "label": "incarnation-1.txt", "digest": "d1"},
+        "E1": {"type": "entry", "key": "a" * 64},
+        "E2": {"type": "entry", "key": "b" * 64, "partial": True},
+        "T2": {"type": "tombstone", "label": "incarnation-2.txt", "digest": "d2"},
+        "L": {"type": "ledger"},
+    }
+    body = {"paragraphs": [[{"text": "It listed the directory.", "cites": ["E1", "L"]}]]}
+    row = {
+        "id": "v1",
+        "template": TEMPLATE,
+        "written": 20.0,
+        "life_ended": 10.0,
+        "model": "fake-model",
+        "manifest": json.dumps(manifest),
+        "body": json.dumps(body),
+        "ledger": json.dumps({"tools": []}),
+    }
+
+    view = worker_module._version_view(row)
+
+    assert view["manifest"] == list(manifest.values())
+    assert view["manifest"][2] == {"type": "entry", "key": "b" * 64, "partial": True}
+    assert view["paragraphs"] == [
+        [{"text": "It listed the directory.", "cites": [manifest["E1"], manifest["L"]]}]
+    ]
+
+
+def test_summary_view_carries_the_manifest_of_a_written_version(host):
+    rev = host.index()
+    _drain(host.worker(FakeWriter()))
+
+    version = _view(host.store, rev, 2)["version"]
+    stored = json.loads(_current(host.store)[_life(host.store, rev, 2)["identity"]]["manifest"])
+
+    assert version["manifest"] == list(stored.values())
+    kinds = {citation["type"] for citation in version["manifest"]}
+    assert kinds == {"entry", "tombstone", "ledger"}
+
+
 def test_ready_life_is_summarised_within_one_cycle_without_page(host):
     rev = host.index()
     writer = FakeWriter()

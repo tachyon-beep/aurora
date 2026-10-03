@@ -479,6 +479,9 @@ def jobs_resume(store: Store) -> int:
 
 
 def _version_view(row) -> dict:
+    """A stored version as the page reads it. ``manifest`` lists every source the summary
+    covers, as typed citations in manifest order (a partly read entry keeps its
+    ``partial`` mark), so the page can show what was covered apart from what is cited."""
     manifest = json.loads(row["manifest"])
     paragraphs = [
         [
@@ -495,6 +498,7 @@ def _version_view(row) -> dict:
         "model": row["model"],
         "paragraphs": paragraphs,
         "ledger": json.loads(row["ledger"]),
+        "manifest": list(manifest.values()),
     }
 
 
