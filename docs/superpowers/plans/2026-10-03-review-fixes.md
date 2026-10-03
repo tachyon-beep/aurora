@@ -140,6 +140,9 @@ releases 8092 before `stage_console` binds it.
   confirm with `curl -sI` that `/api/v1/chat/completions` is not answered with a 3xx. After
   Task 9 a redirecting upstream returns a 3xx to the chassis, which `classify_error` treats as
   transient: five retries, exit 44, lineage paused on every restart.
+- `grep -E '^HOST[0-9]+_(LLM|STREAM)_API_KEY=' .env` and confirm each has its `HOSTn_*_BASE_URL`
+  too. After Task 7 a host key without its host URL is ignored, so that host uses the global
+  pair and spends the global key.
 - `grep -E '^HOST[0-9]+_(LLM|STREAM)_BASE_URL=' .env` and confirm each has its
   `HOSTn_*_API_KEY` set (or is deliberately a no-auth server). After Task 7 a host URL without
   its key sends no key; a 401 is `invalid_request`, which repairs, tombstones and walks the tier
@@ -1087,6 +1090,10 @@ text verbatim wherever the two touch the same sentence.
 - **overview.py.** The Development section says it "holds no credential". Correct it: it reads
   `.env` on the host and uses `STAGE_SUMMARY_API_KEY` with `STAGE_SUMMARY_BASE_URL`, or else
   `LLM_API_KEY` with `LLM_BASE_URL`, as a pair after Task 8. It writes nothing the agent can read.
+- **Upstream pairs (Task 7).** In invariant 3's upstream paragraph, add one factual sentence:
+  each further host's recorder resolves `HOST_LLM_*` and `HOST_STREAM_*` as a pair. A host URL
+  selects the host pair, and its key may be empty, which sends no real key. A host key without a
+  host URL is ignored.
 - **Multi-host paragraph.**
   - Add one factual sentence: any host can connect to any host's `core.sock` and rewrite any
     `/llm/consoleN`, because all hosts share one container.
