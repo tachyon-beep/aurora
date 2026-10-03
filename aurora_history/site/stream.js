@@ -570,7 +570,7 @@ export function loadEdge(dir) {
    viewport heights, the next page in that direction is requested. */
 export function checkEdges() {
   const st = S.stream;
-  if (!st.mounted || S.host == null) return;
+  if (!st.mounted || S.host == null || S.view === "overview") return;
   const box = stream.getBoundingClientRect();
   const reach = 2 * stream.clientHeight;
   if (st.hasEarlier && !st.loading.before && !st.failed.before) {
@@ -709,7 +709,9 @@ export function markSelection() {
    position. An explicitly selected attempt or standalone entry stays the position
    until the line leaves its block or row. Gaps keep the previous position. */
 export function spy() {
-  if (!S.stream.mounted) return;
+  // Hidden under Overview, or while a position chosen there is being placed, the stream's
+  // reading line names nothing.
+  if (!S.stream.mounted || S.view === "overview" || S.placing) return;
   const y = readingY();
   if (S.explicit) {
     const holder = S.explicit.el;

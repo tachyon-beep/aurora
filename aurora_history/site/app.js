@@ -99,7 +99,8 @@ export const S = {
   hosts: [], // /api/hosts rows
   worker: "off",
   rev: null, // the index revision this workspace reads
-  pos: null, // the reading position: {type, life, cursor, key, attempt, el}
+  pos: null, // the reading position: {type, life, cursor, key, attempt, el, virtual}
+  placing: false, // a position chosen in Overview is being brought to the reading line
   lifeMemory: new Map(), // life identity -> last position read inside it
   following: true, // the navigator keeps the reading marker in view
   pins: [], // inspector pin history; the open pin is the last
@@ -468,6 +469,7 @@ export function resetWorkspace() {
   S.gen += 1;
   abortChannels();
   S.pos = null;
+  S.placing = false;
   S.explicit = null;
   S.lives = new Map();
   S.livesByIx = new Map();

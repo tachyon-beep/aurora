@@ -29,6 +29,16 @@ export function flash(text) {
 }
 
 // ---------------------------------------------------------------- position and steps
+/* The position's turn number: from its mounted block, or for a position chosen in
+   Overview and not yet placed in the stream, from the turns the page has learned. */
+export function posTurn(pos) {
+  if (!pos) return null;
+  const item = pos.el ? ITEM.get(pos.el) : null;
+  if (item && item.turn != null) return item.turn;
+  const at = S.turnOf.get(pos.attempt) || S.turnOf.get(pos.key);
+  return at ? at.turn : null;
+}
+
 export function crumbText() {
   const pos = S.pos;
   if (!pos) return `Host ${S.host}`;
@@ -41,7 +51,8 @@ export function crumbText() {
       return `${life} · end`;
     case "turn": {
       const refused = pos.attempt ? (item.refused || []).find((r) => r.key === pos.attempt) : null;
-      return `${life} · Turn ${item.turn}${refused ? ` · attempt ${refused.attempt}` : ""}`;
+      const turn = posTurn(pos);
+      return `${life}${turn == null ? "" : ` · Turn ${turn}`}${refused ? ` · attempt ${refused.attempt}` : ""}`;
     }
     case "entry":
       return `${pos.life ? life : "Unplaced entries"} · ${rowTitle(item)} ${item.epoch == null ? "" : hm(item.epoch)}`.trim();
@@ -83,14 +94,18 @@ export function renderCrumb() {
     }
     case "life_end": {
       crumb.append(el("span", null, `${life} · end`));
+      if (!pos.el) break;
       const tomb = item.tombstone || {};
       small.append(`${ENDINGS[tomb.ending_kind] || "Ending unknown"} · ${stamp(tomb.epoch)}`);
       break;
     }
     case "turn": {
       crumb.append(el("span", null, life));
-      arrow();
-      crumb.append(el("span", null, `Turn ${item.turn}`));
+      const turn = posTurn(pos);
+      if (turn != null) {
+        arrow();
+        crumb.append(el("span", null, `Turn ${turn}`));
+      }
       let attemptNo = item.attempt;
       let outcome = item.outcome;
       let epoch = item.epoch;
@@ -102,6 +117,7 @@ export function renderCrumb() {
           epoch = r.epoch;
         }
       }
+      if (!pos.el) break;
       if (item.attempt_count > 1) small.append(`attempt ${attemptNo} of ${item.attempt_count} · `);
       small.append(`${hms(epoch)}${epoch == null ? "" : " UTC"} · `);
       small.append(el("b", outcome === "Reply recorded" ? null : "fault", outcome));
@@ -109,6 +125,7 @@ export function renderCrumb() {
     }
     case "entry": {
       crumb.append(el("span", null, pos.life ? life : "Unplaced entries"));
+      if (!pos.el) break;
       arrow();
       crumb.append(el("span", null, `${rowTitle(item)}${item.epoch == null ? "" : " " + hm(item.epoch)}`));
       small.append(`${stamp(item.epoch)} · `);
@@ -157,11 +174,11 @@ export function crossesLife(dir) {
   const life = S.lives.get(pos.life);
   if (dir > 0) {
     if (pos.type === "life_end") return true;
-    if (pos.type === "turn" && life) return ITEM.get(pos.el).turn >= life.turns;
+    if (pos.type === "turn" && life) return posTurn(pos) >= life.turns;
     return !!(life && life.empty);
   }
   if (pos.type === "life_start") return true;
-  if (pos.type === "turn") return ITEM.get(pos.el).turn === 1;
+  if (pos.type === "turn") return posTurn(pos) === 1;
   return !!(life && life.empty);
 }
 
@@ -203,10 +220,8 @@ export function renderSteps() {
 
   const parts = [];
   const life = S.lives.get(pos.life);
-  if (pos.type === "turn") {
-    const turn = ITEM.get(pos.el).turn;
-    parts.push(life ? `Turn ${turn} of ${life.turns}` : `Turn ${turn}`);
-  }
+  const turn = pos.type === "turn" ? posTurn(pos) : null;
+  if (turn != null) parts.push(life ? `Turn ${turn} of ${life.turns}` : `Turn ${turn}`);
   if (pos.life && total != null && life) parts.push(`${lifeName(life.ordinal)} of ${total}`);
   if (!pos.life) parts.push("Unplaced entries");
   $("pos").textContent = parts.join(" · ");

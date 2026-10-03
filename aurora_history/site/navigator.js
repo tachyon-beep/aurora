@@ -618,25 +618,21 @@ export function activateNavItem(item) {
   else goTo({ entry: key }, { pinEntry: pinned });
 }
 
+/* Bring a life's remembered position to the reading line, or its start block when it has
+   not been read. Resolves as goTo does. */
 export function resumeLife(identity, opts) {
   const memory = S.lifeMemory.get(identity);
-  if (!memory) {
-    goTo({ life: identity }, { ...opts });
-    return;
-  }
+  if (!memory) return goTo({ life: identity }, { ...opts });
   const options = { ...opts, offset: memory.offset };
   switch (memory.type) {
     case "life_end":
-      goTo({ life: identity, at: "end" }, options);
-      break;
+      return goTo({ life: identity, at: "end" }, options);
     case "turn":
-      goTo({ entry: memory.attempt || memory.key, attemptKey: memory.attempt || null }, options);
-      break;
+      return goTo({ entry: memory.attempt || memory.key, attemptKey: memory.attempt || null }, options);
     case "entry":
-      goTo({ entry: memory.key }, options);
-      break;
+      return goTo({ entry: memory.key }, options);
     default:
-      goTo({ life: identity }, options);
+      return goTo({ life: identity }, options);
   }
 }
 

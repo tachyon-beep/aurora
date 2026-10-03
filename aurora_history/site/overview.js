@@ -4,10 +4,10 @@
    current life, and Turns moves to it only when Turns is shown again. */
 import { $, button, count, el, ending, esc, lifeName, plural, span, stream } from "./dom.js";
 import { aborted, api, query, renderNotices, replaceUrl, S } from "./app.js";
-import { focusHeading, goTo, ITEM, openTombstone, ordinalOf, rememberLife } from "./stream.js";
+import { checkEdges as checkStreamEdges, focusHeading, goTo, openTombstone, ordinalOf, rememberLife } from "./stream.js";
 import { labelCitations, openLedger, renderSummary } from "./summary.js";
-import { flash, updateHeader } from "./header.js";
-import { resumeLife } from "./navigator.js";
+import { flash, posTurn, updateHeader } from "./header.js";
+import { followMarker, markNav, onReadingLifeChange, resumeLife } from "./navigator.js";
 import { closePreview } from "./preview.js";
 // ---------------------------------------------------------------- constants
 export const OV_PAGE = 20;
@@ -26,6 +26,7 @@ function fresh() {
     coverage: null,
     coverageFailed: false,
     life: null, // the current life as chosen in Overview
+    turnsPos: null, // the position Turns showed when Overview opened
   };
 }
 
@@ -46,8 +47,9 @@ export function currentLife() {
 
 // ---------------------------------------------------------------- view switching
 /* Show Turns or Overview. Changing the view keeps the current life and position; when
-   Turns returns after a life was chosen in Overview, it opens that life's remembered
-   position. Focus stays where it is. */
+   Turns returns after a life was chosen in Overview, it places that life's remembered
+   position (or its start block) before scroll tracking resumes, and otherwise keeps its
+   last viewport. Focus stays where it is. */
 export function showView(view, opts) {
   const options = opts || {};
   const want = view === "overview" ? "overview" : "turns";
@@ -69,10 +71,13 @@ export function showView(view, opts) {
   });
   if (on) {
     st.life = S.pos && S.pos.life ? S.pos.life : st.life;
+    if (S.pos && !S.pos.virtual) st.turnsPos = S.pos;
     markCurrent();
     loadOverview();
-  } else if (options.reposition !== false && st.life && S.pos && st.life !== S.pos.life) {
-    resumeLife(st.life, { focus: false, push: false });
+  } else if (options.reposition !== false && unplaced()) {
+    placePosition({ focus: false, push: false });
+  } else {
+    checkStreamEdges();
   }
   updateHeader();
   renderNotices();
@@ -104,15 +109,22 @@ export function overviewCrumb(crumb) {
 }
 
 function currentTurn(life) {
-  if (S.pos && S.pos.life === life) {
-    if (S.pos.type !== "turn") return null;
-    const item = ITEM.get(S.pos.el);
-    return item ? item.turn : null;
-  }
-  const memory = S.lifeMemory.get(life);
-  if (!memory || memory.type !== "turn") return null;
-  const at = S.turnOf.get(memory.attempt || memory.key);
-  return at ? at.turn : null;
+  const pos = S.pos && S.pos.life === life ? S.pos : S.lifeMemory.get(life);
+  return pos && pos.type === "turn" ? posTurn(pos) : null;
+}
+
+/* Whether the current position was chosen in Overview and is not yet in the stream. */
+function unplaced() {
+  return !!(S.pos && S.pos.life && (S.pos.virtual || !(S.pos.el && S.pos.el.isConnected)));
+}
+
+/* Bring the current position to the stream's reading line. Scroll tracking waits for it,
+   so the stream's old content never becomes the position meanwhile. */
+function placePosition(opts) {
+  S.placing = true;
+  return Promise.resolve(resumeLife(S.pos.life, opts)).finally(() => {
+    S.placing = false;
+  });
 }
 
 export function updateReadButton() {
@@ -129,10 +141,9 @@ export function updateReadButton() {
 }
 
 function readCurrent() {
-  const life = currentLife();
-  const moved = life && S.pos && life !== S.pos.life;
+  const moved = unplaced();
   showView("turns", { reposition: false });
-  if (moved) resumeLife(life, {});
+  if (moved) placePosition({});
   else if (S.pos && S.pos.el && S.pos.el.isConnected) focusHeading(S.pos.el);
 }
 
@@ -435,12 +446,36 @@ export async function locate(identity, opts) {
   if (options.focus) card.querySelector("h3").focus({ preventScroll: true });
 }
 
-/* A life chosen in the navigator while Overview is shown: it becomes the current life and
-   its summary is located; focus stays on the navigator row. */
+/* A life chosen in the navigator while Overview is shown: it becomes the current life,
+   and the current position becomes its remembered entry, or its start block when it has
+   not been read, with the navigator's marker and the address following. The hidden
+   stream does not move. Its summary is located; focus stays on the navigator row. */
 export function selectLife(identity) {
-  ovState().life = identity;
+  const st = ovState();
+  st.life = identity;
+  if (!S.pos || S.pos.life !== identity) {
+    const saved = st.turnsPos;
+    if (saved && saved.life === identity && saved.el && saved.el.isConnected) S.pos = saved;
+    else S.pos = chosenPosition(identity);
+    updateHeader();
+    markNav();
+    onReadingLifeChange(identity);
+    followMarker();
+    replaceUrl();
+  }
   markCurrent();
   locate(identity, { focus: false });
+}
+
+function chosenPosition(identity) {
+  const life = S.lives.get(identity);
+  const memory = life && life.empty ? null : S.lifeMemory.get(identity);
+  const base = { life: identity, el: null, virtual: true };
+  if (memory) {
+    return { ...base, type: memory.type, cursor: memory.cursor, key: memory.key, attempt: memory.attempt };
+  }
+  const cursor = life ? `${life.ix}.0.0` : null;
+  return { ...base, type: "life_start", cursor, key: null, attempt: null };
 }
 
 function readTurns(identity) {

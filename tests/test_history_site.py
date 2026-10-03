@@ -1904,3 +1904,71 @@ def test_load_more_hands_focus_to_the_appended_page(tmp_path):
     assert reports[0]["mark"] == "page 2 of 3" and reports[0]["inView"] and reports[0]["more"]
     assert reports[1]["mark"] == "page 3 of 3" and reports[1]["inView"]
     assert reports[1]["more"] is False
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_choosing_a_life_in_overview_moves_the_position_and_its_link(served, page):
+    _, server = served
+    driven, key = page
+    turns = [r for r in get(server, "/api/turns?host=1&life=first")["rows"] if r["kind"] == "turn"]
+    target = turns[1]
+    scroll = driven.run(
+        f"""
+        await until(() => document.querySelector('.tb[data-key="{key}"]'));
+        const st = await import("/static/stream.js");
+        await st.goTo({{ entry: "{target["key"]}" }}, {{}});
+        await wait(300);
+        await st.goTo({{ entry: "{key}" }}, {{}});
+        await wait(300);
+        document.getElementById("tab-ov").click();
+        await until(() => document.querySelectorAll(".ov-life").length);
+        await wait(300);
+        document.querySelector('.lifeitem[data-life="first"]').focus();
+        return document.getElementById("stream").scrollTop;
+        """
+    )
+    driven.press("Enter")
+    chosen = json.loads(
+        driven.run(
+            """
+            await until(() => document.querySelector('.ov-life.cur[data-life="first"]'));
+            await wait(500);
+            const app = await import("/static/app.js");
+            const marked = document.querySelector('#tree [aria-current="location"]');
+            return JSON.stringify({
+              url: decodeURIComponent(location.search),
+              link: decodeURIComponent(app.pageUrl({ rev: false })),
+              markerLife: marked.closest(".lifeitem").dataset.life,
+              scroll: document.getElementById("stream").scrollTop,
+              crumb: document.getElementById("crumb").textContent,
+              read: document.getElementById("ov-read").textContent,
+              focusedRow: document.activeElement.dataset.life || null,
+              length: history.length,
+            });
+            """
+        )
+    )
+    shown = json.loads(
+        driven.run(
+            """
+            document.getElementById("tab-turns").click();
+            await until(() => document.getElementById("crumb").textContent.includes("Life 1"));
+            await wait(400);
+            return JSON.stringify({
+              crumb: document.getElementById("crumb").textContent,
+              url: decodeURIComponent(location.search),
+              length: history.length,
+            });
+            """
+        )
+    )
+    assert f"entry={target['key']}" in chosen["url"] and "view=overview" in chosen["url"]
+    assert f"entry={target['key']}" in chosen["link"] and "rev=" not in chosen["link"]
+    assert chosen["markerLife"] == "first"
+    assert chosen["scroll"] == scroll
+    assert "Overview" in chosen["crumb"]
+    assert chosen["read"] == "Read current turn · Life 1 / Turn 2"
+    assert chosen["focusedRow"] == "first"
+    assert "Life 1" in shown["crumb"] and "Turn 2" in shown["crumb"]
+    assert f"entry={target['key']}" in shown["url"] and "view=" not in shown["url"]
+    assert shown["length"] == chosen["length"]
