@@ -40,6 +40,7 @@ STATIC = {
     "/static/preview.js": ("preview.js", JS),
     "/static/inspector.js": ("inspector.js", JS),
     "/static/overview.js": ("overview.js", JS),
+    "/static/summary.js": ("summary.js", JS),
     "/static/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 SECURITY_HEADERS = {

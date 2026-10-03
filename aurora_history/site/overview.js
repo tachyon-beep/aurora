@@ -2,20 +2,10 @@
    around the current life under the coverage line, and the Turns/Overview mode tabs.
    Scrolling Overview never changes the current life; a life chosen here becomes the
    current life, and Turns moves to it only when Turns is shown again. */
-import { $, button, clip, count, duration, el, ending, esc, lifeName, plural, span, stamp, stream } from "./dom.js";
+import { $, button, count, el, ending, esc, lifeName, plural, span, stream } from "./dom.js";
 import { aborted, api, query, renderNotices, replaceUrl, S } from "./app.js";
-import {
-  ACTIVITY,
-  focusHeading,
-  goTo,
-  ITEM,
-  labelCitations,
-  ordinalOf,
-  rememberLife,
-  renderCite,
-  renderLedger,
-  renderSummary,
-} from "./stream.js";
+import { focusHeading, goTo, ITEM, ordinalOf, rememberLife } from "./stream.js";
+import { labelCitations, openLedger, renderSummary } from "./summary.js";
 import { flash, updateHeader } from "./header.js";
 import { resumeLife } from "./navigator.js";
 import { closePreview } from "./preview.js";
@@ -82,7 +72,7 @@ export function showView(view, opts) {
     markCurrent();
     loadOverview();
   } else if (options.reposition !== false && st.life && S.pos && st.life !== S.pos.life) {
-    resumeLife(st.life, { focus: false });
+    resumeLife(st.life, { focus: false, push: false });
   }
   updateHeader();
   renderNotices();
@@ -161,13 +151,16 @@ function skeleton() {
   h.id = "ov-title";
   h.tabIndex = -1;
   head.append(h, el("span", "dim", "oldest first"));
+  const jump = el("div", "ov-edge fault");
+  jump.id = "ov-jump";
+  jump.hidden = true;
   const before = el("div", "ov-edge");
   before.id = "ov-before";
   const cards = el("div", "ov-cards");
   cards.id = "ov-cards";
   const after = el("div", "ov-edge");
   after.id = "ov-after";
-  panel.append(coverage, head, before, cards, after);
+  panel.append(coverage, head, jump, before, cards, after);
 }
 
 export function loadOverview() {
@@ -212,15 +205,17 @@ function renderCoverage() {
     box.append("Loading summary coverage");
     return;
   }
+  const noEntries = plural(c.no_entries, "life with no indexed entries", "lives with no indexed entries");
   if (c.worker === "off") {
     box.append(el("b", null, "Summaries are off; recorded turns are available."));
-    if (!c.with_summary) box.append(el("span", null, "The summary worker is enabled by the operator."));
+    box.append(el("span", null, "The summary worker must be enabled by the operator."));
+    if (!c.with_summary) box.append(el("span", null, `· ${noEntries}`));
   }
   if (c.worker !== "off" || c.with_summary) {
     box.append(el("b", null, `${count(c.with_summary)} of ${count(c.ended)} ended lives have summaries`));
     box.append(el("span", null, `· ${count(c.partial)} partial`));
     box.append(el("span", null, `· ${plural(c.older, "older snapshot", "older snapshots")}`));
-    box.append(el("span", null, `· ${plural(c.no_entries, "life with no indexed entries", "lives with no indexed entries")}`));
+    box.append(el("span", null, `· ${noEntries}`));
     if (c.unplaced) box.append(el("span", null, `· ${plural(c.unplaced, "unplaced entry", "unplaced entries")}, in no life`));
     if (c.worker === "off") box.append(el("span", null, "· generation: Worker off"));
   }
@@ -232,6 +227,7 @@ function renderCoverage() {
 async function loadPage(params, how) {
   const st = ovState();
   const gen = S.gen;
+  if (how === "first") st.firstParams = params;
   st.loading[how] = true;
   st.failed[how] = false;
   renderEdges();
@@ -255,10 +251,12 @@ async function loadPage(params, how) {
   const nodes = document.createDocumentFragment();
   for (const life of res.lives) nodes.append(renderCard(life));
   if (how === "first") {
+    const open = disclosures();
     st.rows = res.lives;
     st.hasEarlier = res.has_earlier;
     st.hasLater = res.has_later;
     cards.replaceChildren(nodes);
+    reopen(open);
   } else if (how === "before") {
     st.rows = res.lives.concat(st.rows);
     st.hasEarlier = res.has_earlier;
@@ -276,6 +274,33 @@ async function loadPage(params, how) {
   labelCitations(res.lives.map((life) => [life, life.summary]));
   checkEdges();
   return true;
+}
+
+/* Which cards have Summary details or the ledger open, so a page that replaces the
+   cards keeps them open for the lives it still shows. */
+function disclosures() {
+  const open = new Map();
+  for (const card of panel.querySelectorAll(".ov-life")) {
+    const shown = [...card.querySelectorAll("details")].map((d) => d.open);
+    if (shown.some(Boolean)) open.set(card.dataset.life, shown);
+  }
+  return open;
+}
+
+function reopen(open) {
+  for (const [identity, shown] of open) {
+    const card = panel.querySelector(`.ov-life[data-life="${esc(identity)}"]`);
+    if (!card) continue;
+    card.querySelectorAll("details").forEach((d, i) => {
+      if (shown[i]) d.open = true;
+    });
+  }
+}
+
+function retryFirst() {
+  const st = ovState();
+  const life = currentLife();
+  loadPage(st.firstParams || (life ? { around: life } : { start: 1 }), "first");
 }
 
 function loadEdge(dir) {
@@ -306,15 +331,17 @@ function renderEdges() {
       node.textContent = dir === "before" ? "Start of indexed history" : "End of indexed history";
     }
   }
+  const jump = $("ov-jump");
+  const failedJump = st.failed.first && st.rows.length > 0;
+  jump.hidden = !failedJump;
+  jump.replaceChildren();
+  if (failedJump) jump.append("Couldn't load that life's summary · ", button("linkish", "Retry loading", retryFirst));
   const cards = $("ov-cards");
   if (!cards) return;
   if (st.loading.first && !st.rows.length) cards.replaceChildren(el("p", "dim", "Loading life summaries"));
   else if (st.failed.first && !st.rows.length) {
     const line = el("p", "fault", "Couldn't load life summaries · ");
-    line.append(button("linkish", "Retry loading", () => {
-      const life = currentLife();
-      loadPage(life ? { around: life } : { start: 1 }, "first");
-    }));
+    line.append(button("linkish", "Retry loading", retryFirst));
     cards.replaceChildren(line);
   } else if (!st.loading.first && !st.rows.length) {
     cards.replaceChildren(el("p", "dim", "No lives are indexed"));
@@ -363,9 +390,7 @@ function renderCard(life) {
   const current = el("span", "curtag", "Current life");
   h.append(current);
   card.append(h);
-  const view = life.summary || { status: life.summary_status };
-  if (view.status === "available" && view.version) card.append(summaryBox(view, life));
-  else card.append(renderSummary(view, life));
+  card.append(renderSummary(life.summary || { status: life.summary_status }, life));
   if (!life.empty) {
     const row = el("div", "row2 ov-actions");
     row.append(button("btn", "Read turns", () => readTurns(life.identity)));
@@ -390,111 +415,6 @@ function markCurrent() {
 export function followPosition() {
   if (S.pos && S.pos.life) ovState().life = S.pos.life;
   markCurrent();
-}
-
-function badges(head, view) {
-  if (view.coverage === "all") head.append(el("span", "badge ok", "All indexed inputs"));
-  else if (view.coverage === "partial") head.append(el("span", "badge warn", "Partial inputs"));
-  else head.append(el("span", "badge old", "Coverage unavailable"));
-  if (view.freshness === "current") head.append(el("span", "badge ok", "Current for selected snapshot"));
-  else if (view.freshness === "older") head.append(el("span", "badge old", "Older snapshot"));
-  else head.append(el("span", "badge old", "Freshness unavailable"));
-  if (view.activity && view.activity !== "idle") {
-    head.append(el("span", view.activity === "failed" ? "badge bad" : "badge old", ACTIVITY[view.activity] || view.activity));
-  }
-}
-
-function metaLine(version) {
-  const parts = [version.template];
-  if (version.written_at != null) {
-    let written = `written ${stamp(version.written_at)}`;
-    if (version.life_ended_at != null && version.written_at >= version.life_ended_at) {
-      written += `, ${duration(version.written_at - version.life_ended_at)} after the life ended`;
-    }
-    parts.push(written);
-  }
-  if (version.model) parts.push(`model ${version.model}`);
-  return parts.join(" · ");
-}
-
-function cite(c, life) {
-  const node = renderCite(c, life);
-  if (c.partial) node.dataset.partial = "1";
-  return node;
-}
-
-function summaryBox(view, life) {
-  const version = view.version;
-  const box = el("div", "ai");
-  const head = el("div", "ai-h");
-  head.append(el("span", "ailabel", "AI summary"));
-  badges(head, view);
-  box.append(head, el("div", "ov-metaline num", metaLine(version)));
-  const prose = el("div", "prose");
-  (version.paragraphs || []).forEach((paragraph, pi) => {
-    const p = el("p");
-    paragraph.forEach((sentence, si) => {
-      if (si) p.append(" ");
-      p.append(pi === 1 && si === 0 ? el("span", "acc", sentence.text) : document.createTextNode(sentence.text));
-      for (const c of sentence.cites || []) p.append(cite(c, life));
-    });
-    prose.append(p);
-  });
-  box.append(prose, detailsBox(view, life));
-  return box;
-}
-
-/* The summary's sources: each entry and tombstone it cites, once, in order. */
-function sources(version) {
-  const seen = new Set();
-  const out = [];
-  for (const sentence of (version.paragraphs || []).flat()) {
-    for (const c of sentence.cites || []) {
-      if (c.type === "ledger") continue;
-      const id = c.type === "entry" ? `e:${c.key}` : `t:${c.label}`;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      out.push(c);
-    }
-  }
-  return out;
-}
-
-function detailsBox(view, life) {
-  const version = view.version;
-  const box = el("details", "sumdetails");
-  box.append(el("summary", null, "Summary details"));
-  const facts = el("dl", "facts num");
-  const fact = (name, value) => facts.append(el("dt", null, name), el("dd", null, value));
-  fact("Version", version.id);
-  fact("Template", version.template);
-  fact("Model", version.model || "not recorded");
-  fact("Written", stamp(version.written_at));
-  fact("Life ended", stamp(version.life_ended_at));
-  const coverage = { all: "All indexed inputs", partial: "Partial inputs" }[view.coverage];
-  const freshness = { current: "Current for selected snapshot", older: "Older snapshot" }[view.freshness];
-  fact("Source coverage", coverage || "Coverage unavailable");
-  fact("Version freshness", freshness || "Freshness unavailable");
-  fact("Generation", ACTIVITY[view.activity] || "Idle");
-  if (view.job) {
-    let job = `${view.job.state} · ${plural(view.job.attempts, "attempt", "attempts")}`;
-    if (view.job.last_error) job += ` · ${clip(view.job.last_error, 200)}`;
-    fact("Last job", job);
-  }
-  box.append(facts);
-  const cited = sources(version);
-  const head = el("h4", null, `Sources · ${count(cited.length)}`);
-  const list = el("ul", "num sources");
-  for (const c of cited) {
-    const li = el("li");
-    li.append(cite({ ...c, partial: false }, life));
-    if (c.type === "tombstone") li.append(` ${c.label}`);
-    if (c.partial) li.append(" ", el("span", "badge warn", "Partly read"));
-    list.append(li);
-  }
-  box.append(head, list);
-  if (version.ledger) box.append(renderLedger(version.ledger, life));
-  return box;
 }
 
 // ---------------------------------------------------------------- locating and citations
@@ -549,13 +469,7 @@ panel.addEventListener("click", async (event) => {
   event.preventDefault();
   const kind = link.dataset.go;
   if (kind === "ledger") {
-    const box = link.closest(".ai");
-    const outer = box && box.querySelector("details.sumdetails");
-    const ledger = outer && outer.querySelector("details.ledger");
-    if (!ledger) return;
-    outer.open = true;
-    ledger.open = true;
-    ledger.querySelector("summary").focus();
+    openLedger(link);
   } else if (kind === "entry") {
     showView("turns", { reposition: false });
     goTo({ entry: link.dataset.key }, {});

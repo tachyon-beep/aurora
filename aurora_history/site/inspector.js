@@ -5,7 +5,7 @@
    reopen a closed inspector or replace a newer pin. */
 import { $, button, clip, count, el, esc, hm, lifeName, plural, stream } from "./dom.js";
 import { aborted, api, fitLayout, query, replaceUrl, S } from "./app.js";
-import { focusHeading, goTo, ROW_TAGS } from "./stream.js";
+import { goTo, ROW_TAGS } from "./stream.js";
 import { closePreview } from "./preview.js";
 import { showView } from "./overview.js";
 // ---------------------------------------------------------------- constants
@@ -64,7 +64,8 @@ export function pin(id, opener, origin, opts) {
     if (opener) top.opener = opener;
     if (origin) top.origin = origin;
   } else {
-    S.pins.push({ id, opener: opener || null, origin: origin || null, name: null, ...parsed });
+    const life = opener && opener.closest("[data-life]") ? opener.closest("[data-life]").dataset.life : null;
+    S.pins.push({ id, opener: opener || null, origin: origin || null, name: pinName(id, parsed), life, ...parsed });
   }
   insp.hidden = false;
   markPinned();
@@ -83,6 +84,15 @@ export function markPinned() {
   if (row) row.classList.add("pinned");
 }
 
+/* What Back names a pin by: its tool's name from the mounted action row, else its call
+   position, or the evidence item's name. Never a render's result, which may go stale. */
+function pinName(id, parsed) {
+  if (parsed.call == null) return ITEMS[parsed.item];
+  const row = stream.querySelector(`.arow[data-call="${esc(id)}"]`);
+  const name = row && row.querySelector(".nm");
+  return name ? name.textContent : `call ${parsed.call}`;
+}
+
 /* A pin= link: pin the item, with its row as the opener when that row is mounted. */
 export function restorePin(id, opts) {
   const parsed = parsePin(id);
@@ -95,19 +105,52 @@ export function restorePin(id, opts) {
   pin(id, opener, null, opts);
 }
 
-/* The opener focus returns to: the newest pin's opener still on the page and outside
-   the inspector, whose own links are redrawn with each pin. */
-function returnTarget() {
-  for (let i = S.pins.length - 1; i >= 0; i -= 1) {
-    const node = S.pins[i].opener;
-    if (node && node.isConnected && !insp.contains(node)) return node;
+/* Whether focus can land on a node: on the page, laid out, outside the inspector and
+   not inside the stream while Overview makes it inert. */
+function focusable(node) {
+  return !!node && node.isConnected && !insp.contains(node) && !node.closest("[inert]")
+    && node.getClientRects().length > 0;
+}
+
+/* Where focus returns on close: the open pin's opener, found again by the pin's identity
+   when a redraw or eviction replaced it, else that pin's block heading. Never an older
+   pin's opener. */
+function returnTarget(top) {
+  if (!top) return null;
+  if (focusable(top.opener)) return top.opener;
+  const id = esc(top.id);
+  const key = esc(top.key);
+  let node = stream.querySelector(`.arow[data-call="${id}"], .tb-f [data-pin="${id}"], .attempt[data-pin="${id}"]`);
+  if (!node && top.item === "details") node = stream.querySelector(`.between[data-key="${key}"], .attempt[data-key="${key}"]`);
+  if (focusable(node)) return node;
+  const block = stream.querySelector(`.tb[data-key="${key}"]`)
+    || (stream.querySelector(`.attempt[data-key="${key}"]`) || { closest: () => null }).closest(".tb");
+  const heading = block && block.querySelector("h3");
+  return focusable(heading) ? heading : null;
+}
+
+/* With no opener to return to: in Overview the pin's life card, else Overview's heading;
+   in Turns the reading position's heading; the reader heading as the last resort. */
+function fallbackFocus(top) {
+  const candidates = [];
+  if (S.view === "overview") {
+    const card = top && top.life ? $("overview").querySelector(`.ov-life[data-life="${esc(top.life)}"] h3`) : null;
+    candidates.push(card, $("ov-title"), $("tab-ov"));
+  } else if (S.pos && S.pos.el && S.pos.el.isConnected) {
+    candidates.push(S.pos.el.matches("button") ? S.pos.el : S.pos.el.querySelector("h3") || S.pos.el);
   }
-  return null;
+  candidates.push($("crumb"));
+  for (const node of candidates) {
+    if (!focusable(node)) continue;
+    node.focus({ preventScroll: true });
+    if (document.activeElement === node) return;
+  }
 }
 
 export function closeInspector(opts) {
   if (insp.hidden) return;
-  const target = returnTarget();
+  const top = currentPin();
+  const target = returnTarget(top);
   token += 1;
   S.pins = [];
   insp.hidden = true;
@@ -119,8 +162,7 @@ export function closeInspector(opts) {
   replaceUrl();
   if (opts && opts.keepFocus) return;
   if (target) target.focus({ preventScroll: true });
-  else if (S.view === "overview") ($("overview").querySelector("h3") || $("tab-ov")).focus({ preventScroll: true });
-  else if (S.pos && S.pos.el && S.pos.el.isConnected) focusHeading(S.pos.el);
+  if (!target || document.activeElement !== target) fallbackFocus(top);
 }
 
 function back() {
@@ -161,8 +203,7 @@ function field(key, name, page) {
 }
 
 function nameOf(entry) {
-  if (entry.name) return entry.name;
-  return entry.call != null ? `call ${entry.call}` : ITEMS[entry.item];
+  return entry.name || (entry.call != null ? `call ${entry.call}` : ITEMS[entry.item]);
 }
 
 function titleFor(top, d) {
@@ -210,10 +251,7 @@ async function render() {
   }
   if (stale(my)) return;
   title.textContent = titleFor(top, d);
-  if (top.call != null) {
-    const action = d.actions.find((a) => a.pos === top.call);
-    if (action) top.name = action.name;
-  }
+  if (d.life) top.life = d.life;
   loading.remove();
   const parts = { call: renderCall, input: renderInput, request: renderRequest, details: renderDetails, raw: renderRaw };
   parts[top.item](top, d, my);
@@ -258,8 +296,8 @@ function fieldBlock(heading, key, name, my) {
   const meta = el("span", "dim num", "Loading");
   head.append(h, meta);
   const tools = el("div", "row2 tools");
-  const copy = button("btn small", "Copy full text", () => copyAll(key, name, copy));
-  const download = el("a", "btn small", "Download");
+  const copy = button("btn small", "Copy full text", () => copyAll(key, name, copy, my));
+  const download = el("a", "btn small", "Download full text");
   download.href = query("/api/download", { host: S.host, key, field: name });
   download.setAttribute("download", "");
   tools.append(copy, download);
@@ -309,21 +347,24 @@ function fieldBlock(heading, key, name, my) {
   return section;
 }
 
-async function copyAll(key, name, control) {
+async function copyAll(key, name, control, my) {
   if (control.getAttribute("aria-disabled") === "true") return;
   control.setAttribute("aria-disabled", "true");
   status.textContent = "Copying the full text";
+  let message;
   try {
     const first = await field(key, name, 1);
     let text = first.text;
-    for (let page = 2; page <= first.pages; page += 1) text += (await field(key, name, page)).text;
+    for (let page = 2; page <= first.pages && !stale(my); page += 1) text += (await field(key, name, page)).text;
+    if (stale(my)) return;
     await navigator.clipboard.writeText(text);
-    status.textContent = `Copied ${plural(text.length, "character", "characters")}`;
+    message = `Copied ${plural(first.chars, "character", "characters")}`;
   } catch (err) {
-    status.textContent = "Couldn't copy the text; Download saves the whole field";
+    message = "Couldn't copy the text; Download full text saves the whole field";
   } finally {
     control.removeAttribute("aria-disabled");
   }
+  if (!stale(my)) status.textContent = message;
 }
 
 function sub(text, cls) {
@@ -372,20 +413,40 @@ function editBlock(top, action, my) {
     return box;
   }
   const line = sub(`Self-edit · ${size}`);
-  box.append(line);
-  api(query("/api/preview", { host: S.host, rev: S.rev, key: top.key, call: top.call }))
-    .then((res) => {
-      if (stale(my)) return;
-      const against = res.edit && res.edit.against;
-      if (!against) {
-        line.textContent = `Self-edit · ${size} · No earlier recorded write`;
-        return;
-      }
-      const where = `${lifeName(against.life_ordinal)}, Turn ${against.turn}`;
-      line.textContent = `Self-edit · ${size} against the previous recorded write (${where})`;
-      box.append(compareControl(top, my));
-    })
-    .catch(() => {});
+  const problem = el("p", "fault");
+  problem.hidden = true;
+  box.append(line, problem);
+  const read = () => {
+    api(query("/api/preview", { host: S.host, rev: S.rev, key: top.key, call: top.call }))
+      .then((res) => {
+        if (stale(my)) return;
+        // A Retry that had focus hands it to the line it brought in.
+        if (problem.contains(document.activeElement)) {
+          line.tabIndex = -1;
+          line.focus({ preventScroll: true });
+        }
+        problem.replaceChildren();
+        problem.hidden = true;
+        const against = res.edit && res.edit.against;
+        if (!against) {
+          line.textContent = `Self-edit · ${size} · No earlier recorded write`;
+          return;
+        }
+        const where = `${lifeName(against.life_ordinal)}, Turn ${against.turn}`;
+        line.textContent = `Self-edit · ${size} against the previous recorded write (${where})`;
+        box.append(compareControl(top, my));
+      })
+      .catch(() => {
+        if (stale(my)) return;
+        const hadFocus = problem.contains(document.activeElement);
+        problem.replaceChildren("Couldn't load the comparison · ");
+        const retry = button("linkish", "Retry", read);
+        problem.append(retry);
+        problem.hidden = false;
+        if (hadFocus) retry.focus({ preventScroll: true });
+      });
+  };
+  read();
   return box;
 }
 
@@ -488,7 +549,7 @@ function messageBlock(key, m, my) {
   }
   const pre = el("pre", null, m.text);
   box.append(pre);
-  if (m.chars > (m.text || "").length) {
+  if (m.chars > [...(m.text || "")].length) {
     const full = button("btn small", `Full text · ${plural(m.chars, "character", "characters")}`, () => {
       const block = fieldBlock(`Message ${m.pos}`, key, `input:${m.pos}`, my);
       pre.replaceWith(block);
@@ -546,12 +607,9 @@ function renderDetails(top, d) {
   if (tools.length) section.append(el("p", "mono", tools.join(", ")));
   const change = d.tools_change;
   if (change) {
-    if (!change.added.length && !change.removed.length) {
-      section.append(el("p", "dim", "No change since the previous loop request of this life"));
-    }
-    for (const [names, verb] of [[change.added, "Added"], [change.removed, "Removed"]]) {
-      if (names.length) section.append(el("p", null, `${verb} since the previous loop request: ${names.join(", ")}`));
-    }
+    // The change since the previous loop request of this life.
+    const list = (names) => (names.length ? names.join(", ") : "none");
+    section.append(el("p", null, `Added: ${list(change.added)} · Removed: ${list(change.removed)}`));
   }
   body.append(section);
 

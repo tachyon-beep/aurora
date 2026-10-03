@@ -53,6 +53,7 @@ def test_site_is_split_into_modules():
         "preview.js",
         "inspector.js",
         "overview.js",
+        "summary.js",
     } <= names
 
 
@@ -242,6 +243,7 @@ def test_headless_pin_link_opens_inspector(served, tmp_path):
     assert "Changed line 427" in inspector
     for link in ("Input received", "Request as sent", "Record details", "Raw JSON"):
         assert link in inspector, link
+    assert "Download full text" in inspector
     assert re.search(r'class="arow[^"]*\bpinned\b[^"]*"[^>]*data-call="' + key + ':call:1"', dom)
 
 
@@ -278,6 +280,8 @@ def test_headless_overview_with_summaries_off(tmp_path):
     overview = dom[dom.index('id="overview"') :]
     coverage = _region(overview, 'id="ov-cov"', "</div>")
     assert "Summaries are off; recorded turns are available." in coverage
+    assert "The summary worker must be enabled by the operator." in coverage
+    assert "1 life with no indexed entries" in coverage
     assert "ended lives have summaries" not in coverage
     assert "No summary written" in overview
     assert "No indexed entries for this life" in overview
@@ -605,7 +609,7 @@ return JSON.stringify({
   describedby: row.getAttribute("aria-describedby"),
   pvId: pv.id,
   text: pv.textContent,
-  focusable: pv.querySelectorAll("a, button, input, select, textarea, [tabindex]").length,
+  focusable: pv.querySelectorAll('a, button, input, select, textarea, [tabindex]:not([tabindex="-1"])').length,
   visibility: getComputedStyle(pv).visibility,
 });
 """
@@ -774,16 +778,17 @@ def test_citations_are_labelled_by_turn_with_distinct_names(served, page):
             await until(() => start.querySelectorAll("a.cite[data-key]").length);
             await wait(300);
             const st = await import("/static/stream.js");
+            const sm = await import("/static/summary.js");
             const {{ S }} = await import("/static/app.js");
             const names = () => [...start.querySelectorAll("a.cite[data-key]")].map(
               (a) => [a.dataset.key, a.textContent, a.getAttribute("aria-label")]);
             const shown = names();
             S.turnOf.clear();
             S.entryLabels.clear();
-            st.relabelCites(document);
+            sm.relabelCites(document);
             const unknown = names();
             const item = st.ITEM.get(start);
-            await st.labelCitations([[item.life, item.summary]]);
+            await sm.labelCitations([[item.life, item.summary]]);
             return JSON.stringify({{ shown, unknown, fetched: names() }});
             """
         )
@@ -983,3 +988,471 @@ def test_the_browser_client_times_out_rather_than_hanging(tmp_path):
             browser.call("Runtime.evaluate", never, driven._session, timeout=2)
     finally:
         browser.close()
+
+
+# Fix round 2: the Task 9 review's findings.
+
+
+def _evidence_history(root: Path) -> HostRuntime:
+    """One life whose calls carry a 40-line source, a long one-line argument, a 20-line
+    result and a 3,000-character result written outside the Basic Multilingual Plane."""
+    rec = fixtures._Recorder(parse_epoch(fixtures.FIXTURE_BASE))
+    rec.begin_life()
+    source = "".join(f"line {n}: text\n" for n in range(1, 41))
+    listing = "".join(f"file{n}.txt\n" for n in range(1, 21))
+    rec.turn_entry("Write the source.", "", [("write_file", {"content": source}, listing)])
+    rec.turn_entry("Count the words.", "", [("count_words", {"text": "word " * 600}, "600")])
+    rec.turn_entry("Read it back.", "", [("read_file", {}, "\U0001d465" * 3000)])
+    rec.turn_entry("Done.", "", [("list_dir", {"path": "."}, fixtures.LISTING)])
+    rec.end_life("Wrote the source.")
+    return _indexed(root, rec)
+
+
+def _turn_keys(server) -> list[str]:
+    items = get(server, "/api/stream?host=1&start=1&limit=100")["items"]
+    return [item["key"] for item in items if item["type"] == "turn"]
+
+
+def _open(browser, server, query: str):
+    return _Page(browser, f"http://127.0.0.1:{server.server_address[1]}/history?host=1{query}")
+
+
+FAIL_FETCH = """
+if (!window.__fetch) window.__fetch = window.fetch;
+window.__failing = ROUTE;
+window.fetch = (url, opts) => window.__failing && String(url).includes(window.__failing)
+  ? Promise.reject(new TypeError("offline")) : window.__fetch(url, opts);
+"""
+
+
+def _failing(route: str) -> str:
+    return FAIL_FETCH.replace("ROUTE", json.dumps(route))
+
+
+def test_summary_rendering_is_shared():
+    """Start blocks and Overview cards render summaries through one module."""
+    for name in ("stream.js", "overview.js"):
+        script = _read(name)
+        assert re.search(r'import \{[^}]*\brenderSummary\b[^}]*\} from "\./summary\.js"', script)
+        assert "function renderAiSummary" not in script
+        assert '"Summary details"' not in script
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_closing_the_inspector_in_overview_keeps_focus_on_the_page(served, page):
+    _, server = served
+    driven, key = page
+    life2 = _lives(server)[1]["identity"]
+    driven.run(FOCUS_ROW.replace("KEY", key))
+    driven.press("Enter")
+    driven.run(
+        """
+        const insp = document.getElementById("insp");
+        await until(() => !insp.hidden && insp.textContent.includes("Changed line"));
+        document.getElementById("tab-ov").click();
+        await until(() => document.querySelector(".ov-life"));
+        await wait(300);
+        document.getElementById("insp-title").focus();
+        return 1;
+        """
+    )
+    driven.press("Escape")
+    report = json.loads(
+        driven.run(
+            f"""
+            await until(() => document.getElementById("insp").hidden);
+            const a = document.activeElement;
+            const card = document.querySelector('.ov-life[data-life={json.dumps(life2)}] h3');
+            return JSON.stringify({{ tag: a.tagName, card: a === card }});
+            """
+        )
+    )
+    assert report == {"tag": "H3", "card": True}
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_closing_returns_focus_to_the_open_pins_remounted_opener(page):
+    driven, key = page
+    driven.run(FOCUS_ROW.replace("KEY", key))
+    driven.press("Enter")
+    report = json.loads(
+        driven.run(
+            f"""
+            const insp = document.getElementById("insp");
+            await until(() => !insp.hidden && insp.textContent.includes("Changed line"));
+            document.querySelector('.arow[data-call="{key}:call:2"]').click();
+            await until(() => document.getElementById("insp-title").textContent.includes("validate"));
+            const old = document.querySelector('.arow[data-call="{key}:call:2"]');
+            const again = old.cloneNode(true);
+            old.replaceWith(again);
+            document.getElementById("insp-close").click();
+            await until(() => insp.hidden);
+            const a = document.activeElement;
+            return JSON.stringify({{ call: a.dataset.call || null, same: a === again }});
+            """
+        )
+    )
+    assert report == {"call": f"{key}:call:2", "same": True}
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_headless_summary_details_show_sources_covered_and_cited(served, tmp_path):
+    _, server = served
+    port = server.server_address[1]
+    dom = _dump_dom(f"http://127.0.0.1:{port}/history?host=1&view=overview", tmp_path)
+    overview = dom[dom.index('id="overview"') :]
+    for text in ("Sources covered", "indexed entries", "Action ledger", "Cited in this summary"):
+        assert text in overview, text
+    turns = _dump_dom(f"http://127.0.0.1:{port}/history?host=1", tmp_path)
+    start = _region(turns, 'class="lifestart"', 'class="tb"')
+    assert "Summary details" in start
+    assert "Sources covered" in start
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_navigator_rows_show_no_pin_hint(page):
+    driven, _ = page
+    report = json.loads(
+        driven.run(
+            """
+            const pv = document.getElementById("pv");
+            const texts = {};
+            for (const [name, selector] of [
+              ["life", '.lifeitem[data-life="first"]'],
+              ["attempt", '.tr[data-kind="attempt"]'],
+              ["subcall", '.tr[data-kind="subcall"]'],
+              ["turn", '.tr[data-kind="turn"]'],
+            ]) {
+              const row = await until(() => document.querySelector(selector));
+              row.focus();
+              await until(() => !pv.hidden && !pv.textContent.includes("Loading preview"));
+              await wait(150);
+              texts[name] = pv.textContent;
+            }
+            return JSON.stringify(texts);
+            """
+        )
+    )
+    assert set(report) == {"life", "attempt", "subcall", "turn"}
+    for name, text in report.items():
+        assert text, name
+        assert "Click or press Enter to pin" not in text, (name, text)
+    assert "AI" in report["life"]
+    assert "Attempt" in report["attempt"]
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_a_preview_shows_its_bounded_text_in_full(tmp_path):
+    runtime = _evidence_history(tmp_path / "evidence")
+    with serving({1: runtime}, worker_enabled=False) as server:
+        source, words = _turn_keys(server)[:2]
+        browser = _Browser(tmp_path)
+        try:
+            driven = _open(browser, server, f"&entry={source}")
+            report = json.loads(
+                driven.run(
+                    f"""
+                    const pv = document.getElementById("pv");
+                    const look = async (call) => {{
+                      const row = await until(() => document.querySelector(`.arow[data-call="${{call}}"]`));
+                      row.focus();
+                      await until(() => !pv.hidden && pv.textContent.includes("Click or press Enter"));
+                      await wait(150);
+                      const cut = [...pv.querySelectorAll("pre")].some((p) => p.scrollHeight > p.clientHeight + 1
+                        || p.scrollWidth > p.clientWidth + 1);
+                      return {{ text: pv.textContent, cut }};
+                    }};
+                    const src = await look("{source}:call:1");
+                    const one = await look("{words}:call:1");
+                    return JSON.stringify({{ src, one }});
+                    """
+                )
+            )
+        finally:
+            browser.close()
+    assert report["src"]["cut"] is False
+    assert "showing 12 of 40 lines" in report["src"]["text"]
+    assert "showing 8 of 20 lines" in report["src"]["text"]
+    assert "line 12: text" in report["src"]["text"]
+    assert report["one"]["cut"] is False
+    assert "showing the first 1,199 characters" in report["one"]["text"]
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_the_accomplishment_line_is_the_last_paragraphs_first_sentence(page):
+    driven, _ = page
+    report = json.loads(
+        driven.run(
+            """
+            await until(() => document.querySelector("#tree .lifeitem"));
+            const sm = await import("/static/summary.js");
+            const view = (paragraphs) => ({
+              status: "available", coverage: "all", freshness: "current", activity: "idle",
+              version: { id: "v1", template: "life-accomplishment/1", written_at: 20,
+                         life_ended_at: 10, model: "m", paragraphs, ledger: null, manifest: [] },
+            });
+            const s = (text) => ({ text, cites: [] });
+            const acc = (paragraphs) => [...sm.renderAiSummary(view(paragraphs), null)
+              .querySelectorAll(".acc")].map((n) => n.textContent);
+            return JSON.stringify({
+              one: acc([[s("It listed the directory."), s("It ended.")]]),
+              two: acc([[s("It listed the directory.")], [s("It accomplished a listing."), s("It ended.")]]),
+            });
+            """
+        )
+    )
+    assert report == {"one": ["It listed the directory."], "two": ["It accomplished a listing."]}
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_headless_inspector_uses_the_spec_labels(served, tmp_path):
+    host, server = served
+    port = server.server_address[1]
+    changed = None
+    for seq in range(1, 29):
+        details = get(server, f"/api/entry?host=1&key={host.key(seq)}")
+        change = details["tools_change"]
+        if change and change["added"]:
+            changed = (details["key"], change)
+            break
+    assert changed is not None
+    key, change = changed
+    removed = ", ".join(change["removed"]) or "none"
+    dom = _dump_dom(
+        f"http://127.0.0.1:{port}/history?host=1&entry={key}&pin={key}:details", tmp_path
+    )
+    inspector = _region(dom, '<aside class="insp"', "</aside>")
+    assert f"Added: {', '.join(change['added'])} · Removed: {removed}" in inspector
+    raw = _dump_dom(f"http://127.0.0.1:{port}/history?host=1&entry={key}&pin={key}:raw", tmp_path)
+    assert "Download full text" in _region(raw, '<aside class="insp"', "</aside>")
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_a_failed_comparison_read_offers_retry(tmp_path):
+    runtime = _evidence_history(tmp_path / "evidence")
+    with serving({1: runtime}, worker_enabled=False) as server:
+        source = _turn_keys(server)[0]
+        browser = _Browser(tmp_path)
+        try:
+            driven = _open(browser, server, f"&entry={source}")
+            report = json.loads(
+                driven.run(
+                    f"""
+                    const row = await until(() => document.querySelector('.arow[data-call="{source}:call:1"]'));
+                    {_failing("/api/preview")}
+                    row.click();
+                    const insp = document.getElementById("insp");
+                    await until(() => insp.textContent.includes("Couldn't load the comparison"));
+                    const failed = insp.querySelector(".iedit").textContent;
+                    window.__failing = null;
+                    [...insp.querySelectorAll(".iedit button")].find((b) => b.textContent === "Retry").click();
+                    await until(() => insp.textContent.includes("No earlier recorded write"));
+                    return JSON.stringify({{ failed, after: insp.querySelector(".iedit").textContent }});
+                    """
+                )
+            )
+        finally:
+            browser.close()
+    assert "Couldn't load the comparison" in report["failed"]
+    assert "Retry" in report["failed"]
+    assert "No earlier recorded write" in report["after"]
+    assert "Couldn't load" not in report["after"]
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_back_is_named_from_the_pin_not_its_render(page):
+    driven, key = page
+    label = driven.run(
+        f"""
+        const row = await until(() => document.querySelector('.arow[data-call="{key}:call:1"]'));
+        await wait(300);
+        {_failing("/api/entry")}
+        row.click();
+        const insp = document.getElementById("insp");
+        await until(() => insp.textContent.includes("Couldn't load this record"));
+        window.__failing = null;
+        document.querySelector('.arow[data-call="{key}:call:2"]').click();
+        await until(() => insp.textContent.includes("agent.py: no syntax errors"));
+        return [...insp.querySelectorAll("button")].map((b) => b.textContent).find((t) => t.startsWith("Back"));
+        """
+    )
+    assert label == "Back to write_file"
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_copy_never_writes_into_a_closed_inspector(page):
+    driven, key = page
+    status = driven.run(
+        f"""
+        const row = await until(() => document.querySelector('.arow[data-call="{key}:call:1"]'));
+        row.click();
+        const insp = document.getElementById("insp");
+        await until(() => insp.textContent.includes("Changed line"));
+        if (!window.__fetch) window.__fetch = window.fetch;
+        window.fetch = (url, opts) => String(url).includes("/api/field")
+          ? new Promise((resolve) => setTimeout(() => resolve(window.__fetch(url, opts)), 600))
+          : window.__fetch(url, opts);
+        [...insp.querySelectorAll("button")].find((b) => b.textContent === "Copy full text").click();
+        document.getElementById("insp-close").click();
+        await wait(1500);
+        return document.getElementById("insp-status").textContent;
+        """
+    )
+    assert status == ""
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_headless_full_text_is_offered_by_code_points(tmp_path):
+    runtime = _evidence_history(tmp_path / "evidence")
+    with serving({1: runtime}, worker_enabled=False) as server:
+        after = _turn_keys(server)[3]
+        messages = get(server, f"/api/entry?host=1&key={after}")["input"]["messages"]
+        (long,) = [m for m in messages if m["chars"] == 3000]
+        assert len(long["text"]) == 2000
+        port = server.server_address[1]
+        dom = _dump_dom(
+            f"http://127.0.0.1:{port}/history?host=1&entry={after}&pin={after}:input", tmp_path
+        )
+    assert "Full text · 3,000 characters" in _region(dom, '<aside class="insp"', "</aside>")
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_citation_labelling_retries_after_a_failed_read(served, page):
+    _, server = served
+    driven, _ = page
+    life2 = _lives(server)[1]["identity"]
+    report = json.loads(
+        driven.run(
+            f"""
+            const start = await until(
+              () => document.querySelector('.lifestart[data-life={json.dumps(life2)}]'));
+            await until(() => start.querySelector("a.cite[data-key]"));
+            await wait(300);
+            const st = await import("/static/stream.js");
+            const sm = await import("/static/summary.js");
+            const {{ S }} = await import("/static/app.js");
+            const labels = () => [...start.querySelectorAll(".prose a.cite[data-key]")].map((a) => a.textContent);
+            S.turnOf.clear();
+            S.entryLabels.clear();
+            sm.relabelCites(document);
+            const item = st.ITEM.get(start);
+            {_failing("/api/turns")}
+            await sm.labelCitations([[item.life, item.summary]]);
+            const failed = labels();
+            window.__failing = null;
+            await sm.labelCitations([[item.life, item.summary]]);
+            return JSON.stringify({{ failed, retried: labels() }});
+            """
+        )
+    )
+    assert report["failed"] and all(text == "Entry" for text in report["failed"])
+    assert all(re.fullmatch(r"T\d+", text) for text in report["retried"]), report
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_citation_labels_page_beyond_two_hundred_rows(tmp_path):
+    """A citation of the 207th navigator row of its life is labelled from the second page
+    of that life's rows. Nothing else on the page teaches its turn."""
+    rec = fixtures._Recorder(parse_epoch(fixtures.FIXTURE_BASE))
+    rec.begin_life()
+    rec.turn_entry("List the directory.", "", [("list_dir", {"path": "."}, fixtures.LISTING)])
+    for _ in range(205):
+        rec.single("core", fixtures._count_prompt("one two"), "2")
+    rec.turn_entry("List it again.", "", [("list_dir", {"path": "."}, fixtures.LISTING)])
+    rec.end_life("Listed the directory twice.")
+    runtime = _indexed(tmp_path / "rows", rec)
+    with serving({1: runtime}, worker_enabled=False) as server:
+        first = get(server, "/api/turns?host=1&life=first&limit=200")
+        assert first["has_later"]
+        later = get(server, f"/api/turns?host=1&life=first&after={first['rows'][-1]['seq']}")
+        (row,) = [r for r in later["rows"] if r["turn"] == 2]
+        browser = _Browser(tmp_path)
+        try:
+            driven = _open(browser, server, "")
+            label = driven.run(
+                f"""
+                await until(() => document.querySelector("#tree .lifeitem"));
+                await wait(300);
+                const sm = await import("/static/summary.js");
+                const {{ S }} = await import("/static/app.js");
+                S.turnOf.clear();
+                S.entryLabels.clear();
+                const cite = {{ type: "entry", key: "{row["key"]}" }};
+                const view = {{ version: {{ paragraphs: [[{{ text: "It listed.", cites: [cite] }}]], manifest: [] }} }};
+                await sm.labelCitations([[S.lives.get("first"), view]]);
+                return sm.citeLabel(cite.key);
+                """
+            )
+        finally:
+            browser.close()
+    assert label == "T2"
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_locating_an_unloaded_life_keeps_open_disclosures_and_cards(served, page):
+    _, server = served
+    driven, _ = page
+    last = _lives(server)[4]["identity"]
+    report = json.loads(
+        driven.run(
+            f"""
+            await until(() => document.querySelector("#tree .lifeitem"));
+            document.getElementById("tab-ov").click();
+            await until(() => document.querySelectorAll(".ov-life").length === 5);
+            const ov = await import("/static/overview.js");
+            const {{ S }} = await import("/static/app.js");
+            const card = (identity) => document.querySelector(`.ov-life[data-life="${{CSS.escape(identity)}}"]`);
+            const unload = () => {{
+              S.ov.rows = S.ov.rows.slice(0, 4);
+              card({json.dumps(last)}).remove();
+            }};
+            card("first").querySelector("details.sumdetails").open = true;
+            unload();
+            await ov.locate({json.dumps(last)}, {{ focus: false }});
+            const kept = card("first").querySelector("details.sumdetails").open;
+            const loaded = !!card({json.dumps(last)});
+            unload();
+            {_failing("/api/lives")}
+            await ov.locate({json.dumps(last)}, {{ focus: false }});
+            const jump = document.getElementById("ov-jump");
+            return JSON.stringify({{
+              kept, loaded, cards: document.querySelectorAll(".ov-life").length,
+              retry: !jump.hidden && jump.textContent.includes("Retry loading"),
+              stillOpen: card("first").querySelector("details.sumdetails").open,
+            }});
+            """
+        )
+    )
+    assert report == {"kept": True, "loaded": True, "cards": 4, "retry": True, "stillOpen": True}
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_the_turns_tab_adds_no_history_entry(served, page):
+    _, server = served
+    driven, _ = page
+    life4 = _lives(server)[3]["identity"]
+    driven.run(
+        f"""
+        await until(() => document.querySelector("#tree .lifeitem"));
+        document.getElementById("tab-ov").click();
+        await until(() => document.querySelectorAll(".ov-life").length);
+        document.querySelector('.lifeitem[data-life={json.dumps(life4)}]').focus();
+        return 1;
+        """
+    )
+    driven.press("Enter")
+    report = json.loads(
+        driven.run(
+            """
+            await wait(500);
+            const before = history.length;
+            document.getElementById("tab-turns").click();
+            await until(() => document.getElementById("crumb").textContent.includes("Life 4"));
+            await wait(300);
+            return JSON.stringify({ before, after: history.length,
+              crumb: document.getElementById("crumb").textContent });
+            """
+        )
+    )
+    assert report["after"] == report["before"]
+    assert "Life 4" in report["crumb"]

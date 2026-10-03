@@ -20,7 +20,8 @@ const RESULT_STATES = {
 };
 
 const pv = $("pv");
-const inner = el("div", "pv-in"); // clips long content; the bridge on #pv stays unclipped
+const inner = el("div", "pv-in"); // scrolls when the viewport is short; the bridge on #pv stays
+inner.tabIndex = -1; // a scrolling box is never a Tab stop: the preview holds no controls
 pv.append(inner);
 let opener = null; // the trigger whose preview is open
 let hoverTarget = null; // the trigger under the pointer
@@ -296,17 +297,25 @@ function label(strong, rest) {
   return node;
 }
 
+/* What the preview shows of a bounded text: some of its lines, or, when one long line
+   was cut at the character bound (the server marks the cut with …), its first characters. */
 function showing(part) {
-  return part && part.lines_shown < part.lines_total
-    ? `showing ${count(part.lines_shown)} of ${plural(part.lines_total, "line", "lines")}`
-    : null;
+  if (!part || part.text == null) return null;
+  if (part.lines_shown < part.lines_total) {
+    return `showing ${count(part.lines_shown)} of ${plural(part.lines_total, "line", "lines")}`;
+  }
+  if (part.text.endsWith("…")) return `showing the first ${plural([...part.text].length - 1, "character", "characters")}`;
+  return null;
 }
 
 function text(value, cls) {
   return el("pre", cls || null, value);
 }
 
-function hint(parts) {
+/* Only rows whose activation pins show the hint; navigator rows bring their entry to the
+   reading line instead. */
+function hint(parts, src) {
+  if (src && tree.contains(src)) return;
   parts.push(el("div", "hint", HINT));
 }
 
@@ -408,7 +417,7 @@ function callParts(what, res) {
   } else {
     parts.push(label("Result", RESULT_STATES[result.state] || RESULT_STATES.none));
   }
-  hint(parts);
+  hint(parts, null);
   return parts;
 }
 
@@ -442,7 +451,7 @@ function attemptParts(src, res) {
     parts.push(label("Reasoning", showing(res.reasoning)));
     parts.push(text(res.reasoning.text));
   }
-  hint(parts);
+  hint(parts, src);
   return parts;
 }
 
@@ -492,7 +501,7 @@ function entryParts(src, res) {
     parts.push(label(null, res.outcome));
   }
   if (res.error) parts.push(text(res.error));
-  hint(parts);
+  hint(parts, src);
   return parts;
 }
 

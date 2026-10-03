@@ -253,12 +253,13 @@ details.ledger li { overflow-wrap: anywhere; }
 /* preview: text only, positioned beside or below its trigger; ::before bridges the gap */
 .pv { position: fixed; z-index: 50; width: min(560px, 90vw); background: #0f1418; border: 1px solid var(--rule-2); border-radius: 10px; box-shadow: 0 12px 40px rgba(0,0,0,.55); font-size: 13px; }
 .pv.away { visibility: hidden; }
-.pv-in { padding: 12px 14px; display: grid; gap: 8px; overflow: hidden; }
+/* The server bounds what a preview holds; all of it is shown, scrolling only when the
+   viewport is shorter than the preview. */
+.pv-in { padding: 12px 14px; display: grid; gap: 8px; overflow: auto; overscroll-behavior: contain; }
 .pv .ph { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .pv .ph b { font-family: var(--mono); color: var(--act); }
 .pv .ph b.plain { font-family: var(--sans); color: var(--paper); }
-.pv pre { margin: 0; padding: 8px 10px; background: var(--ink-0); border: 1px solid var(--rule); border-radius: 6px; font: 15px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; overflow: hidden; max-height: calc(12 * 1.5em + 18px); }
-.pv pre.res { max-height: calc(8 * 1.5em + 18px); }
+.pv pre { margin: 0; padding: 8px 10px; background: var(--ink-0); border: 1px solid var(--rule); border-radius: 6px; font: 15px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .pv .lbl { color: var(--paper-dim); }
 .pv .lbl strong { color: var(--paper); }
 .pv .lbl strong.fault, .pv .lbl.fault { color: var(--fault); }
@@ -326,7 +327,7 @@ details.ledger li { overflow-wrap: anywhere; }
 .ov-life .curtag { font-size: 12px; font-weight: 700; color: var(--world); }
 .ov-life.cur .ai { box-shadow: inset 4px 0 0 var(--world); }
 .ov-life.cur > .sumstate { border-left: 3px solid var(--world); padding-left: 10px; }
-.ov-metaline { font-size: 12px; color: var(--paper-dim); margin: -2px 0 8px; }
+.ai-meta { font-size: 12px; color: var(--paper-dim); margin: -2px 0 8px; }
 .ov-actions { margin-top: 10px; }
 details.sumdetails { margin-top: 10px; font-size: 13px; color: var(--paper-dim); }
 details.sumdetails > summary { cursor: pointer; color: var(--paper); }
