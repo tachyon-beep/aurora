@@ -1,5 +1,7 @@
 import re
 
+import compose_text
+
 
 def _read(path):
     with open(path, "r", encoding="utf-8") as f:
@@ -15,14 +17,16 @@ def test_compose_defines_stage_service_and_telemetry_volume():
     assert "STAGE_CONSOLE_TOKEN" in text
     assert "aurora-stage" in text
     assert "cloudflared" in text
-    stage_block = text.split("stage:")[1].split("cloudflared:")[0]
+    stage_block = text.split("\n  stage:\n")[1].split("\n  cloudflared:\n")[0]
     assert "state:/state" not in stage_block
+    console_block = text.split("\n  stage_console:\n")[1].split("\nnetworks:\n")[0]
+    assert "state:/state" not in console_block
 
 
 def test_stage_and_cloudflared_are_isolated_from_egress():
     text = _read("docker-compose.yml")
     stage_block = text.split("\n  stage:\n")[1].split("\n  cloudflared:\n")[0]
-    cloudflared_block = text.split("\n  cloudflared:\n")[1].split("\nnetworks:\n")[0]
+    cloudflared_block = text.split("\n  cloudflared:\n")[1].split("\n  stage_console:\n")[0]
     assert "networks: [stream]" in stage_block
     assert "egress" not in stage_block
     assert "networks: [stream]" in cloudflared_block
@@ -243,3 +247,147 @@ def test_the_agent_image_precreates_the_socket_mountpoints():
     for path in ("/llm/sock", "/llm/console"):
         assert path in text
         assert path in chown_line
+
+
+# ---------- the console is its own service, off the tunnel network ----------
+#
+# The stage serves the public stream page and shares the stream network with
+# cloudflared. The token-gated console runs as stage_console on a network of
+# its own, so "never exposed through the tunnel" holds by topology rather than
+# by a dashboard setting. These read docker-compose.yml's own text, so they
+# hold where Docker is not installed.
+
+
+def _services():
+    return compose_text.services(_read("docker-compose.yml"))
+
+
+def _tunnel_neighbours(services):
+    """Every other service that shares a network with cloudflared."""
+    tunnel = set(services["cloudflared"].get("networks") or [])
+    return {
+        name: body
+        for name, body in services.items()
+        if name != "cloudflared" and tunnel & set(body.get("networks") or [])
+    }
+
+
+def test_the_compose_reader_sees_every_service_and_network():
+    # The checks below loop over what the reader returns; an empty result
+    # would let every one of them pass without reading anything.
+    services = _services()
+    for name in ("recorder", "agent", "viewer", "stage", "cloudflared", "stage_console"):
+        assert name in services
+    assert services["stage"]["networks"] == ["stream"]
+    assert "console" in compose_text.networks(_read("docker-compose.yml"))
+
+
+def test_no_service_on_the_tunnel_network_serves_the_console():
+    services = _services()
+    neighbours = _tunnel_neighbours(services)
+    assert "stage" in neighbours, "the stream page no longer shares a network with the tunnel"
+    for name, body in {**neighbours, "cloudflared": services["cloudflared"]}.items():
+        published = [compose_text.container_port(p) for p in body.get("ports") or []]
+        assert "8092" not in published, f"{name} publishes the console port"
+        environment = body.get("environment") or {}
+        assert "STAGE_CONSOLE_TOKEN" not in environment, f"{name} holds the console token"
+        if body.get("image") == "aurora-stage":
+            assert environment.get("STAGE_ROLE") == "stream", f"{name} serves the console"
+
+
+def test_the_stage_serves_the_stream_page_alone():
+    stage = _services()["stage"]
+    assert stage["environment"]["STAGE_ROLE"] == "stream"
+    assert "STAGE_CONSOLE_TOKEN" not in stage["environment"]
+    assert stage["ports"] == ["127.0.0.1:${STAGE_STREAM_PORT:-8091}:8091"]
+    assert stage["networks"] == ["stream"]
+
+
+def test_the_stage_console_is_the_sole_occupant_of_a_network_of_its_own():
+    services = _services()
+    console = services["stage_console"]
+    assert console["networks"] == ["console"]
+    occupants = [
+        name for name, body in services.items() if "console" in (body.get("networks") or [])
+    ]
+    assert occupants == ["stage_console"]
+    assert services["cloudflared"]["networks"] == ["stream"]
+    assert "network_mode" not in console
+
+
+def test_the_stage_console_serves_the_console_on_loopback_from_the_stage_image():
+    console = _services()["stage_console"]
+    assert console["image"] == "aurora-stage"
+    assert "build" not in console
+    assert console["environment"]["STAGE_ROLE"] == "console"
+    assert console["ports"] == ["127.0.0.1:${STAGE_CONSOLE_PORT:-8092}:8092"]
+    # The recreated stage releases host port 8092 before the console binds it.
+    assert console["depends_on"] == ["stage"]
+
+
+def test_the_stage_console_holds_only_the_console_token():
+    environment = _services()["stage_console"]["environment"]
+    assert set(environment) == {
+        "STAGE_ROLE",
+        "TRANSCRIPT_DIR",
+        "DIODE_DIR",
+        "TELEMETRY_DIR",
+        "STAGE_CONSOLE_TOKEN",
+    }
+    assert environment["STAGE_CONSOLE_TOKEN"] == "${STAGE_CONSOLE_TOKEN:-}"
+
+
+def test_the_stage_console_mounts_nothing_writable():
+    mounts = compose_text.mount_flags(_services()["stage_console"])
+    assert sorted(mounts) == [
+        ("diode", "/diode", True),
+        ("telemetry", "/telemetry", True),
+        ("transcripts", "/transcripts", True),
+    ]
+
+
+def test_the_stage_console_is_hardened_like_the_stage():
+    services = _services()
+    for key in (
+        "read_only",
+        "tmpfs",
+        "cap_drop",
+        "security_opt",
+        "pids_limit",
+        "mem_limit",
+        "restart",
+    ):
+        assert services["stage_console"].get(key) == services["stage"].get(key), key
+    assert services["stage_console"]["read_only"] == "true"
+
+
+def test_cloudflared_carries_the_hardening_keys():
+    cloudflared = _services()["cloudflared"]
+    assert cloudflared["image"] == "${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}"
+    assert cloudflared["read_only"] == "true"
+    assert cloudflared["cap_drop"] == ["ALL"]
+    assert cloudflared["security_opt"] == ["no-new-privileges:true"]
+    assert cloudflared["pids_limit"] == "64"
+    assert cloudflared["mem_limit"] == "256m"
+    assert cloudflared["tmpfs"] == ["/tmp"]
+    assert cloudflared["networks"] == ["stream"]
+
+
+def test_env_example_asks_for_a_digest_pinned_cloudflared_image():
+    text = _read(".env.example")
+    lines = text.splitlines()
+    assert "#CLOUDFLARED_IMAGE=" in lines, "the setting is not offered commented out"
+    paragraph = text.split("#CLOUDFLARED_IMAGE=", 1)[0].rsplit("\n\n", 1)[-1]
+    assert "digest-pinned" in paragraph
+
+
+def test_the_viewer_is_the_sole_service_left_to_the_default_network():
+    # A service with neither networks nor network_mode joins the compose
+    # default network, which the viewer must occupy alone.
+    services = _services()
+    on_default = [
+        name
+        for name, body in services.items()
+        if not body.get("networks") and not body.get("network_mode")
+    ]
+    assert on_default == ["viewer"]

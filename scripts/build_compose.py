@@ -3,8 +3,8 @@
 docker-compose.yml describes host 1 and is never modified. At AURORA_HOSTS=1
 this writes an override with no services in it, so `docker compose config` is
 the single-host configuration the repository has always produced. Every further
-host is additive: its own recorder, stage, viewer and volumes, plus the mounts
-and variables its agent needs inside the one agent container.
+host is additive: its own recorder, stage, stage console, viewer and volumes,
+plus the mounts and variables its agent needs inside the one agent container.
 
 The generated file carries interpolation placeholders and never a value. Each
 per-host setting falls back to the global of the same name, so an operator who
@@ -26,7 +26,7 @@ DEFAULT_DEST = REPO_ROOT / "docker-compose.override.yml"
 
 HOSTS_KEY = "AURORA_HOSTS"
 
-# Resource hygiene rather than a boundary: each further host costs three
+# Resource hygiene rather than a boundary: each further host costs four
 # containers and a share of one agent container's cpu and memory, and the port
 # offsets below would reach the next block of host ports beyond this.
 MAX_HOSTS = 8
@@ -39,6 +39,9 @@ HEADER = (
 
 def ports(n: int) -> tuple[int, int, int]:
     """The viewer, stage stream and stage console host ports for host n.
+
+    The stream port is published by stage_n and the console port by
+    stage_console_n.
 
     Host 1 keeps the ports it has today; each further host is offset by ten, so
     a host's three ports stay adjacent and no two hosts collide.
@@ -141,15 +144,20 @@ def _viewer(n: int) -> str:
 
 
 def _stage(n: int) -> str:
-    _, stream_port, console_port = ports(n)
+    """One further host's stream page, on the stream network with cloudflared.
+
+    It serves the stream port alone and holds no console token: the console is
+    stage_console_n, which shares no network with the tunnel.
+    """
+    _, stream_port, _ = ports(n)
     return f"""  stage_{n}:
     image: aurora-stage
     environment:
+      STAGE_ROLE: stream
       TRANSCRIPT_DIR: /transcripts
       DIODE_DIR: /diode
       TELEMETRY_DIR: /telemetry
       SENSE_DIR: /sense
-      STAGE_CONSOLE_TOKEN: {fallback(n, "STAGE_CONSOLE_TOKEN")}
       STAGE_SUMMARY_API_KEY: {fallback(n, "STAGE_SUMMARY_API_KEY")}
       STAGE_SUMMARY_BASE_URL: {fallback(n, "STAGE_SUMMARY_BASE_URL")}
       STAGE_SUMMARY_MODEL: {fallback(n, "STAGE_SUMMARY_MODEL")}
@@ -166,8 +174,45 @@ def _stage(n: int) -> str:
       - stage_state_{n}:/stage-state
     ports:
       - "127.0.0.1:{port_var(n, "STAGE_STREAM_PORT", stream_port)}:8091"
-      - "127.0.0.1:{port_var(n, "STAGE_CONSOLE_PORT", console_port)}:8092"
     networks: [stream]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 256m
+    restart: unless-stopped
+"""
+
+
+def _stage_console(n: int) -> str:
+    """One further host's operator console, alone on a network of its own.
+
+    The base stage_console's shape for this host: its own transcripts and
+    telemetry, the shared diode, all read-only, and its host's console port.
+    On the stream network it would be reachable by cloudflared, and on one
+    shared console network every host's console would reach the others, so
+    each gets a network it occupies alone, as each viewer does. It waits on
+    stage_n so that a recreated stage releases the console port first.
+    """
+    _, _, console_port = ports(n)
+    return f"""  stage_console_{n}:
+    image: aurora-stage
+    depends_on: [stage_{n}]
+    environment:
+      STAGE_ROLE: console
+      TRANSCRIPT_DIR: /transcripts
+      DIODE_DIR: /diode
+      TELEMETRY_DIR: /telemetry
+      STAGE_CONSOLE_TOKEN: {fallback(n, "STAGE_CONSOLE_TOKEN")}
+    volumes:
+      - transcripts_{n}:/transcripts:ro
+      - diode:/diode:ro
+      - telemetry_{n}:/telemetry:ro
+    ports:
+      - "127.0.0.1:{port_var(n, "STAGE_CONSOLE_PORT", console_port)}:8092"
+    networks: [console_{n}]
     read_only: true
     tmpfs:
       - /tmp
@@ -196,8 +241,11 @@ def _volumes(count: int) -> str:
 
 
 def _networks(count: int) -> str:
-    """One network per further host's viewer, so each stays alone on its own."""
-    body = "".join(f"  viewer_{n}: {{}}\n" for n in range(2, count + 1))
+    """One network per further host's viewer and one per its console.
+
+    Each of those services is the sole occupant of its own network.
+    """
+    body = "".join(f"  viewer_{n}: {{}}\n  console_{n}: {{}}\n" for n in range(2, count + 1))
     return f"networks:\n{body}"
 
 
@@ -276,7 +324,9 @@ def build_text(count: int) -> str:
     if count <= 1:
         return HEADER + "services: {}\n"
     services = _agent(count) + _recorder_build(count)
-    services += "".join(_recorder(n) + _viewer(n) + _stage(n) for n in range(2, count + 1))
+    services += "".join(
+        _recorder(n) + _viewer(n) + _stage(n) + _stage_console(n) for n in range(2, count + 1)
+    )
     return HEADER + "services:\n" + services + _networks(count) + _volumes(count)
 
 

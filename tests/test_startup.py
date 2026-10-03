@@ -4,7 +4,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-SERVICES = ("recorder", "agent", "diode", "sense", "viewer", "stage", "cloudflared")
+SERVICES = (
+    "recorder",
+    "agent",
+    "diode",
+    "sense",
+    "viewer",
+    "stage",
+    "cloudflared",
+    "stage_console",
+)
 
 
 def _read(path: str) -> str:
@@ -137,8 +146,9 @@ def test_the_image_precreates_the_pump_mountpoint() -> None:
 
 def test_the_pump_volume_is_mounted_into_the_agent_alone() -> None:
     assert "- pump:/pump\n" in _service_block("agent")
-    for name in ("recorder", "diode", "sense", "viewer", "stage", "cloudflared"):
-        assert "pump:/pump" not in _service_block(name)
+    for name in SERVICES:
+        if name != "agent":
+            assert "pump:/pump" not in _service_block(name)
     assert "  pump: {}" in _read("docker-compose.yml")
 
 

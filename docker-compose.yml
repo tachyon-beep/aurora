@@ -279,11 +279,13 @@ services:
       dockerfile: Dockerfile.stage
     image: aurora-stage
     environment:
+      # The stream page alone. The operator console runs as stage_console, on
+      # a network of its own, so nothing on the stream network serves it.
+      STAGE_ROLE: stream
       TRANSCRIPT_DIR: /transcripts
       DIODE_DIR: /diode
       TELEMETRY_DIR: /telemetry
       SENSE_DIR: /sense
-      STAGE_CONSOLE_TOKEN: ${STAGE_CONSOLE_TOKEN:-}
       # Optional narrative recap. Empty disables the feature; the key is the
       # stage's own and is never the recorder's upstream credential.
       STAGE_SUMMARY_API_KEY: ${STAGE_SUMMARY_API_KEY:-}
@@ -308,7 +310,6 @@ services:
       - stage_state:/stage-state
     ports:
       - "127.0.0.1:${STAGE_STREAM_PORT:-8091}:8091"
-      - "127.0.0.1:${STAGE_CONSOLE_PORT:-8092}:8092"
     networks: [stream]
     read_only: true
     tmpfs:
@@ -320,15 +321,55 @@ services:
     restart: unless-stopped
 
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    # Set CLOUDFLARED_IMAGE to a digest-pinned reference in .env; the default
+    # tag moves with every upstream release.
+    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
     profiles: ["stream"]
     command: tunnel --no-autoupdate run --token ${TUNNEL_TOKEN:-}
     networks: [stream]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 256m
+    restart: unless-stopped
+
+  stage_console:
+    # The token-gated operator console, run from the image the stage service
+    # builds. It is the sole occupant of the console network, which cloudflared
+    # never joins, so the tunnel has no route to it. It reads transcripts,
+    # telemetry and the diode only, all read-only, and holds no summary key.
+    image: aurora-stage
+    # The recreated stage releases host port 8092 before this binds it.
+    depends_on: [stage]
+    environment:
+      STAGE_ROLE: console
+      TRANSCRIPT_DIR: /transcripts
+      DIODE_DIR: /diode
+      TELEMETRY_DIR: /telemetry
+      STAGE_CONSOLE_TOKEN: ${STAGE_CONSOLE_TOKEN:-}
+    volumes:
+      - transcripts:/transcripts:ro
+      - diode:/diode:ro
+      - telemetry:/telemetry:ro
+    ports:
+      - "127.0.0.1:${STAGE_CONSOLE_PORT:-8092}:8092"
+    networks: [console]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 256m
     restart: unless-stopped
 
 networks:
   egress: {}
   stream: {}
+  console: {}
   sense_egress: {}
   video_egress: {}
 
