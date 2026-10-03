@@ -236,7 +236,10 @@ export function navWidth() {
 }
 
 /* The one window rule: the navigator collapses to its strip when the viewport cannot
-   hold the navigator's minimum, a 680 px stream and the open inspector. */
+   hold the navigator's minimum, a 680 px stream and the open inspector. Then the header
+   fit: when the global row, the reader header and the turn header together take more
+   than a quarter of the viewport height, the turn header stops sticking; when the global
+   row and the reader header alone still do, the reader header is released too. */
 export function fitLayout() {
   preserveAnchor(() => {
     const inspecting = !$("insp").hidden;
@@ -247,15 +250,76 @@ export function fitLayout() {
     // Collapsed, the inspector narrows the stream only while 680 px remain beside it.
     const overlay = collapse && window.innerWidth - NAV_STRIP - INSP_W < STREAM_MIN;
     main.classList.toggle("overlay", overlay);
-    // An overlaid inspector covers the stream, never the reader header's controls.
-    $("insp").style.top = overlay ? `${$("rh").offsetHeight}px` : "";
     if (!collapse) main.classList.remove("navshown");
     $("navstrip").hidden = !collapse;
     $("hidenav").hidden = !(collapse && main.classList.contains("navshown"));
+    // Natural heights: a released header keeps its height while it is scrolled away.
     const header = stream.querySelector(".tb-h");
-    const sticky = $("rh").offsetHeight + (header ? header.offsetHeight : 0);
-    stream.classList.toggle("unstick", sticky > window.innerHeight / 4);
+    const fixed = $("top").offsetHeight + $("rh").offsetHeight;
+    const quarter = window.innerHeight / 4;
+    stream.classList.toggle("unstick", fixed + (header ? header.offsetHeight : 0) > quarter);
+    $("reader").classList.toggle("release", fixed > quarter);
+    setReaderAway($("reader").classList.contains("away"));
   });
+}
+
+/* A released reader header scrolls away with the content while the reader reads down
+   and comes back when they scroll up or focus enters it: strictly unsticky, it would sit
+   above the whole loaded stream and be out of reach while reading. Only the reader's own
+   wheel and keys move it, never the page's own scrolling, and the stream keeps its
+   scroll offset, so the reading position does not change. It stays in the page, so Tab
+   still reaches its controls. */
+export function setReaderAway(away) {
+  const reader = $("reader");
+  const rh = $("rh");
+  const active = document.activeElement;
+  const kept = rh.contains(active) && active.matches(":focus-visible");
+  const on = !!away && reader.classList.contains("release") && !kept;
+  reader.classList.toggle("away", on);
+  rh.style.marginTop = on ? `-${rh.offsetHeight}px` : "";
+  // An overlaid inspector covers the stream, never the reader header's controls.
+  const overlay = main.classList.contains("overlay") && main.classList.contains("inspecting");
+  $("insp").style.top = overlay && !on ? `${rh.offsetHeight}px` : "";
+}
+
+const SCROLL_DOWN = new Set(["PageDown", " ", "ArrowDown", "End"]);
+const SCROLL_UP = new Set(["PageUp", "ArrowUp", "Home"]);
+
+function wireReaderRelease() {
+  const panes = $("reader").querySelector(".panes");
+  const move = (away) => {
+    if (!$("reader").classList.contains("release")) return;
+    if (away === $("reader").classList.contains("away")) return;
+    setReaderAway(away);
+    checkEdges();
+  };
+  panes.addEventListener(
+    "wheel",
+    (event) => {
+      if (event.deltaY) move(event.deltaY > 0);
+    },
+    { passive: true },
+  );
+  panes.addEventListener("keydown", (event) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const target = event.target;
+    if (target.closest && target.closest("button, a, input, select, textarea, summary")) return;
+    if (SCROLL_DOWN.has(event.key) && !event.shiftKey) move(true);
+    else if (SCROLL_UP.has(event.key) || (event.key === " " && event.shiftKey)) move(false);
+  });
+  $("rh").addEventListener("focusin", () => move(false));
+  // Notices and a wrapping crumb change the header space without a window resize.
+  let frame = 0;
+  const refit = () => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      fitLayout();
+    });
+  };
+  const observer = new ResizeObserver(refit);
+  observer.observe($("top"));
+  observer.observe($("rh"));
 }
 
 // ---------------------------------------------------------------- hosts and snapshot
@@ -593,6 +657,7 @@ export function switchHost(n) {
 
 // ---------------------------------------------------------------- controls
 export function wire() {
+  wireReaderRelease();
   $("prev").addEventListener("click", () => stepTurn(-1));
   $("next").addEventListener("click", () => stepTurn(1));
   $("prevlife").addEventListener("click", () => stepLife(-1));

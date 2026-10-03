@@ -538,6 +538,7 @@ const until = async (check) => {
 KEYS = {
     "Enter": {"code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r"},
     "Escape": {"code": "Escape", "windowsVirtualKeyCode": 27},
+    "PageDown": {"code": "PageDown", "windowsVirtualKeyCode": 34},
 }
 
 
@@ -570,6 +571,11 @@ class _Page:
 
     def mouse(self, x: float, y: float):
         params = {"type": "mouseMoved", "x": x, "y": y}
+        self._browser.call("Input.dispatchMouseEvent", params, self._session)
+
+    def wheel(self, x: float, y: float, delta: float):
+        """Turn the mouse wheel over a point: a positive delta reads down."""
+        params = {"type": "mouseWheel", "x": x, "y": y, "deltaX": 0, "deltaY": delta}
         self._browser.call("Input.dispatchMouseEvent", params, self._session)
 
     def resize(self, width: int, height: int):
@@ -2156,3 +2162,125 @@ def test_switching_hosts_restores_each_hosts_workspace(tmp_path):
     assert back["expanded"] == "true"
     assert back["key"] == key
     assert abs(back["top"] - before["top"]) <= 2, (before["top"], back["top"])
+
+
+HEADER_STATE = """
+const reader = document.getElementById("reader").getBoundingClientRect();
+const rh = document.getElementById("rh").getBoundingClientRect();
+const insp = document.getElementById("insp").getBoundingClientRect();
+const stream = document.getElementById("stream");
+return JSON.stringify({
+  release: document.getElementById("reader").classList.contains("release"),
+  away: document.getElementById("reader").classList.contains("away"),
+  unstick: stream.classList.contains("unstick"),
+  shown: Math.round(rh.bottom - reader.top),
+  height: Math.round(rh.height),
+  inspTop: Math.round(insp.top - reader.top),
+  scroll: stream.scrollTop,
+  crumb: document.getElementById("crumb").textContent,
+});
+"""
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_header_space_is_released_at_a_short_viewport(tmp_path):
+    """1920 x 1080 at 200 % zoom is 960 x 540 CSS px. With a notice the global row and
+    the reader header alone exceed a quarter of the height: the turn header stops
+    sticking, and the reader header scrolls away while reading down."""
+    host = Host(tmp_path / "short")
+    host.index()
+    host.summarise()
+    runtime = host.runtime()
+    runtime.status = {"status": "unreachable", "detail": "live: the stage console did not answer"}
+    key = host.key(16)
+    with serving({1: runtime}) as server:
+        port = server.server_address[1]
+        url = f"http://127.0.0.1:{port}/history?host=1&entry={key}&pin={key}:call:1"
+        browser = _Browser(tmp_path)
+        try:
+            driven = _Page(browser, url, 960, 540)
+
+            def state():
+                return json.loads(driven.run(HEADER_STATE))
+
+            driven.run(
+                """
+                await until(() => !document.getElementById("notice").hidden);
+                const insp = document.getElementById("insp");
+                await until(() => !insp.hidden && insp.textContent.includes("Changed line"));
+                await wait(600);
+                return 1;
+                """
+            )
+            start = state()
+            for _ in range(3):
+                driven.wheel(300, 420, 120)
+            driven.run("await wait(500); return 1;")
+            read = state()
+            toggled = json.loads(
+                driven.run(
+                    """
+                    const st = await import("/static/stream.js");
+                    const app = await import("/static/app.js");
+                    const block = () => st.blockAt(st.readingY());
+                    const before = { block: block(), key: app.S.pos.key, scroll: document.getElementById("stream").scrollTop };
+                    app.setReaderAway(false);
+                    await wait(200);
+                    const shown = { block: block(), key: app.S.pos.key, scroll: document.getElementById("stream").scrollTop };
+                    app.setReaderAway(true);
+                    await wait(200);
+                    const away = { block: block(), key: app.S.pos.key, scroll: document.getElementById("stream").scrollTop };
+                    return JSON.stringify({
+                      sameBlock: before.block === shown.block && shown.block === away.block,
+                      sameKey: before.key === shown.key && shown.key === away.key,
+                      sameScroll: before.scroll === shown.scroll && shown.scroll === away.scroll,
+                    });
+                    """
+                )
+            )
+            driven.wheel(300, 420, -120)
+            driven.run("await wait(400); return 1;")
+            up = state()
+            driven.run('document.getElementById("stream").focus(); return 1;')
+            driven.press("PageDown")
+            driven.run("await wait(400); return 1;")
+            again = state()
+            focused = json.loads(
+                driven.run(
+                    """
+                    const copy = document.getElementById("copylink");
+                    copy.focus();
+                    await wait(300);
+                    const r = copy.getBoundingClientRect();
+                    const reader = document.getElementById("reader").getBoundingClientRect();
+                    return JSON.stringify({
+                      focused: document.activeElement === copy,
+                      inView: r.top >= reader.top && r.bottom <= innerHeight,
+                    });
+                    """
+                )
+            )
+            revealed = state()
+            wide = _Page(browser, url, 1920, 1080)
+            wide.run(
+                """
+                await until(() => !document.getElementById("notice").hidden);
+                await until(() => document.querySelector(".tb"));
+                await wait(600);
+                return 1;
+                """
+            )
+            large = json.loads(wide.run(HEADER_STATE))
+        finally:
+            browser.close()
+    assert start["release"] and start["unstick"] and not start["away"]
+    assert start["shown"] == start["height"] and start["inspTop"] == start["height"]
+    assert read["scroll"] > start["scroll"], "the wheel reached the stream"
+    assert read["away"] and read["shown"] <= 0 and read["inspTop"] == 0
+    assert toggled == {"sameBlock": True, "sameKey": True, "sameScroll": True}
+    assert not up["away"] and up["shown"] == up["height"]
+    assert again["away"] and again["scroll"] > up["scroll"]
+    assert focused == {"focused": True, "inView": True}
+    assert not revealed["away"] and revealed["shown"] == revealed["height"]
+    assert revealed["crumb"] == again["crumb"]
+    assert not large["release"] and not large["unstick"] and not large["away"]
