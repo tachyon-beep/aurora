@@ -8,7 +8,9 @@ import {
   focusHeading,
   goTo,
   preserveAnchor,
+  restoreAnchor,
   showHostUnavailable,
+  spy,
 } from "./stream.js";
 import { copyLink, flash, setLoading, stepLife, stepTurn, updateHeader } from "./header.js";
 import {
@@ -109,6 +111,9 @@ export const S = {
   livesByIx: new Map(), // ix -> LifeRow
   ordinals: new Map(), // identity -> ordinal, learned from stream items
   turnOf: new Map(), // entry key -> {ordinal, turn}
+  entryLabels: new Map(), // entry key -> "Sub-call 12:03", for citations outside a turn
+  navSeq: 0, // explicit navigation sequence; an older navigation's answer is dropped
+  anchor: null, // {el, offset}: the reading anchor's offset from the reading line
   totalLives: null,
   tombstones: 0,
   undatable: 0,
@@ -217,12 +222,19 @@ export function pushUrl(url) {
 }
 
 // ---------------------------------------------------------------- layout
+/* The navigator's width as laid out (260 px, or 300 px from 1,600 px); never less than
+   its 220 px minimum. */
+export function navWidth() {
+  const value = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--nav-w"));
+  return Math.max(NAV_MIN, Number.isFinite(value) ? value : NAV_MIN);
+}
+
 /* The one window rule: the navigator collapses to its strip when the viewport cannot
    hold the navigator's minimum, a 680 px stream and the open inspector. */
 export function fitLayout() {
   preserveAnchor(() => {
     const inspecting = !$("insp").hidden;
-    const need = NAV_MIN + STREAM_MIN + (inspecting ? INSP_W : 0);
+    const need = navWidth() + STREAM_MIN + (inspecting ? INSP_W : 0);
     const collapse = window.innerWidth < need;
     main.classList.toggle("navcollapsed", collapse);
     main.classList.toggle("inspecting", inspecting);
@@ -307,10 +319,19 @@ export function renderSnapshot() {
 export function setNotice(key, build) {
   if (build) S.notices.set(key, build);
   else S.notices.delete(key);
+  renderNotices();
+}
+
+/* In Overview the coverage line carries the summaries-off sentence, so the page notice
+   for it is left out there and the sentence is said once. */
+export function renderNotices() {
   const box = $("notice");
   box.replaceChildren();
-  for (const make of S.notices.values()) box.append(make());
-  box.hidden = !S.notices.size;
+  for (const [key, make] of S.notices) {
+    if (key === "summaries" && S.view === "overview") continue;
+    box.append(make());
+  }
+  box.hidden = !box.childNodes.length;
 }
 
 export function noticeLine(parts) {
@@ -452,6 +473,8 @@ export function resetWorkspace() {
   S.livesByIx = new Map();
   S.ordinals = new Map();
   S.turnOf = new Map();
+  S.entryLabels = new Map();
+  S.anchor = null;
   S.totalLives = null;
   S.tombstones = 0;
   S.undatable = 0;
@@ -557,7 +580,7 @@ export function wire() {
     updateFollow();
     const life = S.pos && S.pos.life;
     if (life && !S.nav.rows.some((row) => row.identity === life)) loadLives({ around: life }, "replace");
-    else followMarker(true);
+    else followMarker();
   });
   $("findlife").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -593,10 +616,12 @@ export function wire() {
   });
   let resizeFrame = 0;
   window.addEventListener("resize", () => {
+    restoreAnchor();
+    fitLayout();
     if (resizeFrame) return;
     resizeFrame = requestAnimationFrame(() => {
       resizeFrame = 0;
-      fitLayout();
+      spy();
       checkEdges();
     });
   });

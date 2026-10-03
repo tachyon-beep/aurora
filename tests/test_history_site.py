@@ -11,7 +11,9 @@ import fcntl
 import json
 import os
 import re
+import select
 import subprocess
+import time
 import sys
 from pathlib import Path
 
@@ -280,6 +282,56 @@ def test_headless_overview_with_summaries_off(tmp_path):
     assert "No summary written" in overview
     assert "No indexed entries for this life" in overview
     assert "AI summary" not in overview
+    # Said once: the page notice gives way to the coverage line in Overview.
+    assert dom.count("Summaries are off; recorded turns are available.") == 1
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_headless_missing_life_keeps_one_tree_tab_stop(served, tmp_path):
+    _, server = served
+    port = server.server_address[1]
+    dom = _dump_dom(f"http://127.0.0.1:{port}/history?host=1&life=after:no-such-note.txt", tmp_path)
+    assert "Exact record unavailable" in dom
+    tree = _region(dom, 'id="tree"', 'class="nav-f"')
+    assert "Life 1" in tree
+    assert tree.count('tabindex="0"') == 1
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_headless_malformed_entry_key_is_unavailable(served, tmp_path):
+    _, server = served
+    port = server.server_address[1]
+    dom = _dump_dom(f"http://127.0.0.1:{port}/history?host=1&entry=not-a-key", tmp_path)
+    assert "Exact record unavailable" in dom
+    assert "Couldn't load the history" not in dom
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_headless_step_buttons_explain_their_boundary(served, tmp_path):
+    _, server = served
+    port = server.server_address[1]
+    dom = _dump_dom(f"http://127.0.0.1:{port}/history?host=1", tmp_path)
+    note = _region(dom, 'id="stepnote"', "</span>")
+    assert "No earlier turn is indexed" in note
+    assert "This is the first indexed life" in note
+    for button in ("prev", "prevlife"):
+        tag = re.search(rf'<button[^>]*id="{button}"[^>]*>', dom).group(0)
+        assert "disabled" in tag
+        assert 'aria-describedby="stepnote"' in tag
+    assert 'aria-describedby="stepnote"' not in re.search(
+        r'<button[^>]*id="next"[^>]*>', dom
+    ).group(0)
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_headless_navigator_collapses_when_its_width_and_a_stream_do_not_fit(served, tmp_path):
+    """The navigator is 260 px below 1,600 px: 260 + 680 needs 940 px, not 220 + 680."""
+    _, server = served
+    port = server.server_address[1]
+    narrow = _dump_dom(f"http://127.0.0.1:{port}/history?host=1", tmp_path, "920,900")
+    assert re.search(r'<div class="main[^"]*\bnavcollapsed\b', narrow)
+    wide = _dump_dom(f"http://127.0.0.1:{port}/history?host=1", tmp_path, "960,900")
+    assert not re.search(r'<div class="main[^"]*\bnavcollapsed\b', wide)
 
 
 # A long history, read end to end in a driven browser.
@@ -326,6 +378,12 @@ def _long_history(root: Path) -> HostRuntime:
             if turn % 7 == 3:
                 rec.single("core", fixtures._count_prompt("one two three"), "3")
         rec.end_life(f"Life {life + 1} ended after {LONG_TURNS} turns.")
+    return _indexed(root, rec)
+
+
+def _indexed(root: Path, rec) -> HostRuntime:
+    """A recorder's lines and tombstones written as a host's files, indexed without
+    summaries."""
     transcripts = root / "transcripts"
     transcripts.mkdir(parents=True)
     lines = b"".join(line + b"\n" for line in rec.lines)
@@ -394,14 +452,23 @@ class _Browser:
         self._next = 0
         self._buffer = b""
 
-    def call(self, method: str, params: dict | None = None, session: str | None = None):
+    def call(
+        self, method: str, params: dict | None = None, session: str | None = None, timeout=60.0
+    ):
+        """One protocol command and its reply; a reply that does not come within the
+        timeout fails the test rather than hanging the suite."""
         self._next += 1
         message = {"id": self._next, "method": method, "params": params or {}}
         if session:
             message["sessionId"] = session
         os.write(self._command, json.dumps(message).encode() + b"\0")
+        deadline = time.monotonic() + timeout
         while True:
             while b"\0" not in self._buffer:
+                left = deadline - time.monotonic()
+                ready, _, _ = select.select([self._reply], [], [], max(left, 0))
+                if not ready:
+                    raise TimeoutError(f"no reply to {method} within {timeout} s")
                 chunk = os.read(self._reply, 65536)
                 assert chunk, "Chrome closed its debugging pipe"
                 self._buffer += chunk
@@ -449,6 +516,8 @@ def test_reading_the_whole_stream_keeps_the_mounted_turns_bounded(tmp_path):
 
 # Previews and the inspector, driven by real key events.
 
+# Tests that import the page's modules do so only after the page has rendered, so they
+# share the instances the page's own entry module created.
 UNTIL = """
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const until = async (check) => {
@@ -492,6 +561,15 @@ class _Page:
         )
         assert "exceptionDetails" not in result, result
         return result["result"].get("value")
+
+    def mouse(self, x: float, y: float):
+        params = {"type": "mouseMoved", "x": x, "y": y}
+        self._browser.call("Input.dispatchMouseEvent", params, self._session)
+
+    def resize(self, width: int, height: int):
+        """Change the viewport, which the page sees as a window resize."""
+        params = {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False}
+        self._browser.call("Emulation.setDeviceMetricsOverride", params, self._session)
 
     def press(self, key: str):
         spec = KEYS[key]
@@ -615,3 +693,293 @@ def test_inspector_returns_focus_to_its_opener(page):
     assert closed["hidden"] is True
     assert closed["focused"] is True
     assert "pin=" not in closed["link"]
+
+
+# Fix round 1: the Task 8 review's findings.
+
+
+def _lives(server) -> list[dict]:
+    return get(server, "/api/lives?host=1&start=1&limit=200")["lives"]
+
+
+MEASURE_ANCHOR = """
+const block = await until(() => document.querySelector('.tb[data-key="KEY"]'));
+await wait(400);
+const stream = document.getElementById("stream");
+return JSON.stringify({
+  top: block.getBoundingClientRect().top - stream.getBoundingClientRect().top,
+  lanes: getComputedStyle(block.querySelector(".tb-b")).gridTemplateColumns.split(" ").length,
+  crumb: document.getElementById("crumb").textContent,
+});
+"""
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_resize_keeps_the_reading_anchor(page):
+    driven, key = page
+    script = MEASURE_ANCHOR.replace("KEY", key)
+    wide = json.loads(driven.run(script))
+    driven.resize(1440, 900)
+    narrow = json.loads(driven.run(script))
+    driven.resize(1920, 1080)
+    again = json.loads(driven.run(script))
+    assert (wide["lanes"], narrow["lanes"]) == (3, 1)
+    assert abs(narrow["top"] - wide["top"]) <= 2, (wide, narrow)
+    assert abs(again["top"] - wide["top"]) <= 2, (wide, again)
+    for state in (wide, narrow, again):
+        assert "Life 2" in state["crumb"] and "Turn 7" in state["crumb"]
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_a_superseded_navigation_never_moves_the_position(served, page):
+    _, server = served
+    driven, key = page
+    life4 = _lives(server)[3]["identity"]
+    report = json.loads(
+        driven.run(
+            f"""
+            await until(() => document.querySelector('.tb[data-key="{key}"]'));
+            await wait(300);
+            const st = await import("/static/stream.js");
+            const far = st.goTo({{ life: {json.dumps(life4)} }}, {{ reload: true }});
+            const near = await st.goTo({{ entry: "{key}" }}, {{}});
+            const farResult = await far;
+            await wait(600);
+            return JSON.stringify({{
+              near, far: farResult,
+              crumb: document.getElementById("crumb").textContent,
+              url: decodeURIComponent(location.search),
+              loading: document.getElementById("loadstate").hidden,
+            }});
+            """
+        )
+    )
+    assert report["near"] is True
+    assert report["far"] is False
+    assert "Life 2" in report["crumb"] and "Turn 7" in report["crumb"]
+    assert f"entry={key}" in report["url"]
+    assert report["loading"] is True
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_citations_are_labelled_by_turn_with_distinct_names(served, page):
+    _, server = served
+    driven, _ = page
+    life2 = _lives(server)[1]["identity"]
+    report = json.loads(
+        driven.run(
+            f"""
+            const start = await until(
+              () => document.querySelector('.lifestart[data-life={json.dumps(life2)}]'));
+            await until(() => start.querySelectorAll("a.cite[data-key]").length);
+            await wait(300);
+            const st = await import("/static/stream.js");
+            const {{ S }} = await import("/static/app.js");
+            const names = () => [...start.querySelectorAll("a.cite[data-key]")].map(
+              (a) => [a.dataset.key, a.textContent, a.getAttribute("aria-label")]);
+            const shown = names();
+            S.turnOf.clear();
+            S.entryLabels.clear();
+            st.relabelCites(document);
+            const unknown = names();
+            const item = st.ITEM.get(start);
+            await st.labelCitations([[item.life, item.summary]]);
+            return JSON.stringify({{ shown, unknown, fetched: names() }});
+            """
+        )
+    )
+    shown = report["shown"]
+    assert shown
+    for _, text, name in shown:
+        assert re.fullmatch(r"T\d+", text), text
+        assert re.fullmatch(r"Turn \d+", name), name
+    keys = {key for key, _, _ in shown}
+    assert len({name for _, _, name in report["unknown"]}) == len(keys)
+    assert all(text == "Entry" for _, text, _ in report["unknown"])
+    assert report["fetched"] == shown
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_back_shows_the_pin_state_of_the_restored_entry(served, page):
+    host, server = served
+    driven, key = page
+    later = host.key(19)
+    assert get(server, f"/api/entry?host=1&key={later}")["turn"] == 8
+    driven.run(FOCUS_ROW.replace("KEY", key))
+    driven.press("Enter")
+    driven.run(
+        f"""
+        const insp = document.getElementById("insp");
+        await until(() => !insp.hidden && insp.textContent.includes("Changed line"));
+        document.getElementById("insp-close").click();
+        const st = await import("/static/stream.js");
+        await st.goTo({{ entry: "{later}" }}, {{}});
+        await wait(200);
+        document.querySelector('.arow[data-call="{later}:call:1"]').click();
+        await until(() => decodeURIComponent(location.search).includes("pin={later}:call:1"));
+        return 1;
+        """
+    )
+    report = json.loads(
+        driven.run(
+            """
+            history.back();
+            await wait(1200);
+            return JSON.stringify({
+              url: decodeURIComponent(location.search),
+              hidden: document.getElementById("insp").hidden,
+            });
+            """
+        )
+    )
+    assert f"entry={key}" in report["url"]
+    assert "pin=" not in report["url"]
+    assert report["hidden"] is True
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_the_first_life_can_be_read_by_index(page):
+    driven, _ = page
+    report = json.loads(
+        driven.run(
+            """
+            await until(() => document.querySelector("#tree .lifeitem"));
+            const header = await import("/static/header.js");
+            const { S } = await import("/static/app.js");
+            await until(() => S.livesByIx.size);
+            S.livesByIx.delete(0);
+            for (const node of document.querySelectorAll('.lifestart[data-ix="0"]')) {
+              node.removeAttribute("data-ix");
+            }
+            const life = await header.lifeAt(0);
+            return JSON.stringify(life && { ix: life.ix, identity: life.identity });
+            """
+        )
+    )
+    assert report == {"ix": 0, "identity": "first"}
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_escape_closes_the_inspector_with_focus_elsewhere(page):
+    driven, key = page
+    driven.run(FOCUS_ROW.replace("KEY", key))
+    driven.press("Enter")
+    driven.run(
+        f"""
+        const insp = document.getElementById("insp");
+        await until(() => !insp.hidden && document.activeElement.id === "insp-title");
+        document.querySelector('.tb[data-key="{key}"] h3').focus();
+        return 1;
+        """
+    )
+    driven.press("Escape")
+    report = json.loads(
+        driven.run(
+            f"""
+            const insp = document.getElementById("insp");
+            await until(() => insp.hidden);
+            const heading = document.querySelector('.tb[data-key="{key}"] h3');
+            return JSON.stringify({{ hidden: insp.hidden, kept: document.activeElement === heading }});
+            """
+        )
+    )
+    assert report == {"hidden": True, "kept": True}
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_continue_reading_keeps_focus_on_its_button(tmp_path):
+    rec = fixtures._Recorder(parse_epoch(fixtures.FIXTURE_BASE))
+    rec.begin_life()
+    reasoning = "".join(f"Line {n} of a long note about the listing.\n" for n in range(1200))
+    rec.turn_entry(reasoning, "Listed.", [("list_dir", {"path": "."}, fixtures.LISTING)])
+    rec.end_life("Listed the directory.")
+    runtime = _indexed(tmp_path / "long-field", rec)
+    with serving({1: runtime}, worker_enabled=False) as server:
+        browser = _Browser(tmp_path)
+        try:
+            driven = _Page(browser, f"http://127.0.0.1:{server.server_address[1]}/history?host=1")
+            report = json.loads(
+                driven.run(
+                    """
+                    const more = await until(() => document.querySelector("#stream .more button"));
+                    const text = more.closest(".lane").querySelector(".text");
+                    const before = text.textContent.length;
+                    more.focus();
+                    more.click();
+                    await until(() => text.textContent.length > before);
+                    await wait(100);
+                    return JSON.stringify({
+                      grew: text.textContent.length > before,
+                      kept: document.activeElement === more,
+                      label: more.textContent,
+                    });
+                    """
+                )
+            )
+        finally:
+            browser.close()
+    assert report["grew"]
+    assert report["kept"], report
+    assert report["label"].startswith("Continue reading · page 2 of")
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_the_tree_waits_for_the_pointer_before_moving_its_window(tmp_path):
+    rec = fixtures._Recorder(parse_epoch(fixtures.FIXTURE_BASE))
+    for life in range(60):
+        rec.begin_life()
+        rec.turn_entry(f"Life {life + 1}: list the directory.", "", [("list_dir", {}, "a.txt")])
+        rec.end_life(f"Life {life + 1} listed the directory.")
+    runtime = _indexed(tmp_path / "many", rec)
+    with serving({1: runtime}, worker_enabled=False) as server:
+        last = _lives(server)[-1]["identity"]
+        browser = _Browser(tmp_path)
+        try:
+            driven = _Page(browser, f"http://127.0.0.1:{server.server_address[1]}/history?host=1")
+            spot = json.loads(
+                driven.run(
+                    """
+                    const row = await until(() => document.querySelector("#tree .lifeitem .life"));
+                    await wait(300);
+                    const r = row.getBoundingClientRect();
+                    return JSON.stringify({ x: r.left + 20, y: r.top + 10 });
+                    """
+                )
+            )
+            driven.mouse(spot["x"], spot["y"])
+            held = json.loads(
+                driven.run(
+                    f"""
+                    const st = await import("/static/stream.js");
+                    await st.goTo({{ life: {json.dumps(last)} }}, {{ reload: true }});
+                    await wait(800);
+                    const first = document.querySelector("#tree .lifeitem b").textContent;
+                    const hovered = document.getElementById("tree").matches(":hover");
+                    return JSON.stringify({{ first, hovered }});
+                    """
+                )
+            )
+            driven.mouse(1500, 600)
+            moved = driven.run(
+                """
+                const first = () => document.querySelector("#tree .lifeitem b").textContent;
+                await until(() => first() !== "Life 1");
+                return first();
+                """
+            )
+        finally:
+            browser.close()
+    assert held == {"first": "Life 1", "hovered": True}
+    assert moved != "Life 1"
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_the_browser_client_times_out_rather_than_hanging(tmp_path):
+    browser = _Browser(tmp_path)
+    try:
+        driven = _Page(browser, "about:blank")
+        never = {"expression": "new Promise(() => {})", "awaitPromise": True}
+        with pytest.raises(TimeoutError):
+            browser.call("Runtime.evaluate", never, driven._session, timeout=2)
+    finally:
+        browser.close()

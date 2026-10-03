@@ -117,6 +117,7 @@ export function closeInspector(opts) {
   fitLayout();
   if (opts && opts.silent) return;
   replaceUrl();
+  if (opts && opts.keepFocus) return;
   if (target) target.focus({ preventScroll: true });
   else if (S.view === "overview") ($("overview").querySelector("h3") || $("tab-ov")).focus({ preventScroll: true });
   else if (S.pos && S.pos.el && S.pos.el.isConnected) focusHeading(S.pos.el);

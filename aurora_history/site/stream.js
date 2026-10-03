@@ -45,6 +45,7 @@ export const MAX_ROWS = 200;
 export const MAX_LIFE_BLOCKS = 40;
 export const READ_LINE = 96;
 export const BLOCKS = ".lifestart, .tb, .boundary, .unplaced";
+export const ENTRY_KEY = /^[0-9a-f]{64}(?:~(?:[2-9]|[1-9][0-9]+))?$/;
 
 // ---------------------------------------------------------------- reading line and anchor
 export function readingLine() {
@@ -257,23 +258,44 @@ export function entryHref(key) {
   return query("/history", { host: S.host, entry: key });
 }
 
+/* A citation chip names the cited turn (T4); an entry outside any turn is named by its
+   kind and time once the life's rows are read. Until then it reads Entry, and its
+   accessible name carries the start of the key, so no two chips share one name. */
 export function citeLabel(key) {
   const at = S.turnOf.get(key);
-  return at ? `T${at.turn}` : "Entry";
+  if (at) return `T${at.turn}`;
+  return S.entryLabels.get(key) || "Entry";
+}
+
+export function citeName(key) {
+  const at = S.turnOf.get(key);
+  if (at) return `Turn ${at.turn}`;
+  return S.entryLabels.get(key) || `Entry ${key.slice(0, 8)}`;
+}
+
+function labelCite(a) {
+  const partial = a.dataset.partial ? " · partly read" : "";
+  a.textContent = citeLabel(a.dataset.key) + partial;
+  a.setAttribute("aria-label", citeName(a.dataset.key) + (partial ? ", partly read" : ""));
 }
 
 export function renderCite(cite, life) {
   if (cite.type === "entry") {
-    const a = el("a", "cite", citeLabel(cite.key) + (cite.partial ? " · partly read" : ""));
+    const a = el("a", "cite");
     a.href = entryHref(cite.key);
     a.dataset.go = "entry";
     a.dataset.key = cite.key;
     if (cite.partial) a.dataset.partial = "1";
+    labelCite(a);
     return a;
   }
   if (cite.type === "tombstone") {
     const a = el("a", "cite", "Tombstone");
-    const ended = life && life.ending_label === cite.label ? life.identity : null;
+    a.setAttribute("aria-label", `Tombstone ${cite.label}`);
+    let ended = life && life.ending_label === cite.label ? life.identity : null;
+    if (!ended) {
+      for (const known of S.lives.values()) if (known.ending_label === cite.label) ended = known.identity;
+    }
     a.href = ended
       ? query("/history", { host: S.host, life: ended, at: "end" })
       : query("/history", { host: S.host, life: `after:${cite.label}` });
@@ -290,9 +312,39 @@ export function renderCite(cite, life) {
 /* Entry citations rendered before their turns were learned are relabelled once they are
    known: a life start block is rendered before the turns that follow it. */
 export function relabelCites(root) {
-  for (const a of root.querySelectorAll("a.cite[data-key]")) {
-    if (!S.turnOf.has(a.dataset.key)) continue;
-    a.textContent = citeLabel(a.dataset.key) + (a.dataset.partial ? " · partly read" : "");
+  for (const a of root.querySelectorAll("a.cite[data-key]")) labelCite(a);
+}
+
+let labelGen = -1;
+const labelled = new Set();
+
+/* Lives whose summaries cite entries not yet known have their navigator rows read once
+   per workspace (at most 200 rows each), and every chip on the page is relabelled.
+   Pairs are [LifeRow, SummaryView]. */
+export async function labelCitations(pairs) {
+  if (labelGen !== S.gen) {
+    labelled.clear();
+    labelGen = S.gen;
+  }
+  const gen = S.gen;
+  for (const [life, view] of pairs) {
+    const version = view && view.version;
+    if (!version || labelled.has(life.identity)) continue;
+    const cites = version.paragraphs.flat().flatMap((s) => s.cites || []);
+    const unknown = cites.some((c) => c.type === "entry" && !S.turnOf.has(c.key) && !S.entryLabels.has(c.key));
+    if (!unknown) continue;
+    labelled.add(life.identity);
+    try {
+      const res = await api(query("/api/turns", { host: S.host, rev: S.rev, life: life.identity, limit: MAX_ROWS }));
+      if (gen !== S.gen) return;
+      for (const row of res.rows) {
+        if (row.turn != null) S.turnOf.set(row.key, { ordinal: life.ordinal, turn: row.turn });
+        else S.entryLabels.set(row.key, `${ROW_TAGS[row.kind] || "Entry"} ${hm(row.epoch)}`);
+      }
+    } catch (err) {
+      if (gen !== S.gen) return;
+    }
+    relabelCites(document);
   }
 }
 
@@ -447,9 +499,13 @@ export function continueControl(key, name, pages, target) {
   let page = 1;
   const status = el("span", "fault");
   status.hidden = true;
+  let busy = false;
+  // A busy flag rather than disabled: disabling the focused button would drop focus.
   const btn = button("btn small", `Continue reading · page 1 of ${pages}`, async () => {
+    if (busy) return;
     const gen = S.gen;
-    btn.disabled = true;
+    busy = true;
+    btn.setAttribute("aria-disabled", "true");
     status.hidden = true;
     try {
       const res = await api(query("/api/field", { host: S.host, rev: S.rev, key, field: name, page: page + 1 }));
@@ -469,7 +525,8 @@ export function continueControl(key, name, pages, target) {
       status.hidden = false;
       btn.textContent = "Retry";
     } finally {
-      btn.disabled = false;
+      busy = false;
+      btn.removeAttribute("aria-disabled");
     }
   });
   box.append(btn, status);
@@ -609,11 +666,14 @@ export function clearStream() {
 
 export function buildItems(items) {
   const nodes = document.createDocumentFragment();
+  const summaries = [];
   for (const item of items) {
     const block = renderItem(item);
     if (block) nodes.append(block);
+    if (item.type === "life_start" && item.summary) summaries.push([item.life, item.summary]);
   }
   relabelCites(nodes);
+  if (summaries.length) queueMicrotask(() => labelCitations(summaries));
   return nodes;
 }
 
@@ -861,7 +921,7 @@ export function setPosition(pos) {
   updateHeader();
   markNav();
   if (!previous || previous.life !== pos.life) onReadingLifeChange(pos.life);
-  followMarker(false);
+  followMarker();
 }
 
 export function markSelection() {
@@ -910,9 +970,24 @@ export function spy() {
 
 export function rememberOffset(y) {
   const pos = S.pos;
-  if (!pos || !pos.life || !pos.el || !pos.el.isConnected) return;
+  if (!pos || !pos.el || !pos.el.isConnected) return;
+  const offset = y - pos.el.getBoundingClientRect().top;
+  // The anchor's offset from the reading line, kept so a window resize can restore it.
+  S.anchor = { el: pos.el, offset };
+  if (!pos.life) return;
   const memory = S.lifeMemory.get(pos.life);
-  if (memory) memory.offset = Math.max(0, y - pos.el.getBoundingClientRect().top);
+  if (memory) memory.offset = Math.max(0, offset);
+}
+
+/* After the window is resized or zoomed, put the reading anchor back at its recorded
+   offset from the reading line. The reflow has already happened when the resize event
+   runs, so the offset is the one recorded before it, never one measured now. */
+export function restoreAnchor() {
+  const anchor = S.anchor;
+  if (!anchor || !anchor.el.isConnected || !S.pos || anchor.el !== S.pos.el) return;
+  const offset = Math.min(anchor.offset, Math.max(anchor.el.offsetHeight - 4, 0));
+  const delta = anchor.el.getBoundingClientRect().top - (readingY() - offset);
+  if (Math.abs(delta) >= 1) stream.scrollTop += delta;
 }
 
 export let scrollFrame = 0;
@@ -963,11 +1038,12 @@ export function bring(node, opts) {
   if (attempt) S.explicit = { el: holder, key: attempt };
   else if (pos && pos.type === "entry") S.explicit = { el: holder, key: pos.key, row: holder };
   setPosition(pos);
+  rememberOffset(readingY());
   if (options.push === false) replaceUrl();
   else pushUrl();
   S.following = true;
   updateFollow();
-  followMarker(true);
+  followMarker();
   if (options.focus !== false) focusHeading(holder);
   checkEdges();
 }
@@ -1023,8 +1099,20 @@ export function describeTarget(target) {
    relabels old content as the new position. */
 export async function goTo(target, opts) {
   const options = opts || {};
+  // Each navigation supersedes the ones before it: their late answers are dropped.
+  S.navSeq += 1;
+  const seq = S.navSeq;
+  if (target.entry && !ENTRY_KEY.test(target.entry)) {
+    abortChannels("target");
+    setLoading(null);
+    if (options.initial || !S.stream.mounted) showMissing(target);
+    else flash(missingText(target));
+    return false;
+  }
   const local = options.reload ? null : findMounted(target);
   if (local) {
+    abortChannels("target");
+    setLoading(null);
     bring(local, { ...options, attempt: target.attemptKey || options.attempt });
     if (options.pinEntry) pinEntry(target.entry);
     return true;
@@ -1039,8 +1127,13 @@ export async function goTo(target, opts) {
       { channel: "target" },
     );
   } catch (err) {
-    if (aborted(err) || gen !== S.gen) return false;
+    if (aborted(err) || gen !== S.gen || seq !== S.navSeq) return false;
     setLoading(null);
+    if (err.status === 400 && target.entry) {
+      if (options.initial || !S.stream.mounted) showMissing(target);
+      else flash(missingText(target));
+      return false;
+    }
     if (err.status === 409 && err.body && err.body.revision != null) {
       if (options.initial) {
         noticeRevisionReplaced(S.rev, err.body.revision);
@@ -1058,7 +1151,7 @@ export async function goTo(target, opts) {
     else flash("Couldn't load that part of the history · try again");
     return false;
   }
-  if (gen !== S.gen) return false;
+  if (gen !== S.gen || seq !== S.navSeq) return false;
   setLoading(null);
   if (page.revision != null && S.rev == null) S.rev = page.revision;
   renderSnapshot();
@@ -1168,6 +1261,7 @@ stream.addEventListener("click", async (event) => {
   if (kind === "entry") {
     goTo({ entry: link.dataset.key }, {});
   } else if (kind === "tombstone") {
+    const seq = S.navSeq;
     let identity = link.dataset.life || null;
     if (!identity) {
       for (const life of S.lives.values()) if (life.ending_label === link.dataset.label) identity = life.identity;
@@ -1181,6 +1275,7 @@ stream.addEventListener("click", async (event) => {
         identity = null;
       }
     }
+    if (seq !== S.navSeq) return;
     if (identity) goTo({ life: identity, at: "end" }, {});
     else flash("That tombstone is not in this revision");
   } else if (kind === "ledger") {

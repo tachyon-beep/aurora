@@ -175,6 +175,7 @@ export function renderSteps() {
   if (!pos) {
     for (const b of [prev, next, prevLife, nextLife]) b.disabled = true;
     $("pos").textContent = "";
+    $("stepnote").textContent = "";
     return;
   }
   const nextCross = crossesLife(1);
@@ -183,15 +184,22 @@ export function renderSteps() {
   prev.disabled = !adjacentTurn(-1) && !st.hasEarlier;
   next.textContent = nextCross && !next.disabled ? "Next life · Turn 1" : "Next turn";
   prev.textContent = prevCross && !prev.disabled ? "Previous life · last turn" : "Previous turn";
-  next.title = next.disabled ? "No later turn is indexed" : "";
-  prev.title = prev.disabled ? "No earlier turn is indexed" : "";
+  const notes = [];
+  if (prev.disabled) notes.push("No earlier turn is indexed");
+  if (next.disabled) notes.push("No later turn is indexed");
   const ix = lifeIx();
   const total = S.totalLives;
   const inUnplaced = total != null && ix >= total;
   prevLife.disabled = ix == null || ix <= 0 || total == null;
   nextLife.disabled = ix == null || total == null || ix + 1 >= total || inUnplaced;
-  prevLife.title = ix === 0 ? "This is the first indexed life" : "";
-  nextLife.title = total != null && ix + 1 >= total ? "This is the last indexed life" : "";
+  if (ix === 0) notes.push("This is the first indexed life");
+  if (total != null && ix + 1 >= total && !inUnplaced) notes.push("This is the last indexed life");
+  // Why a step is unavailable, in visible text the disabled buttons are described by.
+  $("stepnote").textContent = notes.join(" · ");
+  for (const b of [prev, next, prevLife, nextLife]) {
+    if (b.disabled) b.setAttribute("aria-describedby", "stepnote");
+    else b.removeAttribute("aria-describedby");
+  }
 
   const parts = [];
   const life = S.lives.get(pos.life);
@@ -206,13 +214,17 @@ export function renderSteps() {
 
 export async function stepTurn(dir) {
   if (!S.pos) return;
+  // A newer navigation made while this one waits wins: the step is then dropped.
+  const seq = S.navSeq;
   let target = adjacentTurn(dir);
   const edge = dir > 0 ? "after" : "before";
   for (let i = 0; !target && i < 3; i += 1) {
     const can = dir > 0 ? S.stream.hasLater : S.stream.hasEarlier;
     if (!can || !(await loadEdge(edge))) break;
+    if (seq !== S.navSeq) return;
     target = adjacentTurn(dir);
   }
+  if (seq !== S.navSeq) return;
   if (target) {
     bring(target, {});
     return;
@@ -223,6 +235,7 @@ export async function stepTurn(dir) {
     return;
   }
   const life = await neighbourLifeWithTurns(dir);
+  if (seq !== S.navSeq) return;
   if (!life) {
     flash(dir > 0 ? "No later turn is indexed" : "No earlier turn is indexed");
     return;
@@ -258,7 +271,7 @@ export async function lifeAt(ix) {
   const node = stream.querySelector(`.lifestart[data-ix="${ix}"]`);
   if (node) return ITEM.get(node).life;
   try {
-    const res = await api(query("/api/lives", { host: S.host, rev: S.rev, after: ix - 1, limit: 1 }));
+    const res = await api(query("/api/lives", { host: S.host, rev: S.rev, before: ix + 1, limit: 1 }));
     for (const row of res.lives) rememberLife(row);
   } catch (err) {
     return null;
@@ -274,7 +287,9 @@ export async function stepLife(dir) {
     flash(dir > 0 ? "This is the last indexed life" : "This is the first indexed life");
     return;
   }
+  const seq = S.navSeq;
   const life = await lifeAt(want);
+  if (seq !== S.navSeq) return;
   if (life) goTo({ life: life.identity }, {});
 }
 

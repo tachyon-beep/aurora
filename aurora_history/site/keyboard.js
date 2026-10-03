@@ -14,7 +14,8 @@ export function toggleHelp(open) {
 }
 
 /* Escape closes the innermost thing first: an open preview (focus stays where it is),
-   then this help, the shown navigator, and the inspector when focus is inside it. */
+   then this help, the shown navigator, then the inspector. Focus returns to the
+   inspector's opener only when it was inside the inspector; otherwise it stays put. */
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     if (dismissPreview()) {
@@ -26,8 +27,10 @@ document.addEventListener("keydown", (event) => {
       main.classList.remove("navshown");
       fitLayout();
       $("navstrip").focus();
-    } else if (!$("insp").hidden && $("insp").contains(document.activeElement)) {
-      closeInspector();
+    } else if (!$("insp").hidden) {
+      const active = document.activeElement;
+      const inside = !active || active === document.body || $("insp").contains(active);
+      closeInspector(inside ? undefined : { keepFocus: true });
     }
     return;
   }

@@ -85,7 +85,7 @@ export async function loadLives(params, how) {
   if (S.pos && S.pos.life) ensureLifeOpen(S.pos.life);
   updateHeader();
   markNav();
-  followMarker(false);
+  followMarker();
   return true;
 }
 
@@ -111,7 +111,7 @@ export async function loadTurns(identity, more) {
       if (gen === S.gen) {
         entry.loading = null;
         refreshGroup(identity);
-        followMarker(false);
+        followMarker();
       }
     }
   })();
@@ -290,6 +290,7 @@ export function renderTree() {
   else if (focusLife) refocus = tree.querySelector(`.lifeitem[data-life="${esc(focusLife)}"]`);
   if (refocus) refocus.focus({ preventScroll: true });
   markNav();
+  ensureTabStop();
 }
 
 /* Bring the tree's expansion in line with the reading life. While the pointer is over
@@ -308,7 +309,7 @@ export function syncExpansion() {
   }
   S.nav.pending = false;
   renderTree();
-  followMarker(false);
+  followMarker();
 }
 
 export function ensureLifeOpen(identity) {
@@ -326,12 +327,27 @@ export function onReadingLifeChange(identity) {
     markNav();
     return;
   }
-  const inWindow = S.nav.rows.some((life) => life.identity === identity);
-  if (!inWindow) {
-    if (S.following) loadLives({ around: identity }, "replace");
+  if (!inWindow(identity)) {
+    loadWindowFor(identity);
     return;
   }
   ensureLifeOpen(identity);
+}
+
+function inWindow(identity) {
+  return S.nav.rows.some((life) => life.identity === identity);
+}
+
+/* A reading life outside the loaded window replaces the window around it, but never
+   while the pointer is over the tree or focus is inside it; it waits until they leave. */
+function loadWindowFor(identity) {
+  if (!S.following) return;
+  if (treeBusy()) {
+    S.nav.pendingWindow = true;
+    return;
+  }
+  S.nav.pendingWindow = false;
+  loadLives({ around: identity }, "replace");
 }
 
 export function markerRow() {
@@ -363,7 +379,11 @@ export function markNav() {
     const lifeItem = tree.querySelector(`.lifeitem[data-life="${esc(S.pos.life)}"]`);
     if (lifeItem) lifeItem.firstElementChild.classList.add("reading");
   }
-  if (!marker) return;
+  if (!marker) {
+    // With no reading marker the tree still keeps exactly one tab stop.
+    ensureTabStop();
+    return;
+  }
   marker.setAttribute("aria-current", "location");
   const visual = marker.classList.contains("lifeitem") ? marker.firstElementChild : marker;
   visual.classList.add("cur");
@@ -382,22 +402,21 @@ export function ensureTabStop() {
   if (first) first.tabIndex = 0;
 }
 
-/* Following keeps the reading marker in view, but never moves the tree while the
-   pointer is over it or focus is inside it. */
-export function followMarker(force) {
+/* Following keeps the reading marker in view, scrolling it to a third of the tree's
+   height only when it is out of view, and never moves the tree while the pointer is
+   over it or focus is inside it. */
+export function followMarker() {
   if (!S.following) return;
-  if (tree.matches(":hover") || tree.contains(document.activeElement)) return;
+  if (treeBusy()) return;
   let marker = markerRow();
   if (!marker) return;
   if (marker.classList.contains("lifeitem")) marker = marker.firstElementChild;
   const box = tree.getBoundingClientRect();
   const r = marker.getBoundingClientRect();
   const sticky = 44;
-  if (force || r.top < box.top + sticky || r.bottom > box.bottom - 8) {
-    if (r.top < box.top + sticky || r.bottom > box.bottom - 8) {
-      S.nav.progUntil = Date.now() + 400;
-      tree.scrollTop += r.top - box.top - box.height / 3;
-    }
+  if (r.top < box.top + sticky || r.bottom > box.bottom - 8) {
+    S.nav.progUntil = Date.now() + 400;
+    tree.scrollTop += r.top - box.top - box.height / 3;
   }
 }
 
@@ -537,8 +556,16 @@ tree.addEventListener("focusin", ensureTabStop);
 export const settleTree = () =>
   setTimeout(() => {
     if (treeBusy()) return;
+    if (S.nav.pendingWindow) {
+      const life = S.pos && S.pos.life;
+      S.nav.pendingWindow = false;
+      if (life && !inWindow(life)) {
+        loadWindowFor(life);
+        return;
+      }
+    }
     if (S.nav.pending) syncExpansion();
-    followMarker(false);
+    followMarker();
   }, 0);
 tree.addEventListener("mouseleave", settleTree);
 tree.addEventListener("focusout", settleTree);
@@ -563,9 +590,10 @@ export async function findLife(text) {
   const value = text.trim();
   if (!value || S.host == null) return;
   const gen = S.gen;
+  const seq = S.navSeq;
   try {
     const res = await api(query("/api/find", { host: S.host, rev: S.rev, life: value }), { channel: "find" });
-    if (gen !== S.gen) return;
+    if (gen !== S.gen || seq !== S.navSeq) return;
     const found = res.candidates || [];
     for (const life of found) rememberLife(life);
     if (!found.length) {
@@ -613,9 +641,10 @@ export async function goToTurn(text) {
     return;
   }
   const gen = S.gen;
+  const seq = S.navSeq;
   try {
     const res = await api(query("/api/find", { host: S.host, rev: S.rev, in: identity, turn: value }), { channel: "find" });
-    if (gen !== S.gen) return;
+    if (gen !== S.gen || seq !== S.navSeq) return;
     if (!res.key) {
       showFindOut([el("span", null, `${lifeName(ordinalOf(identity))} has no Turn ${value}`)]);
       return;

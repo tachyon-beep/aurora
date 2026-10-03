@@ -3,14 +3,14 @@
    Scrolling Overview never changes the current life; a life chosen here becomes the
    current life, and Turns moves to it only when Turns is shown again. */
 import { $, button, clip, count, duration, el, ending, esc, lifeName, plural, span, stamp, stream } from "./dom.js";
-import { aborted, api, query, replaceUrl, S } from "./app.js";
+import { aborted, api, query, renderNotices, replaceUrl, S } from "./app.js";
 import {
   ACTIVITY,
   focusHeading,
   goTo,
   ITEM,
+  labelCitations,
   ordinalOf,
-  relabelCites,
   rememberLife,
   renderCite,
   renderLedger,
@@ -21,7 +21,6 @@ import { resumeLife } from "./navigator.js";
 import { closePreview } from "./preview.js";
 // ---------------------------------------------------------------- constants
 export const OV_PAGE = 20;
-const TURN_ROWS = 200;
 const panel = $("overview");
 const reader = $("reader");
 const tabs = [$("tab-turns"), $("tab-ov")];
@@ -37,7 +36,6 @@ function fresh() {
     coverage: null,
     coverageFailed: false,
     life: null, // the current life as chosen in Overview
-    labelled: new Set(), // lives whose turn numbers have been read for citation labels
   };
 }
 
@@ -87,6 +85,7 @@ export function showView(view, opts) {
     resumeLife(st.life, { focus: false });
   }
   updateHeader();
+  renderNotices();
   if (options.url !== false) replaceUrl();
 }
 
@@ -274,7 +273,7 @@ async function loadPage(params, how) {
   renderEdges();
   updateReadButton();
   if (how === "first") locate(currentLife(), { focus: false, load: false });
-  labelCitations(res.lives);
+  labelCitations(res.lives.map((life) => [life, life.summary]));
   checkEdges();
   return true;
 }
@@ -344,31 +343,6 @@ panel.addEventListener(
   },
   { passive: true },
 );
-
-/* Citation chips name turns, which Overview learns from each summarised life's turn
-   rows, read once per life in this workspace. */
-async function labelCitations(lives) {
-  const st = ovState();
-  const gen = S.gen;
-  for (const life of lives) {
-    const version = life.summary && life.summary.version;
-    if (!version || st.labelled.has(life.identity)) continue;
-    const keys = version.paragraphs.flat().flatMap((s) => s.cites || []).filter((c) => c.type === "entry");
-    if (!keys.some((c) => !S.turnOf.has(c.key))) continue;
-    st.labelled.add(life.identity);
-    try {
-      const res = await api(query("/api/turns", { host: S.host, rev: S.rev, life: life.identity, limit: TURN_ROWS }));
-      if (gen !== S.gen || st !== S.ov) return;
-      for (const row of res.rows) {
-        if (row.turn != null) S.turnOf.set(row.key, { ordinal: life.ordinal, turn: row.turn });
-      }
-    } catch (err) {
-      if (gen !== S.gen || st !== S.ov) return;
-    }
-    const card = panel.querySelector(`.ov-life[data-life="${esc(life.identity)}"]`);
-    if (card) relabelCites(card);
-  }
-}
 
 // ---------------------------------------------------------------- cards
 function cardFacts(life) {
@@ -586,7 +560,9 @@ panel.addEventListener("click", async (event) => {
     showView("turns", { reposition: false });
     goTo({ entry: link.dataset.key }, {});
   } else if (kind === "tombstone") {
+    const seq = S.navSeq;
     const identity = await tombstoneLife(link);
+    if (seq !== S.navSeq) return;
     if (!identity) {
       flash("That tombstone is not in this revision");
       return;
