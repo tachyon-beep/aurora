@@ -333,13 +333,35 @@ function restoreView(st) {
   const saved = st.restore;
   st.restore = null;
   reopen(saved.open);
+  if (placeAnchor(saved)) holdAnchor(saved);
+  else locate(currentLife(), { focus: false, load: false });
+}
+
+/* Citation labels read after the cards are shown can rewrap the cards around the
+   restored one; it is held where it was while they do, until the reader does anything
+   (a key, the wheel or the pointer) or a few seconds pass. */
+const INPUT = ["keydown", "wheel", "pointerdown"];
+
+function holdAnchor(saved) {
+  const observer = new ResizeObserver(() => {
+    if (!panel.hidden) placeAnchor(saved);
+  });
+  const stop = () => {
+    observer.disconnect();
+    clearTimeout(timer);
+    for (const name of INPUT) document.removeEventListener(name, stop, true);
+  };
+  for (const name of INPUT) document.addEventListener(name, stop, { capture: true, passive: true });
+  const timer = setTimeout(stop, 5000);
+  observer.observe($("ov-cards"));
+}
+
+function placeAnchor(saved) {
   const card = saved.anchor ? panel.querySelector(`.ov-life[data-life="${esc(saved.anchor.identity)}"]`) : null;
-  if (!card) {
-    locate(currentLife(), { focus: false, load: false });
-    return;
-  }
+  if (!card) return false;
   const sticky = $("ov-cov") ? $("ov-cov").getBoundingClientRect().bottom : panel.getBoundingClientRect().top;
   panel.scrollTop += card.getBoundingClientRect().top - sticky - saved.anchor.offset;
+  return true;
 }
 
 function retryFirst() {

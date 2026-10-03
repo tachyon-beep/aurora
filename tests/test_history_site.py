@@ -2105,6 +2105,9 @@ def test_switching_hosts_restores_each_hosts_workspace(tmp_path):
                     const card = await until(() => panel.querySelector('.ov-life[data-life="first"]'));
                     await wait(300);
                     card.querySelector("details.sumdetails").open = true;
+                    const labelled = () => [...panel.querySelectorAll("a.cite[data-key]")]
+                      .every((a) => a.textContent !== "Entry");
+                    await until(labelled);
                     panel.scrollTop = 500;
                     await wait(300);
                     const ov = await import("/static/overview.js");
@@ -2121,6 +2124,7 @@ def test_switching_hosts_restores_each_hosts_workspace(tmp_path):
                     await until(() => app.S.host === 1 && !insp.hidden
                       && insp.textContent.includes("Changed line")
                       && panel.querySelector('.ov-life[data-life="first"] details.sumdetails[open]'));
+                    await until(labelled);
                     await wait(500);
                     return JSON.stringify({{ top, saved, away }});
                     """
