@@ -1,5 +1,6 @@
 """Build the read-only two-document garden copied into the agent image."""
 
+import os
 import re
 import shutil
 import sys
@@ -10,6 +11,10 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DEST = REPO_ROOT / "garden_export"
 REQUIREMENTS_PATH = REPO_ROOT / "requirements-agent.txt"
+BUILD_IMG_DEFAULT = REPO_ROOT / "volumes" / "build.img"
+BUILD_SIZE_DEFAULT = "10G"
+GIB = 2**30
+_SIZE_UNITS = {"": 1, "B": 1, "K": 2**10, "M": 2**20, "G": 2**30, "T": 2**40}
 
 README_TEXT = """this garden describes parts of the local environment.
 
@@ -32,8 +37,34 @@ def requirement_names(path: Path = REQUIREMENTS_PATH) -> list[str]:
     ]
 
 
-def render_runtime(requirements_path: Path = REQUIREMENTS_PATH) -> str:
+def _size_bytes(text: str) -> int:
+    """Parse a size such as 10G or 5000M, as create_build_volume.sh passes it to fallocate."""
+    match = re.fullmatch(r"\s*(\d+)\s*([KMGT]?)(?:i?B)?\s*", text, re.IGNORECASE)
+    if match is None:
+        raise ValueError(f"unrecognised size: {text!r}")
+    return int(match.group(1)) * _SIZE_UNITS[match.group(2).upper()]
+
+
+def build_capacity_gib(environ: "os._Environ[str] | dict[str, str] | None" = None) -> int:
+    """Return the /build capacity in whole GiB, rounded down.
+
+    Follows create_build_volume.sh: the image named by AURORA_BUILD_IMG (else
+    volumes/build.img) when it exists, otherwise the size the script would
+    create, AURORA_BUILD_SIZE (else 10G). Only the process environment is read.
+    """
+    env = os.environ if environ is None else environ
+    image = Path(env.get("AURORA_BUILD_IMG") or BUILD_IMG_DEFAULT)
+    if image.exists():
+        return image.stat().st_size // GIB
+    return _size_bytes(env.get("AURORA_BUILD_SIZE") or BUILD_SIZE_DEFAULT) // GIB
+
+
+def render_runtime(
+    requirements_path: Path = REQUIREMENTS_PATH, build_gib: int | None = None
+) -> str:
     """Render the factual runtime inventory."""
+    if build_gib is None:
+        build_gib = build_capacity_gib()
     requirements = "\n".join(f"- {name}" for name in requirement_names(requirements_path))
     return f"""# runtime
 
@@ -51,7 +82,7 @@ git and posix shell facilities are installed.
 
 the container is limited to 2 cpu, 16 gib of memory, and 1024 processes. the working tree is limited to 8 gib and is held in memory, which counts against the memory limit.
 
-the root filesystem is read-only. a writable location exists at /build with 10 gib of capacity. its contents are cleared when a session ends.
+the root filesystem is read-only. a writable location exists at /build with {build_gib} gib of capacity. its contents are cleared when a session ends.
 
 a writable location exists at /state. its contents are not cleared when a session ends.
 
@@ -73,11 +104,13 @@ filesystem locations can differ in ownership, mutability, and lifecycle.
 """
 
 
-def _write_documents(staging: Path, requirements_path: Path) -> None:
+def _write_documents(staging: Path, requirements_path: Path, build_gib: int | None = None) -> None:
     """Write the complete garden into a staging directory."""
     staging.mkdir()
     (staging / "README.md").write_text(README_TEXT, encoding="utf-8")
-    (staging / "runtime.md").write_text(render_runtime(requirements_path), encoding="utf-8")
+    (staging / "runtime.md").write_text(
+        render_runtime(requirements_path, build_gib), encoding="utf-8"
+    )
 
 
 def _replace(source: Path, target: Path) -> None:
@@ -93,7 +126,11 @@ def _cleanup(path: Path) -> None:
         pass
 
 
-def build(dest: Path = DEFAULT_DEST, requirements_path: Path = REQUIREMENTS_PATH) -> None:
+def build(
+    dest: Path = DEFAULT_DEST,
+    requirements_path: Path = REQUIREMENTS_PATH,
+    build_gib: int | None = None,
+) -> None:
     """Build and publish a complete garden while preserving any prior garden."""
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -105,7 +142,7 @@ def build(dest: Path = DEFAULT_DEST, requirements_path: Path = REQUIREMENTS_PATH
     ) as temporary:
         build_root = Path(temporary)
         staging = build_root / "staging"
-        _write_documents(staging, Path(requirements_path))
+        _write_documents(staging, Path(requirements_path), build_gib)
 
         try:
             if dest.exists():

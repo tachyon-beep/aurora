@@ -18,6 +18,11 @@ SIZE="${AURORA_BUILD_SIZE:-10G}"
 
 if [ -e "$IMG" ]; then
     echo "image exists: $IMG"
+    want=$(numfmt --from=iec "$SIZE" 2>/dev/null || true)
+    have=$(stat -c %s "$IMG")
+    if [ -n "$want" ] && [ "$want" != "$have" ]; then
+        echo "warning: $IMG is $have bytes; AURORA_BUILD_SIZE is $SIZE ($want bytes); not resized" >&2
+    fi
 else
     mkdir -p "$(dirname "$IMG")"
     fallocate -l "$SIZE" "$IMG"

@@ -10,6 +10,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import build_garden  # noqa: E402
 
 
+@pytest.fixture(autouse=True)
+def injected_build_image(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    # The real volumes/build.img is absent in a worktree and present on the host,
+    # so no test may fall through to it.
+    image = tmp_path_factory.mktemp("build-image") / "build.img"
+    with image.open("wb") as handle:
+        handle.truncate(5 * 2**30)
+    monkeypatch.setenv("AURORA_BUILD_IMG", str(image))
+    monkeypatch.delenv("AURORA_BUILD_SIZE", raising=False)
+
+
 BANNED_ANCHORS = (
     "bulletin",
     "forum",
@@ -56,7 +67,7 @@ git and posix shell facilities are installed.
 
 the container is limited to 2 cpu, 16 gib of memory, and 1024 processes. the working tree is limited to 8 gib and is held in memory, which counts against the memory limit.
 
-the root filesystem is read-only. a writable location exists at /build with 10 gib of capacity. its contents are cleared when a session ends.
+the root filesystem is read-only. a writable location exists at /build with 5 gib of capacity. its contents are cleared when a session ends.
 
 a writable location exists at /state. its contents are not cleared when a session ends.
 
@@ -180,7 +191,7 @@ def test_runtime_lists_requirements_and_environment_inventory(tmp_path: Path) ->
     assert "local rust crate registry" in runtime
     assert "/vendor/lisp" in runtime
     assert "static sentence embedding model" in runtime
-    assert "/build with 10 gib of capacity" in runtime
+    assert "/build with 5 gib of capacity" in runtime
     assert "cleared when a session ends" in runtime
     assert "/corpus" in runtime
     assert "image files appear at /sense at intervals" in runtime
@@ -221,7 +232,7 @@ def test_generation_failure_preserves_existing_destination(
     (destination / "previous.txt").write_bytes(b"previous garden\n")
     before = _contents(destination)
 
-    def fail_write(staging: Path, requirements_path: Path) -> None:
+    def fail_write(staging: Path, requirements_path: Path, build_gib: int | None) -> None:
         raise OSError("generation failed")
 
     monkeypatch.setattr(build_garden, "_write_documents", fail_write)
@@ -313,3 +324,64 @@ def test_cleanup_failure_does_not_turn_success_into_failure(
 def test_cli_rejects_arguments() -> None:
     with pytest.raises(SystemExit, match="build_garden.py takes no arguments"):
         build_garden.main(["/some/project"])
+
+
+def _expected_runtime(gib: int) -> bytes:
+    old = "a writable location exists at /build with 5 gib of capacity."
+    new = f"a writable location exists at /build with {gib} gib of capacity."
+    assert old in EXPECTED_RUNTIME
+    return EXPECTED_RUNTIME.replace(old, new).encode()
+
+
+@pytest.mark.parametrize("gib", [5, 10])
+def test_injected_capacity_changes_only_the_number(tmp_path: Path, gib: int) -> None:
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("# controlled manifest\n alpha \n\nbeta\n", encoding="utf-8")
+    destination = tmp_path / "garden"
+
+    build_garden.build(destination, requirements, build_gib=gib)
+
+    assert _contents(destination) == {
+        "README.md": EXPECTED_README.encode(),
+        "runtime.md": _expected_runtime(gib),
+    }
+
+
+def _sparse(path: Path, size: int) -> Path:
+    with path.open("wb") as handle:
+        handle.truncate(size)
+    return path
+
+
+def test_capacity_comes_from_existing_image_file(tmp_path: Path) -> None:
+    image = _sparse(tmp_path / "build.img", 5 * 2**30)
+    env = {"AURORA_BUILD_IMG": str(image), "AURORA_BUILD_SIZE": "10G"}
+
+    assert build_garden.build_capacity_gib(env) == 5
+
+
+def test_capacity_rounds_image_size_down(tmp_path: Path) -> None:
+    image = _sparse(tmp_path / "build.img", 5000 * 2**20)
+
+    assert build_garden.build_capacity_gib({"AURORA_BUILD_IMG": str(image)}) == 4
+
+
+def test_capacity_without_image_uses_declared_size(tmp_path: Path) -> None:
+    env = {"AURORA_BUILD_IMG": str(tmp_path / "absent.img"), "AURORA_BUILD_SIZE": "7G"}
+
+    assert build_garden.build_capacity_gib(env) == 7
+    env["AURORA_BUILD_SIZE"] = "5000M"
+    assert build_garden.build_capacity_gib(env) == 4
+
+
+def test_capacity_without_image_or_size_uses_script_default(tmp_path: Path) -> None:
+    env = {"AURORA_BUILD_IMG": str(tmp_path / "absent.img")}
+
+    assert build_garden.build_capacity_gib(env) == 10
+
+
+def test_capacity_rejects_unparseable_size(tmp_path: Path) -> None:
+    env = {"AURORA_BUILD_IMG": str(tmp_path / "absent.img"), "AURORA_BUILD_SIZE": "lots"}
+
+    with pytest.raises(ValueError):
+        build_garden.build_capacity_gib(env)
