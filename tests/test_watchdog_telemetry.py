@@ -133,3 +133,79 @@ def test_mirror_sweep_removes_a_symlink_as_a_link_and_never_follows(tmp_path):
 
     assert not os.path.lexists(dest_root / "stash")
     assert (outside / "kept.txt").read_text(encoding="utf-8") == "kept\n"
+
+
+def _special_tree(tmp_path, monkeypatch, kind):
+    """Build a work tree holding one special file named 'special' beside regular files."""
+    import pytest
+
+    src = _make_work(tmp_path)
+    (src / "sub").mkdir()
+    (src / "sub" / "kept.txt").write_text("kept\n", encoding="utf-8")
+    if kind == "fifo":
+        try:
+            os.mkfifo(str(src / "special"))
+            os.mkfifo(str(src / "sub" / "special"))
+        except PermissionError:
+            pytest.skip("mkfifo not permitted")
+        return src, []
+    import socket
+
+    monkeypatch.chdir(src)
+    socks = []
+    for rel in ("special", os.path.join("sub", "special")):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        socks.append(s)
+        try:
+            s.bind(rel)
+        except PermissionError:
+            for c in socks:
+                c.close()
+            pytest.skip("unix socket bind not permitted")
+        except OSError as exc:
+            for c in socks:
+                c.close()
+            pytest.skip(f"unix socket bind failed: {exc}")
+    return src, socks
+
+
+def _run_special_case(tmp_path, monkeypatch, kind):
+    src, socks = _special_tree(tmp_path, monkeypatch, kind)
+    try:
+        dest_root = tmp_path / "telemetry"
+        dest_root.mkdir()
+        monkeypatch.chdir(tmp_path)
+        watchdog.mirror_work(src=str(src), dest_root=str(dest_root))
+    finally:
+        for s in socks:
+            s.close()
+    dest = dest_root / "work"
+    assert (dest / "agent.py").read_text(encoding="utf-8") == "AGENT\n"
+    assert (dest / "sub" / "kept.txt").read_text(encoding="utf-8") == "kept\n"
+    assert not os.path.lexists(dest / "special")
+    assert not os.path.lexists(dest / "sub" / "special")
+    assert not (dest_root / "work.tmp").exists()
+
+
+def test_mirror_skips_fifo(tmp_path, monkeypatch):
+    _run_special_case(tmp_path, monkeypatch, "fifo")
+
+
+def test_mirror_skips_unix_socket(tmp_path, monkeypatch):
+    _run_special_case(tmp_path, monkeypatch, "socket")
+
+
+def test_mirror_failure_prints_one_line(tmp_path, monkeypatch, capsys):
+    src = _make_work(tmp_path)
+    dest_root = tmp_path / "telemetry"
+    dest_root.mkdir()
+
+    def boom(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(watchdog.shutil, "copytree", boom)
+    watchdog.mirror_work(src=str(src), dest_root=str(dest_root))
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1
+    assert "telemetry mirror" in err
+    assert "disk full" in err

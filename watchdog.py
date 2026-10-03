@@ -197,6 +197,26 @@ def discard_session(work_dir=WORK_DIR):
         pass
 
 
+def _mirror_ignore(directory, names):
+    """Return the names copytree skips: MIRROR_EXCLUDE entries and special files.
+
+    Only regular files, directories and symbolic links are mirrored; sockets,
+    FIFOs and device nodes are left out. Entries are inspected with lstat, so
+    nothing is followed.
+    """
+    skipped = set(shutil.ignore_patterns(*MIRROR_EXCLUDE)(directory, names))
+    for name in names:
+        if name in skipped:
+            continue
+        try:
+            mode = os.lstat(os.path.join(directory, name)).st_mode
+        except OSError:
+            continue
+        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
+            skipped.add(name)
+    return skipped
+
+
 def mirror_work(src=None, dest_root=None):
     """Copy the working tree into the telemetry mirror, replacing the prior copy.
 
@@ -230,8 +250,9 @@ def mirror_work(src=None, dest_root=None):
     old = os.path.join(dest_root, "work.old")
     _force_rmtree(tmp)
     try:
-        shutil.copytree(src, tmp, symlinks=True, ignore=shutil.ignore_patterns(*MIRROR_EXCLUDE))
-    except OSError:
+        shutil.copytree(src, tmp, symlinks=True, ignore=_mirror_ignore)
+    except OSError as exc:
+        print(f"telemetry mirror: copy failed: {exc}", file=sys.stderr, flush=True)
         _force_rmtree(tmp)
         return
     _force_rmtree(old)
