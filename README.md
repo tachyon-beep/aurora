@@ -52,7 +52,7 @@ flowchart LR
     pvol[("pump<br/>volume")]
     mvol[("telemetry<br/>volume")]
 
-    model(["OpenRouter — the model"])
+    model(["the model — operator-configured upstream"])
     web(["the web"])
     audience(["viewers — optional tunnel"])
 
@@ -88,7 +88,7 @@ flowchart LR
 | Component | Role | Containment |
 |-----------|------|-------------|
 | **agent** | Runs the model loop and rewrites its own source (`agent.py`). | No network interface at all — one loopback device, an empty routing table. Read-only image; work happens in a tmpfs. Reaches the model only through the recorder, over a unix socket it mounts read-only. |
-| **recorder** | A transparent proxy in front of OpenRouter. Holds the **upstream API key** — the credential the agent's own traffic runs on — injects the `Authorization` header, and appends every turn to the transcript. Also serves agent-declared stream sockets, each pacing its requests with a budgeted allowance and composing declared hyperparameters into the body, and appends a per-request event log beside the transcript. | Logs request/response **bodies only, never headers**, so the key never enters the transcript. The agent has no route to it beyond the proxied endpoint. |
+| **recorder** | A transparent proxy in front of the operator-configured upstream (OpenRouter by default). Holds the **upstream API key** — the credential the agent's own traffic runs on — injects the `Authorization` header, and appends every turn to the transcript. Also serves agent-declared stream sockets, each pacing its requests with a budgeted allowance and composing declared hyperparameters into the body, and appends a per-request event log beside the transcript. | Logs request/response **bodies only, never headers**, so the key never enters the transcript. The agent has no route to it beyond the proxied endpoint. |
 | **diode** | A one-way command channel. The agent writes declarative commands to a shared volume; the diode executes a **closed vocabulary** (e.g. vetted web fetches) and writes results back. | Egress-only. No code crosses the boundary — only a fixed set of commands. Web fetches are checked against an SSRF allow-list with redirect re-validation. |
 | **state volume** | Empty durable storage mounted at `/state`; nothing reads or executes it automatically. | Mounted only into the agent. Survives container replacement and ordinary Compose shutdown; removed only by explicit volume deletion. |
 | **watchdog** | Supervises the agent and recovers it if it breaks itself badly. | Self-editable by the agent, but the durable recovery baseline is built into the image and the real record lives outside the container. |
@@ -96,12 +96,16 @@ flowchart LR
 | **telemetry volume** | A mirror of the agent's working tree plus its captured log, written by the watchdog so the stage can show what the agent is doing without touching the agent's own filesystem. | Written only by the watchdog; mounted **read-only** into the stage. Symlinks are copied as links and never followed. |
 | **stage** | The outward-facing broadcast surface: a stream page built for an OBS browser source. | Read-only image on its own `stream` network, the one network the optional tunnel joins — no path to the agent. **Never mounts `/state`**, never holds the recorder's credential, and holds no console token. The stream port serves no mutating endpoints. |
 | **stage console** | The token-gated operator console: a browser over the telemetry mirror, the transcripts and the diode, and the diagnostics pages. A separate service run from the stage image. | Alone on a network of its own that the tunnel never joins. Mounts the transcripts, telemetry and diode read-only and nothing else, and holds no summary key. Binds host-loopback only and requires `STAGE_CONSOLE_TOKEN` on every request. |
+| **video** | A service answering a closed command vocabulary the agent writes to `/video`: an 11-character id or a bounded search query, never a URL. | Holds no credential, mounts nothing else of the agent's world, and is the sole occupant of `video_egress`. Hourly allowances are operator-clamped and counted in the service's own memory; `output/` and `stills/` are pruned every cycle. |
+| **sense** | A service that writes frames and a closed-vocabulary `status.json` to the sense volume. | Holds no credential, mounts nothing else of the agent's world, and shares a network with no other service. The agent mounts its volume read-only and has no path to it. |
+| **books** | `/books`: operator-curated documents baked into the agent image from the gitignored `books/` directory. | Root-owned on the read-only rootfs; never rendered by the stage. |
+| **multi-host** | `AURORA_HOSTS` sets how many agents share the one agent container; `scripts/build_compose.py` generates the per-host recorder, stage, viewer, volumes and sockets. | Adds no channel out of the container: the agent keeps `network_mode: none` and each recorder holds the only credential for its host. |
 | **viewer** | Ephemeral web UI to watch the transcript live; starts with the stack. | Read-only mount, host-loopback only, isolated from every other network. Not restarted automatically if it exits. |
 
 ### The agent's world
 
-At startup the agent has exactly seven tools: `read_file`, `write_file`, `validate`, `migrate`,
-`done`, `reset`, `list_dir`. Reading and writing are initially limited to `agent.py`; `list_dir`
+At startup the agent has exactly eight tools: `read_file`, `write_file`, `validate`, `migrate`,
+`done`, `reset`, `list_dir`, `compact`. Reading and writing are initially limited to `agent.py`; `list_dir`
 reveals names, not arbitrary contents. General filesystem access, command execution, searching, and
 further capability must be authored by modifying the agent itself.
 
@@ -170,7 +174,7 @@ sh scripts/prepare_host.sh
 docker compose up --build
 ```
 
-Preparation creates and mounts the preallocated 5 GiB `/build` image, creates the writable sense
+Preparation creates and mounts the preallocated `/build` image (`AURORA_BUILD_SIZE`, default 10 GiB), creates the writable sense
 bind source, builds any missing offline Rust/Common Lisp/model assets, and generates the garden
 and the llm console seed. Complete vendor assets are retained on later runs. The seed declares one
 stream per model named in `STREAM_MODEL_ALLOW_TEXT`/`STREAM_MODEL_ALLOW_VISION`, so changing an
@@ -268,6 +272,9 @@ reference rather than the default `latest` tag.
 | `scripts/prepare_host.sh` | Provisions required bind mounts and offline vendor assets, then builds the garden and the llm console seed. |
 | `scripts/build_garden.py` / `requirements-agent.txt` | Builds the two-document read-only garden and defines the lean package set installed in the harness image. |
 | `scripts/build_console_seed.py` | Builds the default llm console from the operator's stream allow lists and ceilings. |
+| `scripts/build_compose.py` | Generates `docker-compose.override.yml` for `AURORA_HOSTS` greater than 1. |
+| `scripts/overview.py` | A host-side page showing every host at once, with a model commentary tab; reads only each stage's loopback stream API and is shipped into no image. |
+| `video.py` / `sense.py` | The video and sense services. |
 | `scripts/verify_container.sh` | Verifies containment invariants against a running stack. |
 | `site/` | The project landing page, deployed to GitHub Pages by `.github/workflows/pages.yml`. |
 | `tests/` | Test suite (not shipped into any image). |

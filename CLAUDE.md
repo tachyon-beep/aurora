@@ -64,16 +64,19 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      agents run at once; `scripts/build_compose.py` generates a `docker-compose.override.yml`
      giving each further host its own recorder, stage, viewer, transcripts, socket, console,
      telemetry and stage-state volumes, and its viewer a network of its own so host 1's viewer
-     stays the sole occupant of the compose default network, and extends the agent service with
+     stays the sole occupant of the compose default network, and its `stage_console_n` a
+     `console_n` network of its own (like `viewer_n`) that cloudflared joins none of, and extends the agent service with
      that host's mounts and a `/workN` tree. The guarantee closing this: **adding hosts adds no
      channel out of the container.** The agent container still has `network_mode: none`; each
      host's recorder still holds the only credential and still exposes exactly one route on its
      own socket; each `/llm/consoleN` is still agent-written and recorder-validated against the
-     same closed vocabulary under the same operator-side ceilings. Each further host's recorder is
+     same closed vocabulary under operator-side ceilings (the `HOSTn_STREAM_*` ceilings can differ per
+     host). Each further host's recorder is
      given `AGENT_CONSOLE_FILE`, its host's console path *as that host's agent reaches it*, because
      the protocol description the recorder publishes into the socket directory is read from the
      agent's side of the mount — named at the recorder's own path it would tell every further host
-     to write host 1's console. What hosts gain is access to *each other* — shared `/state`,
+     to write host 1's console. Any host can connect to any host's `core.sock` and rewrite any `/llm/consoleN`, because all
+     hosts share one container. What hosts gain is access to *each other* — shared `/state`,
      `/diode`, `/pump`, `/video`, `/build`, one PID namespace, and each other's working trees —
      which is inside the boundary rather than across it. `/build` stays **one shared development
      environment** at every host count (operator ruling, 2026-09-11): deconflicting it is the
@@ -138,7 +141,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      declarations are validated and reported but never served;
      no field names a URL, a filesystem path, a credential, or an upstream, and the stream-name
      pattern admits no path separator. The upstream target and key remain facts of the recorder's
-     environment that no console value can reach or change; each stream's request allowance is
+     environment that no console value can reach or change. Each further host's recorder resolves
+     `HOST_LLM_*` and `HOST_STREAM_*` as a pair: a host URL selects the host pair, and its key may
+     be empty, which sends no real key; a host key without a host URL is ignored. Each stream's request allowance is
      clamped by the operator-side `STREAM_HOURLY_MAX` and its hourly token quota by
      `STREAM_TOKEN_HOURLY_MAX`. Tokens are the spend limit; the request cap only bounds request
      *rate*. All declared streams further share one operator-side pool,
@@ -161,7 +166,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      copied, or named into the agent image.
    - The **pump** (`pump.py`) is a scheduler and supervisor running in the agent container from
      the read-only image, started by `entrypoint.sh` before it execs the watchdog, which stays
-     PID 1. It reads one file — `/pump/entries.json` on the agent-writable `pump` volume — and
+     PID 1. It reads `/pump/entries.json` on the agent-writable `pump` volume, and also its own
+     `/pump/state.json`, which it writes and whose records it uses to stop orphaned processes. It
      runs the processes it names, timed or kept alive, across incarnations. The guarantee closing
      this channel: the pump holds **no credential**, mounts **nothing** the agent does not already
      mount, and runs in the container with **no network interface**. Its reach into credentialed
@@ -241,7 +247,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      closed-vocabulary `status.json`, and the short-lived temporaries each is atomically renamed
      from are the only contents, and all are agent-readable surfaces that stay within invariant 2.
      The sense service shares a network with no other service (`sense_egress` is its alone), so
-     the viewer remains the sole occupant of the compose default network.
+     the viewer remains the sole occupant of the compose default network. It hands its resolved manifest to `ffmpeg` under the same
+     protocol allow-list, without host validation, because its feed ids are operator-set.
    - The **video service** (`video.py`) answers a closed command vocabulary the agent writes
      to the shared `/video` volume. The agent supplies an **11-character video id** or a
      length- and charset-bounded search query, **never a URL**: no agent-authored string
@@ -274,8 +281,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      third-party text (titles, captions) is bounded by byte, field and item caps with a
      truncation marker, and is never escaped, rewritten, or otherwise laundered — the
      agent audits what it reads. `ffmpeg` runs with an explicit protocol allow-list, and
-     the service prunes `output/` and `stills/` on every cycle whatever the agent does, so
-     the volume cannot grow without bound. The agent-readable surfaces are
+     the service prunes `output/` and `stills/` on every cycle whatever the agent does; the
+     `/video` root is the agent's own space and is not pruned. The agent-readable surfaces are
      `/video/state.json` (published every cycle, read back by nothing), the `HELP.md` the
      `help` command writes on demand, and the contents of `output/` and `stills/`; all stay
      within invariant 2. No file copied into any image names the video platform, in a help
@@ -300,7 +307,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    in force. The image may seed its mountpoint ownership, but no entrypoint, watchdog,
    pump, agent, proxy, diode, or viewer scans, imports, executes, clears, or injects its contents.
    There is no startup convention for `/state`, and recovery leaves it intact. The pump reads only
-   `/pump/entries.json`; `/state` is not a place it looks, and its schedule must never live there.
+   `/pump/entries.json` and its own `/pump/state.json`; `/state` is not a place it looks, and its schedule must never live there.
 
 6. **The garden communicates permission without proposing an application.** It contains exactly
    `README.md` and `runtime.md`. Neither document teaches tool construction or the agent's own
@@ -357,7 +364,9 @@ are on the image allow-list alongside `chassis.py`.
   operator-side observer and writes nowhere the agent can read, so it never becomes a voice inside
   the agent's world.
   It runs on the host, not in the stack: it reads only the loopback stream API each stage
-  already serves, mounts nothing, holds no credential, and is shipped into no image, so it can
+  already serves, mounts nothing, and is shipped into no image. It reads `.env` on the host and uses
+  `STAGE_SUMMARY_API_KEY` with `STAGE_SUMMARY_BASE_URL`, or else `LLM_API_KEY` with `LLM_BASE_URL`,
+  as a pair; it writes nothing the agent can read. It can
   be started and stopped without disturbing a running lineage. It reports the diode once, under
   the container rather than any host, because the diode records no per-command host.
 - `garden_export/`, `llm_console_seed.json` and `docker-compose.override.yml` are **generated**,

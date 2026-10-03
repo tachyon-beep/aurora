@@ -25,9 +25,7 @@ services:
       # set, split by modality; the union is the permitted set, published to
       # the agent as /llm/sock/models.json with a per-entry image_input flag.
       # Both empty permits none: a declaration that names a model is
-      # rejected, and requests keep the model they were sent with. Declared
-      # streams always forward to OpenRouter with OPENROUTER_API_KEY; only
-      # core.sock follows LLM_BASE_URL.
+      # rejected, and requests keep the model they were sent with.
       STREAM_MODEL_ALLOW_TEXT: ${STREAM_MODEL_ALLOW_TEXT:-}
       STREAM_MODEL_ALLOW_VISION: ${STREAM_MODEL_ALLOW_VISION:-}
       # The upstream serving declared streams, and its key. Empty aims them at
