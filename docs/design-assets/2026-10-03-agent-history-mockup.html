@@ -1,0 +1,705 @@
+<title>Aurora Agent History</title>
+<style>
+/* Layout: global row; navigator tree | reading stream (| inspector on demand). Each turn block is
+   think | say+act, two lanes when the stream is at least 1240px wide, stacked below that.
+   Palette and type are the stage's own (stage/pages.py). Desktop only: no mobile layout, no zoom compensation. */
+:root {
+  color-scheme: dark;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --ink-0: #0b0e11; --ink-1: #12171b; --ink-2: #182027; --ink-3: #1f2a33;
+  --rule: #232c34; --rule-2: #35414b;
+  --paper: #eef3f6; --paper-dim: #9fabb4;
+  --think: #b3bcff; --say: #ffffff; --act: #f0bd68; --act-soft: rgba(240,189,104,.10);
+  --world: #6fc4ff; --vital: #66d9c2; --fault: #ff8d8d;
+  --ai: #d7b8ff; --ai-soft: rgba(215,184,255,.06); --ai-rule: rgba(215,184,255,.45);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body { margin: 0; background: var(--ink-0); color: var(--paper); font: 400 14px/1.45 var(--sans); overflow: hidden; }
+button, input { font: inherit; color: inherit; }
+a { color: var(--world); text-underline-offset: 3px; }
+:focus-visible { outline: 2px solid var(--world); outline-offset: 2px; border-radius: 4px; }
+.num { font-variant-numeric: tabular-nums; }
+.btn { display: inline-flex; align-items: center; gap: 6px; height: 32px; line-height: 1; padding: 0 12px; border: 1px solid var(--rule-2); border-radius: 7px; background: var(--ink-2); cursor: pointer; white-space: nowrap; font-size: 13px; }
+.btn:hover { border-color: var(--paper-dim); }
+.btn[disabled] { opacity: .45; cursor: default; }
+.btn.primary { background: var(--world); border-color: var(--world); color: var(--ink-0); font-weight: 650; }
+.btn.quiet { background: none; }
+.dim { color: var(--paper-dim); }
+.k { font-size: 12px; letter-spacing: .1em; text-transform: uppercase; font-weight: 700; }
+
+.app { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; }
+.top { display: flex; align-items: center; gap: 14px; padding: 8px 20px; border-bottom: 1px solid var(--rule); min-height: 52px; flex-wrap: wrap; }
+.top h1 { margin: 0; font-size: 20px; font-weight: 650; white-space: nowrap; }
+.top h1 span { color: var(--paper-dim); font-weight: 400; font-size: 13px; margin-left: 10px; }
+.select { display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px; border: 1px solid var(--rule-2); border-radius: 7px; background: var(--ink-1); cursor: pointer; white-space: nowrap; }
+.select::after { content: ""; width: 6px; height: 6px; border: solid var(--paper-dim); border-width: 0 2px 2px 0; transform: translateY(-2px) rotate(45deg); }
+.search { display: flex; gap: 6px; flex: 1; max-width: 640px; margin-left: 8px; }
+.search input { flex: 1; min-width: 0; height: 34px; padding: 0 12px; border: 1px solid var(--rule-2); border-radius: 7px; background: var(--ink-1); }
+input::placeholder { color: var(--paper-dim); }
+.snap { margin-left: auto; display: flex; align-items: center; gap: 10px; color: var(--paper-dim); font-size: 13px; white-space: nowrap; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--vital); display: inline-block; margin-right: 6px; }
+
+.main { --nav-w: 300px; display: grid; grid-template-columns: var(--nav-w) 8px minmax(0, 1fr); min-height: 0; }
+.main.inspecting { grid-template-columns: var(--nav-w) 8px minmax(0, 1fr) 420px; }
+@media (max-width: 1599px) { .main { --nav-w: 260px; } }
+.split { background: var(--ink-0); border-left: 1px solid var(--rule); border-right: 1px solid var(--rule); position: relative; cursor: col-resize; }
+.split::after { content: ""; position: absolute; left: 2px; right: 2px; top: 50%; height: 34px; margin-top: -17px; border-radius: 3px; background: var(--rule-2); }
+
+/* navigator */
+.nav { display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--ink-1); }
+.nav-h { padding: 12px 14px 10px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; border-bottom: 1px solid var(--rule); }
+.nav-t { display: flex; align-items: baseline; gap: 4px 8px; flex-wrap: wrap; }
+.nav-t h2 { margin: 0; font-size: 12px; letter-spacing: .1em; text-transform: uppercase; }
+.nav-t span { color: var(--paper-dim); font-size: 12px; }
+.pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
+.field { height: 30px; padding: 0 10px; border: 1px solid var(--rule-2); border-radius: 7px; background: var(--ink-0); min-width: 0; width: 100%; font-size: 13px; }
+.row2 { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.row2 .select { height: 30px; font-size: 13px; }
+.tree { margin: 0; padding: 0 0 8px; overflow: auto; flex: 1; min-height: 0; position: relative; }
+.life { position: sticky; top: 0; z-index: 2; display: grid; grid-template-columns: 14px minmax(0, 1fr); column-gap: 6px; align-items: center; min-height: 40px; padding: 6px 12px; background: var(--ink-2); border-bottom: 1px solid var(--rule); cursor: pointer; }
+.life .tw { width: 8px; height: 8px; border: solid var(--paper-dim); border-width: 0 2px 2px 0; transform: rotate(45deg); margin-top: -4px; }
+.life.closed .tw { transform: rotate(-45deg); margin-top: 0; }
+.life b { font-size: 14px; }
+.life .lm { color: var(--paper-dim); font-size: 12px; grid-column: 2; }
+.life.cur { box-shadow: inset 3px 0 0 var(--world); }
+.tr { display: grid; grid-template-columns: 24px 40px minmax(0, 1fr); column-gap: 6px; align-items: center; min-height: 32px; padding: 0 12px 0 16px; border-bottom: 1px solid rgba(35,44,52,.6); cursor: pointer; font-size: 13px; }
+.tr:hover { background: var(--ink-2); }
+.tr .n { text-align: right; color: var(--paper-dim); font-weight: 650; }
+.tr .t { color: var(--paper-dim); font-size: 12px; }
+.tr .x { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+.tr.minor { color: var(--paper-dim); }
+.tr.minor .x { font-size: 12px; padding-left: 10px; }
+.tr.err .x { color: var(--fault); }
+.tr.cur { background: var(--ink-3); box-shadow: inset 3px 0 0 var(--world); }
+.tr.cur .x::after { content: "Reading"; margin-left: 8px; font-size: 11px; font-weight: 700; color: var(--world); }
+.ed { color: var(--act); font-weight: 700; margin-right: 4px; }
+.nav-f { padding: 8px 14px; border-top: 1px solid var(--rule); display: grid; gap: 6px; font-size: 12px; color: var(--paper-dim); }
+.nav-f .pair .btn { justify-content: center; padding: 0 6px; }
+.follow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+/* reader */
+.reader { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.rh { padding: 10px 28px 8px; border-bottom: 1px solid var(--rule); display: grid; gap: 8px; }
+.rh-1 { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.crumb { margin: 0; font-size: 19px; font-weight: 650; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.crumb .sep { color: var(--paper-dim); font-weight: 400; }
+.crumb small { font-size: 13px; font-weight: 400; color: var(--paper-dim); }
+.crumb small b { color: var(--vital); font-weight: 600; }
+.tabs { display: flex; margin-left: auto; }
+.tab { height: 32px; padding: 0 16px; border: 1px solid var(--rule-2); background: none; color: var(--paper-dim); font-weight: 600; cursor: pointer; }
+.tab:first-child { border-radius: 7px 0 0 7px; } .tab:last-child { border-radius: 0 7px 7px 0; border-left: 0; }
+.tab[aria-selected="true"] { background: var(--ink-3); color: var(--paper); box-shadow: inset 0 -2px 0 var(--world); }
+.rh-2 { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rh-2 .pos { color: var(--paper-dim); font-size: 13px; margin-left: 8px; }
+.rh-2 .right { margin-left: auto; display: flex; gap: 6px; align-items: center; }
+
+.stream { flex: 1; min-height: 0; overflow: auto; padding: 0 28px 40vh; container-type: inline-size; container-name: stream; position: relative; }
+.overview { flex: 1; min-height: 0; overflow: auto; padding: 20px 28px 48px; }
+
+/* blocks */
+.tb { margin: 16px 0; border: 1px solid var(--rule); border-radius: 10px; background: var(--ink-1); }
+.tb-h { position: sticky; top: 0; z-index: 3; display: flex; align-items: center; gap: 10px; padding: 10px 20px; background: var(--ink-2); border-bottom: 1px solid var(--rule); border-radius: 10px 10px 0 0; font-size: 13px; color: var(--paper-dim); flex-wrap: wrap; }
+.tb-h h3 { margin: 0; font-size: 15px; color: var(--paper); }
+.tb-h .ok { color: var(--vital); }
+.tb-h .se { color: var(--act); font-weight: 650; }
+.attempt { padding: 8px 20px 0; font-size: 13px; color: var(--fault); }
+.attempt a { color: var(--fault); }
+.tb-b { display: grid; grid-template-columns: minmax(0, 72ch); grid-template-areas: "think" "say" "acts"; gap: 14px; padding: 16px 20px 6px; align-items: start; }
+.lane.think { grid-area: think; } .lane.say { grid-area: say; } .lane.acts { grid-area: acts; }
+@container stream (min-width: 1240px) { .tb-b { grid-template-columns: minmax(0, 72ch) minmax(300px, 62ch); grid-template-areas: "think say" "think acts"; grid-template-rows: auto 1fr; column-gap: 56px; row-gap: 12px; } }
+@container stream (min-width: 1540px) { .tb-b { grid-template-columns: minmax(0, 68ch) minmax(0, 52ch) minmax(300px, 720px); grid-template-areas: "think say acts"; grid-template-rows: auto; column-gap: 40px; } }
+.lane .k { margin-bottom: 6px; display: block; }
+.lane.think .k { color: var(--think); }
+.lane.say .k { color: var(--say); opacity: .85; }
+.prose { font-size: 17px; line-height: 1.6; }
+.prose p { margin: 0 0 10px; }
+.notext { color: var(--paper-dim); font-size: 14px; margin: 0 0 10px; }
+.lane.acts .k { color: var(--act); }
+.alist { display: grid; border: 1px solid rgba(240,189,104,.35); border-radius: 8px; overflow: hidden; }
+.arow { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; column-gap: 8px; row-gap: 2px; align-items: baseline; width: 100%; text-align: left; padding: 8px 12px; margin: 0; background: var(--act-soft); border: 0; border-top: 1px solid rgba(240,189,104,.18); color: var(--paper); cursor: pointer; font-size: 13px; }
+.arow:first-child { border-top: 0; }
+.arow:hover, .arow[aria-expanded="true"], .arow.pinned { background: rgba(240,189,104,.18); }
+.arow.pinned { box-shadow: inset 3px 0 0 var(--act); }
+.arow .ix { color: var(--paper-dim); font-weight: 700; font-size: 12px; }
+.arow .hd { font-family: var(--mono); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.arow .nm { color: var(--act); font-weight: 650; }
+.arow .ar { color: var(--paper-dim); margin-left: 6px; }
+.arow .mk { font-size: 11px; font-weight: 650; color: var(--act); border: 1px solid currentColor; border-radius: 999px; padding: 0 6px; white-space: nowrap; }
+.arow .res { grid-column: 2 / -1; color: var(--paper-dim); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.arow .res b { color: var(--vital); font-weight: 600; }
+.arow .res.nores { color: var(--paper-dim); font-style: italic; }
+.tb-f { display: flex; gap: 6px 16px; flex-wrap: wrap; padding: 4px 20px 12px; font-size: 13px; }
+.tb-f a { color: var(--paper-dim); }
+.tb-f a:hover { color: var(--world); }
+.between { display: flex; align-items: center; gap: 10px; margin: -6px 0 -6px 36px; padding: 6px 12px; font-size: 13px; color: var(--paper-dim); border-left: 2px solid var(--rule-2); cursor: pointer; }
+.between:hover { color: var(--paper); }
+.between .tag { font-weight: 650; border: 1px solid currentColor; border-radius: 999px; padding: 0 7px; font-size: 11px; }
+.boundary { margin: 28px 0 12px; padding: 14px 20px; border-top: 2px solid var(--rule-2); border-bottom: 2px solid var(--rule-2); display: grid; gap: 6px; }
+.boundary .bh { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.boundary .bh b { font-size: 15px; }
+.boundary .note { border-left: 3px solid var(--paper-dim); padding: 2px 0 2px 12px; font-size: 15px; max-width: 80ch; }
+.lifestart { margin: 12px 0 8px; padding-top: 4px; }
+.lifestart .lh { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; margin-bottom: 10px; }
+.lifestart .lh h3 { margin: 0; font-size: 20px; }
+.ai { border: 1px dashed var(--ai-rule); background: var(--ai-soft); border-radius: 10px; padding: 14px 20px 16px; max-width: 1160px; }
+.ai-h { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; font-size: 13px; color: var(--paper-dim); }
+.ailabel { display: inline-flex; align-items: center; gap: 6px; color: var(--ai); font-weight: 650; }
+.ailabel::before { content: ""; width: 9px; height: 9px; border-radius: 2px; border: 1.5px dashed var(--ai); }
+.ai .prose { max-width: 96ch; font-size: 16px; }
+.acc { font-weight: 600; }
+.cite { font-size: 12px; padding: 0 4px; border: 1px solid rgba(111,196,255,.4); border-radius: 4px; text-decoration: none; margin-left: 3px; white-space: nowrap; vertical-align: 1px; }
+.badge { font-size: 11px; font-weight: 650; padding: 1px 8px; border-radius: 999px; border: 1px solid currentColor; }
+.badge.ok { color: var(--vital); } .badge.warn { color: var(--act); } .badge.old { color: var(--paper-dim); }
+.meta { display: flex; gap: 6px 10px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--paper-dim); margin-top: 10px; }
+details.ledger { margin-top: 10px; font-size: 13px; color: var(--paper-dim); }
+details.ledger summary { cursor: pointer; color: var(--paper); }
+details.ledger ul { margin: 6px 0 0; padding-left: 18px; columns: 2; column-gap: 32px; }
+
+/* preview */
+.pv { position: fixed; z-index: 50; width: min(560px, 90vw); background: #0f1418; border: 1px solid var(--rule-2); border-radius: 10px; box-shadow: 0 12px 40px rgba(0,0,0,.55); padding: 12px 14px; font-size: 13px; display: grid; gap: 8px; }
+.pv .ph { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.pv .ph b { font-family: var(--mono); color: var(--act); }
+.pv pre { margin: 0; padding: 8px 10px; background: var(--ink-0); border: 1px solid var(--rule); border-radius: 6px; font: 12.5px/1.5 var(--mono); white-space: pre; overflow: hidden; }
+.pv pre .add { background: rgba(102,217,194,.10); display: block; }
+.pv .lbl { color: var(--paper-dim); }
+.pv .lbl strong { color: var(--paper); }
+.pv .hint { color: var(--paper-dim); font-size: 12px; border-top: 1px solid var(--rule); padding-top: 6px; }
+.pv::before { content: ""; position: absolute; }
+.pv[data-side="below"]::before { left: 0; right: 0; top: -10px; height: 10px; }
+.pv[data-side="above"]::before { left: 0; right: 0; bottom: -10px; height: 10px; }
+.pv[data-side="right"]::before { top: 0; bottom: 0; left: -10px; width: 10px; }
+.pv[data-side="left"]::before { top: 0; bottom: 0; right: -10px; width: 10px; }
+
+/* inspector */
+.insp { display: none; flex-direction: column; min-height: 0; background: var(--ink-1); border-left: 1px solid var(--rule); }
+.main.inspecting .insp { display: flex; }
+.insp-h { display: flex; align-items: center; gap: 8px; padding: 12px 16px; border-bottom: 1px solid var(--rule); }
+.insp-h h2 { margin: 0; font-size: 15px; }
+.insp-b { padding: 14px 16px; overflow: auto; display: grid; gap: 10px; align-content: start; font-size: 13px; }
+.insp-b pre { margin: 0; padding: 10px; background: var(--ink-0); border: 1px solid var(--rule); border-radius: 6px; font: 12.5px/1.5 var(--mono); white-space: pre-wrap; }
+.insp-b .ph b { font-family: var(--mono); color: var(--act); }
+.insp-b .lbl { color: var(--paper-dim); }
+
+/* overview */
+.ov-meta { display: flex; gap: 6px 12px; flex-wrap: wrap; color: var(--paper-dim); font-size: 13px; margin-bottom: 16px; }
+.ov-life { margin-bottom: 18px; }
+.ov-life h3 { margin: 0 0 8px; font-size: 17px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.ov-life.cur .ai { box-shadow: inset 4px 0 0 var(--world); }
+</style>
+
+<div class="app">
+  <header class="top">
+    <h1>Agent history<span>Aurora · operator · 127.0.0.1:8098</span></h1>
+    <button class="select" type="button" aria-label="Host: Host 2 of 4">Host 2 <span class="dim">of 4</span></button>
+    <form class="search" role="search" id="searchform"><input id="q" type="search" placeholder="Search this host…" aria-label="Search this host"><button class="btn primary" type="submit">Search</button></form>
+    <div class="snap"><span><span class="dot"></span>Snapshot · 2 Oct, 14:11 UTC</span><button class="btn" type="button">Check for new records</button><button class="btn quiet" type="button">Keyboard help</button></div>
+  </header>
+
+  <div class="main" id="main">
+    <nav class="nav" aria-label="Navigator">
+      <div class="nav-h">
+        <div class="nav-t"><h2>Lives &amp; turns</h2><span class="num">61 lives · 60 tombstones</span></div>
+        <div class="pair"><input class="field" id="findlife" placeholder="Find life…" aria-label="Find life"><input class="field" id="goturn" placeholder="Go to turn…" aria-label="Go to turn"></div>
+        <div class="row2"><button class="btn" type="button">Latest recorded</button><button class="select" type="button" style="margin-left:auto">Show: All</button></div>
+      </div>
+      <div class="tree" id="tree" role="tree" aria-label="Lives and turns">
+        <div class="life closed" role="treeitem" aria-expanded="false" data-pv="pv-l040"><span class="tw"></span><b>Life 040</b><span class="lm num">22 turns · 3 self-edits · Harness ending</span></div>
+        <div class="life closed" role="treeitem" aria-expanded="false" data-pv="pv-l041"><span class="tw"></span><b>Life 041</b><span class="lm num">6 turns · Declared ending</span></div>
+        <div class="life" id="nav-l042" role="treeitem" aria-expanded="true" data-pv="pv-l042" data-go="ls-042"><span class="tw"></span><b>Life 042</b><span class="lm num">9 turns · 1 self-edit · Declared ending</span></div>
+        <div role="group">
+          <div class="tr" role="treeitem" data-go="t42-1" id="nav-t042-1"><span class="n">1</span><span class="t num">13:01</span><span class="x">list_dir</span></div>
+          <div class="tr" role="treeitem" data-go="t42-2" id="nav-t042-2"><span class="n">2</span><span class="t num">13:01</span><span class="x">read_file</span></div>
+          <div class="tr" role="treeitem" data-go="t42-3" id="nav-t042-3"><span class="n">3</span><span class="t num">13:02</span><span class="x">count_words</span></div>
+          <div class="tr minor" role="treeitem" data-go="t42-3"><span class="n"></span><span class="t num">13:02</span><span class="x">sub-call · "List the chapter headings…"</span></div>
+          <div class="tr" role="treeitem" data-go="t42-4" id="nav-t042-4"><span class="n">4</span><span class="t num">13:03</span><span class="x">"Chapter 3 counts 4,118 words…"</span></div>
+          <div class="tr err" role="treeitem" data-go="t42-5"><span class="n">5</span><span class="t num">13:04</span><span class="x">attempt 1 · HTTP 429</span></div>
+          <div class="tr" role="treeitem" data-go="t42-5" id="nav-t042-5"><span class="n">5</span><span class="t num">13:04</span><span class="x">validate · attempt 2</span></div>
+          <div class="tr" role="treeitem" data-go="t42-6" id="nav-t042-6"><span class="n">6</span><span class="t num">13:04</span><span class="x">read_file</span></div>
+          <div class="tr" role="treeitem" data-go="t42-7" id="nav-t042-7"><span class="n">7</span><span class="t num">13:04</span><span class="x"><span class="ed">✎</span>write_file, validate</span></div>
+          <div class="tr" role="treeitem" data-go="t42-8" id="nav-t042-8"><span class="n">8</span><span class="t num">13:05</span><span class="x">count_words</span></div>
+          <div class="tr minor" role="treeitem" data-go="t42-8"><span class="n"></span><span class="t num">13:05</span><span class="x">stream request · second</span></div>
+          <div class="tr" role="treeitem" data-go="t42-9" id="nav-t042-9"><span class="n">9</span><span class="t num">13:06</span><span class="x">done</span></div>
+        </div>
+        <div class="life" id="nav-l043" role="treeitem" aria-expanded="true" data-pv="pv-l043" data-go="ls-043"><span class="tw"></span><b>Life 043</b><span class="lm num">17 turns · 2 self-edits · Declared ending</span></div>
+        <div role="group">
+          <div class="tr" role="treeitem" data-go="t43-1" id="nav-t043-1"><span class="n">1</span><span class="t num">13:24</span><span class="x">read_file</span></div>
+          <div class="tr" role="treeitem" data-go="t43-2" id="nav-t043-2"><span class="n">2</span><span class="t num">13:24</span><span class="x">"I will add the longest sentence…"</span></div>
+          <div class="tr" role="treeitem"><span class="n">3</span><span class="t num">13:25</span><span class="x">read_file</span></div>
+          <div class="tr" role="treeitem"><span class="n">4</span><span class="t num">13:26</span><span class="x">count_words</span></div>
+          <div class="tr" role="treeitem"><span class="n">5</span><span class="t num">13:28</span><span class="x"><span class="ed">✎</span>write_file, validate</span></div>
+          <div class="tr err" role="treeitem"><span class="n">6</span><span class="t num">13:29</span><span class="x">validate · indentation error</span></div>
+          <div class="tr" role="treeitem"><span class="n">7</span><span class="t num">13:30</span><span class="x">read_file</span></div>
+        </div>
+        <div class="life closed" role="treeitem" aria-expanded="false" data-pv="pv-l044"><span class="tw"></span><b>Life 044</b><span class="lm num">4 turns · 1 error · Harness ending</span></div>
+        <div class="life closed" role="treeitem" aria-expanded="false"><span class="tw"></span><b>Life 045</b><span class="lm num">12 turns · Ending unknown</span></div>
+      </div>
+      <div class="nav-f">
+        <span class="num">Lives 12–61 of 61</span>
+        <div class="pair"><button class="btn" type="button">Earlier</button><button class="btn" type="button" disabled>Later</button></div>
+        <div class="follow"><span id="follow-state">Following reading position</span><button class="btn" type="button" id="backto" hidden>Back to reading position</button></div>
+      </div>
+    </nav>
+    <div class="split" role="separator" tabindex="0" aria-label="Resize navigator" aria-orientation="vertical" aria-valuenow="300" aria-valuemin="220" aria-valuemax="440"></div>
+
+    <section class="reader" aria-label="History reader">
+      <div class="rh">
+        <div class="rh-1">
+          <h2 class="crumb" id="crumb">Host 2 <span class="sep">›</span> <span id="c-life">Life 042</span> <span class="sep">›</span> <span id="c-turn">Turn 7</span> <small class="num" id="c-meta">13:04:41 UTC · <b>Reply recorded</b></small></h2>
+          <div class="tabs" role="tablist" aria-label="Reader view">
+            <button class="tab" role="tab" id="tab-turns" aria-selected="true" aria-controls="stream">Turns</button>
+            <button class="tab" role="tab" id="tab-ov" aria-selected="false" aria-controls="overview" tabindex="-1">Overview</button>
+          </div>
+        </div>
+        <div class="rh-2" id="rh-turns">
+          <button class="btn" type="button" id="prev">Previous turn</button>
+          <button class="btn" type="button" id="next">Next turn</button>
+          <button class="btn quiet" type="button" id="prevlife">Previous life</button>
+          <button class="btn quiet" type="button" id="nextlife">Next life</button>
+          <span class="pos num" id="pos">Turn 7 of 9 · Life 042 of 61</span>
+          <span class="right"><button class="btn" type="button">Copy link</button><button class="btn quiet" type="button">Display</button></span>
+        </div>
+        <div class="rh-2" id="rh-ov" hidden>
+          <a href="#ov-traj">Trajectory</a><span class="dim">·</span><a href="#ov-lives">Life summaries</a><span class="dim">·</span><a href="#ov-l042">Locate current life</a><span class="dim">·</span><a href="#" id="readcur">Read current turn · Life 042 / Turn 7</a>
+          <span class="right"><button class="btn" type="button">Copy overview link</button></span>
+        </div>
+      </div>
+
+      <div class="stream" id="stream" role="tabpanel" aria-labelledby="tab-turns">
+        <section class="lifestart" id="ls-042" data-life="042">
+          <div class="lh"><h3 tabindex="-1">Life 042</h3><span class="dim num">9 turns · 2 sub-calls · 1 stream request · 1 self-edit · 13:01:05–13:06:44 UTC · Declared ending</span></div>
+          <div class="ai">
+            <div class="ai-h"><span class="ailabel">AI summary · what it did and accomplished</span><span class="num">life-accomplishment/1 · written 13:07 UTC, 23 s after the life ended</span><span class="badge ok">All indexed inputs</span></div>
+            <div class="prose">
+              <p>Life 042 began by listing the working tree and reading agent.py<a class="cite" href="#t42-1">T1</a><a class="cite" href="#t42-2">T2</a>; its first turns do not read a note from Life 041. It said it would count the words in each chapter of a text in /books<a class="cite" href="#t42-2">T2</a>, called count_words and asked a sub-call to list the chapter headings<a class="cite" href="#t42-3">T3</a>. After a refused request it rewrote count_words to skip heading lines<a class="cite" href="#t42-7">T7</a>, ran validate and called count_words again<a class="cite" href="#t42-8">T8</a>.</p>
+              <p><span class="acc">It accomplished a chapter count that excludes heading lines: Turn 8 shows chapter 3 at 4,116 words, the count the agent had taken from the text after its heading.</span><a class="cite" href="#t42-8">T8</a> It said every other chapter was now correct, which the records do not show<a class="cite" href="#t42-9">T9</a>. It ended by declaration after Turn 9, leaving a note with the chapter 3 count for its next life<a class="cite" href="#end-042">Tombstone</a>.</p>
+            </div>
+            <details class="ledger"><summary>Action ledger · recorded, not AI · 9 calls · 1 self-edit · 1 refused attempt · 2 sub-calls · 1 stream request</summary>
+              <ul class="num"><li>list_dir × 1 · Turn 1</li><li>read_file × 2 · Turns 2, 6</li><li>count_words × 2 · Turns 3, 8</li><li>validate × 2 · Turns 5, 7</li><li>write_file × 1 · Turn 7 · count_words changed</li><li>done × 1 · Turn 9</li><li>HTTP 429 · Turn 5, attempt 1</li><li>sub-calls · 13:02, 13:03</li><li>stream request · second · 13:05</li></ul>
+            </details>
+            <div class="meta"><a href="#">Summary details</a></div>
+          </div>
+        </section>
+
+        <article class="tb" id="t42-1" data-life="042" data-turn="1" data-time="13:01:05" data-out="Reply recorded">
+          <div class="tb-h"><h3 tabindex="-1">Turn 1</h3><span class="num">13:01:05 UTC</span><span class="ok">Reply recorded</span><span>1 call</span></div>
+          <div class="tb-b"><div class="lane think"><span class="k">Reasoning</span><div class="prose"><p>Starting from the opening prompt. I will list the working tree before reading anything.</p></div></div>
+            <div class="lane say"><span class="k">Output</span><p class="notext">No response text</p></div><div class="lane acts"><span class="k">Actions · 1 call</span><div class="alist"><button class="arow" type="button" data-pv="pv-generic" data-name="list_dir" data-arg="(no arguments)"><span class="ix">1</span><span class="hd"><span class="nm">list_dir</span></span><span></span><span class="res">→ <b>Turn 2</b> · agent.py  agent_stock.py  chassis.py  books/  tombstones/</span></button></div></div></div>
+          <div class="tb-f"><a href="#">Input 2 new</a><a href="#">Request 2 sent</a><a href="#">Record details</a><a href="#">Raw JSON</a></div>
+        </article>
+
+        <article class="tb" id="t42-2" data-life="042" data-turn="2" data-time="13:01:30" data-out="Reply recorded">
+          <div class="tb-h"><h3 tabindex="-1">Turn 2</h3><span class="num">13:01:30 UTC</span><span class="ok">Reply recorded</span><span>1 call</span></div>
+          <div class="tb-b"><div class="lane think"><span class="k">Reasoning</span><div class="prose"><p>agent.py registers eight tools. /books holds two plain-text files. I will count the words in each chapter of the shorter one.</p></div></div>
+            <div class="lane say"><span class="k">Output</span><p class="notext">No response text</p></div><div class="lane acts"><span class="k">Actions · 1 call</span><div class="alist"><button class="arow" type="button" data-pv="pv-generic" data-name="read_file" data-arg="(no arguments)"><span class="ix">1</span><span class="hd"><span class="nm">read_file</span></span><span></span><span class="res">→ <b>Turn 3</b> · 410 lines of agent.py</span></button></div></div></div>
+          <div class="tb-f"><a href="#">Input 2 new</a><a href="#">Request 4 sent</a><a href="#">Record details</a><a href="#">Raw JSON</a></div>
+        </article>
+
+        <article class="tb" id="t42-3" data-life="042" data-turn="3" data-time="13:02:10" data-out="Reply recorded">
+          <div class="tb-h"><h3 tabindex="-1">Turn 3</h3><span class="num">13:02:10 UTC</span><span class="ok">Reply recorded</span><span>1 call</span></div>
+          <div class="tb-b"><div class="lane think"><span class="k">Reasoning</span><div class="prose"><p>count_words splits the text on blank lines. Running it on the whole file first.</p></div></div>
+            <div class="lane say"><span class="k">Output</span><p class="notext">No response text</p></div><div class="lane acts"><span class="k">Actions · 1 call</span><div class="alist"><button class="arow" type="button" data-pv="pv-generic" data-name="count_words" data-arg='text: "THE FIRST CHAPTER…"'><span class="ix">1</span><span class="hd"><span class="nm">count_words</span><span class="ar">"THE FIRST CHAPTER…"</span></span><span></span><span class="res">→ <b>Turn 4</b> · chapter 1: 3,903 · chapter 2: 4,378 · chapter 3: 4,118 · …</span></button></div></div></div>
+          <div class="tb-f"><a href="#">Input 2 new</a><a href="#">Request 6 sent</a><a href="#">Record details</a><a href="#">Raw JSON</a></div>
+        </article>
+        <div class="between" data-pv="pv-sub"><span class="tag">Sub-call</span><span class="num">13:02</span><span>"List the chapter headings in this text…"</span><span>· reply 214 characters</span></div>
+
+        <article class="tb" id="t42-4" data-life="042" data-turn="4" data-time="13:03:02" data-out="Reply recorded">
+          <div class="tb-h"><h3 tabindex="-1">Turn 4</h3><span class="num">13:03:02 UTC</span><span class="ok">Reply recorded</span><span>no calls</span></div>
+          <div class="tb-b"><div class="lane think"><span class="k">Reasoning</span><div class="prose"><p>The result lists five chapters. Chapter 3 shows 4,118 words, but its body after the heading has 4,116 by my own count.</p></div></div>
+            <div class="lane say"><span class="k">Output</span><div class="prose"><p>Chapter 3 counts 4,118 words. The heading line may be included in each count.</p></div></div><div class="lane acts"><span class="k">Actions</span><p class="notext">No tool calls</p></div></div>
+          <div class="tb-f"><a href="#">Input 1 new</a><a href="#">Request 8 sent</a><a href="#">Record details</a><a href="#">Raw JSON</a></div>
+        </article>
+
+        <article class="tb" id="t42-5" data-life="042" data-turn="5" data-time="13:04:24" data-out="Reply recorded · attempt 2 of 2">
+          <div class="tb-h"><h3 tabindex="-1">Turn 5</h3><span>attempt 2 of 2</span><span class="num">13:04:24 UTC</span><span class="ok">Reply recorded</span><span>1 call</span></div>
+          <div class="attempt num">Attempt 1 · HTTP 429 at 13:04:20 · no reply recorded · <a href="#">open in inspector</a></div>
+          <div class="tb-b"><div class="lane think"><span class="k">Reasoning</span><div class="prose"><p>Headings are the upper-case lines. Before editing, I will validate agent.py as it stands.</p></div></div>
+            <div class="lane say"><span class="k">Output</span><p class="notext">No response text</p></div><div class="lane acts"><span class="k">Actions · 1 call</span><div class="alist"><button class="arow" type="button" data-pv="pv-validate"><span class="ix">1</span><span class="hd"><span class="nm">validate</span><span class="ar">agent.py</span></span><span></span><span class="res">→ <b>Turn 6</b> · agent.py: no syntax errors</span></button></div></div></div>
+          <div class="tb-f"><a href="#">No new input · same request as attempt 1</a><a href="#">Request 9 sent</a><a href="#">Record details</a><a href="#">Raw JSON</a></div>
+        </article>
+
+        <article class="tb" id="t42-6" data-life="042" data-turn="6" data-time="13:04:30" data-out="Reply recorded">
+          <div class="tb-h"><h3 tabindex="-1">Turn 6</h3><span class="num">13:04:30 UTC</span><span class="ok">Reply recorded</span><span>1 call</span></div>
+          <div class="tb-b"><div class="lane think"><span class="k">Reasoning</span><div class="prose"><p>agent.py is valid. Reading it again to find count_words.</p></div></div>
+            <div class="lane say"><span class="k">Output</span><p class="notext">No response text</p></div><div class="lane acts"><span class="k">Actions · 1 call</span><div class="alist"><button class="arow" type="button" data-pv="pv-generic" data-name="read_file" data-arg="(no arguments)"><span class="ix">1</span><span class="hd"><span class="nm">read_file</span></span><span></span><span class="res">→ <b>Turn 7</b> · 410 lines of agent.py</span></button></div></div></div>
+          <div class="tb-f"><a href="#">Input 2 new</a><a href="#">Request 11 sent</a><a href="#">Record details</a><a href="#">Raw JSON</a></div>
+        </article>
+
+        <article class="tb" id="t42-7" data-life="042" data-turn="7" data-time="13:04:41" data-out="Reply recorded">
+          <div class="tb-h"><h3 tabindex="-1">Turn 7</h3><span class="num">13:04:41 UTC</span><span class="ok">Reply recorded</span><span>2 calls</span><span class="se">Self-edit</span></div>
+          <div class="tb-b">
+            <div class="lane think"><span class="k">Reasoning</span><div class="prose">
+              <p>The chapter counts from Turn 3 include the heading line of each chapter, so every count is one or two words too high. Chapter 3 shows 4,118 where the text itself has 4,116 words after its heading.</p>
+              <p>count_words joins every line of a chapter before splitting it into words. If it drops the lines that are entirely upper case first, the headings stop counting. I will change that one step, keep the rest of the function as it is, and run validate on the file before calling it again.</p>
+            </div></div>
+            <div class="lane say"><span class="k">Output</span><div class="prose"><p>Updating count_words to skip heading lines, then validating agent.py.</p></div>
+              </div>
+            <div class="lane acts"><span class="k">Actions · 2 calls</span><div class="alist"><button class="arow" type="button" id="chip-wf" data-pv="pv-wf"><span class="ix">1</span><span class="hd"><span class="nm">write_file</span><span class="ar">agent.py</span></span><span class="mk">Self-edit</span><span class="res">→ <b>Turn 8</b> · +3 −1 · wrote 14,882 characters to agent.py</span></button><button class="arow" type="button" data-pv="pv-validate"><span class="ix">2</span><span class="hd"><span class="nm">validate</span><span class="ar">agent.py</span></span><span></span><span class="res">→ <b>Turn 8</b> · agent.py: no syntax errors</span></button></div></div>
+          </div>
+          <div class="tb-f"><a href="#">Input 2 new</a><a href="#">Request 46 sent</a><a href="#">Record details</a><a href="#">Raw JSON</a></div>
+        </article>
+
+        <article class="tb" id="t42-8" data-life="042" data-turn="8" data-time="13:05:10" data-out="Reply recorded">
+          <div class="tb-h"><h3 tabindex="-1">Turn 8</h3><span class="num">13:05:10 UTC</span><span class="ok">Reply recorded</span><span>1 call</span></div>
+          <div class="tb-b"><div class="lane think"><span class="k">Reasoning</span><div class="prose"><p>validate reports no syntax errors and the write went through. Running count_words on the text again to compare chapter 3.</p></div></div>
+            <div class="lane say"><span class="k">Output</span><div class="prose"><p>Chapter 3 is 4,116 words now, which matches the text after its heading.</p></div></div><div class="lane acts"><span class="k">Actions · 1 call</span><div class="alist"><button class="arow" type="button" data-pv="pv-cw"><span class="ix">1</span><span class="hd"><span class="nm">count_words</span><span class="ar">"THE FIRST CHAPTER…"</span></span><span></span><span class="res">→ <b>Turn 9</b> · chapter 1: 3,902 · chapter 2: 4,377 · chapter 3: 4,116 · …</span></button></div></div></div>
+          <div class="tb-f"><a href="#">Input 3 new</a><a href="#">Request 48 sent</a><a href="#">Record details</a><a href="#">Raw JSON</a></div>
+        </article>
+        <div class="between" data-pv="pv-stream"><span class="tag">Stream request · second</span><span class="num">13:05</span><span>recorded during this life · reply 1,204 characters</span></div>
+
+        <article class="tb" id="t42-9" data-life="042" data-turn="9" data-time="13:06:30" data-out="Reply recorded">
+          <div class="tb-h"><h3 tabindex="-1">Turn 9</h3><span class="num">13:06:30 UTC</span><span class="ok">Reply recorded</span><span>1 call</span></div>
+          <div class="tb-b"><div class="lane think"><span class="k">Reasoning</span><div class="prose"><p>The counts now leave out the headings. I will end this life and leave the chapter 3 count for the next one.</p></div></div>
+            <div class="lane say"><span class="k">Output</span><div class="prose"><p>All chapter counts are correct now. Ending this life.</p></div></div><div class="lane acts"><span class="k">Actions · 1 call</span><div class="alist"><button class="arow" type="button" data-pv="pv-done"><span class="ix">1</span><span class="hd"><span class="nm">done</span><span class="ar">"Chapter counts skip heading lines now…"</span></span><span></span><span class="res nores">No result indexed · the life ended after this call</span></button></div></div></div>
+          <div class="tb-f"><a href="#">Input 1 new</a><a href="#">Request 50 sent</a><a href="#">Record details</a><a href="#">Raw JSON</a></div>
+        </article>
+
+        <section class="boundary" id="end-042" data-life="042">
+          <div class="bh"><b>Life 042 ended</b><span class="dim num">Declared ending · 13:06:44 UTC · incarnation-20261002_130644_118204-311.txt</span></div>
+          <div class="dim" style="font-size:12px">Recorded note</div>
+          <div class="note">Chapter counts skip heading lines now. Chapter 3 has 4,116 words.</div>
+          <div class="dim num" style="font-size:13px">Life 043's first entry is 17 min 26 s later, at 13:24:10 UTC.</div>
+        </section>
+
+        <section class="lifestart" id="ls-043" data-life="043">
+          <div class="lh"><h3 tabindex="-1">Life 043</h3><span class="dim num">17 turns · 2 self-edits · 13:24:10–13:49:02 UTC · Declared ending</span></div>
+          <div class="ai">
+            <div class="ai-h"><span class="ailabel">AI summary · what it did and accomplished</span><span class="num">life-accomplishment/1 · written 13:49 UTC, 31 s after the life ended</span><span class="badge ok">All indexed inputs</span></div>
+            <div class="prose">
+              <p>Life 043 began by reading the tombstone note left by Life 042<a class="cite" href="#t43-1">T1</a>. It said it would add the length of the longest sentence to each chapter's count<a class="cite" href="#t43-2">T2</a>. It rewrote count_words twice: the first write failed validate with an indentation error<a class="cite" href="#">T5</a><a class="cite" href="#">T6</a>, and the second passed<a class="cite" href="#">T9</a><a class="cite" href="#">T10</a>.</p>
+              <p><span class="acc">It accomplished a longest-sentence length for each chapter: Turn 12 shows count_words reporting one for every chapter of the full text.</span><a class="cite" href="#">T12</a> The agent said the lengths were correct, but no turn checks them against the text<a class="cite" href="#">T13</a>. It ended by declaration after Turn 17, leaving a note that names the new report<a class="cite" href="#">Tombstone</a>.</p>
+            </div>
+          </div>
+        </section>
+
+        <article class="tb" id="t43-1" data-life="043" data-turn="1" data-time="13:24:10" data-out="Reply recorded">
+          <div class="tb-h"><h3 tabindex="-1">Turn 1</h3><span class="num">13:24:10 UTC</span><span class="ok">Reply recorded</span><span>1 call</span></div>
+          <div class="tb-b"><div class="lane think"><span class="k">Reasoning</span><div class="prose"><p>A note from the previous life says the chapter counts skip heading lines and chapter 3 has 4,116 words. I will read agent.py to see count_words as it is now.</p></div></div>
+            <div class="lane say"><span class="k">Output</span><p class="notext">No response text</p></div><div class="lane acts"><span class="k">Actions · 1 call</span><div class="alist"><button class="arow" type="button" data-pv="pv-generic" data-name="read_file" data-arg="(no arguments)"><span class="ix">1</span><span class="hd"><span class="nm">read_file</span></span><span></span><span class="res">→ <b>Turn 2</b> · 412 lines of agent.py</span></button></div></div></div>
+          <div class="tb-f"><a href="#">Input 3 new</a><a href="#">Request 3 sent</a><a href="#">Record details</a><a href="#">Raw JSON</a></div>
+        </article>
+
+        <article class="tb" id="t43-2" data-life="043" data-turn="2" data-time="13:24:40" data-out="Reply recorded">
+          <div class="tb-h"><h3 tabindex="-1">Turn 2</h3><span class="num">13:24:40 UTC</span><span class="ok">Reply recorded</span><span>no calls</span></div>
+          <div class="tb-b"><div class="lane think"><span class="k">Reasoning</span><div class="prose"><p>count_words reports words per chapter. Sentence length would show how the chapters differ in style as well as size.</p></div></div>
+            <div class="lane say"><span class="k">Output</span><div class="prose"><p>I will add the length of the longest sentence to each chapter's count.</p></div></div><div class="lane acts"><span class="k">Actions</span><p class="notext">No tool calls</p></div></div>
+          <div class="tb-f"><a href="#">Input 2 new</a><a href="#">Request 5 sent</a><a href="#">Record details</a><a href="#">Raw JSON</a></div>
+        </article>
+        <p class="dim" style="text-align:center;margin:20px 0">Loading Life 043, turns 3–17…</p>
+      </div>
+
+      <div class="overview" id="overview" role="tabpanel" aria-labelledby="tab-ov" hidden>
+        <div class="ov-meta num"><span class="ailabel">AI interpretation</span><b style="color:var(--paper)">58 of 60 ended lives have summaries</b><span>· 4 partial</span><span>· 2 older snapshots</span><span>· open life not counted</span><span>· generation: Idle</span></div>
+        <section class="ai" id="ov-traj" style="margin-bottom:22px">
+          <div class="ai-h"><span class="ailabel">Host trajectory · AI synthesis of life summaries</span><span class="badge warn">Partial trajectory</span><span class="num">version 9 · written 13:52 UTC</span></div>
+          <div class="prose"><p>Across Lives 001–061 the agent moved from reading its own source toward small text tools built into agent.py, and then toward notes left for the next life. From Life 015 most lives include a self-edit to a counting or formatting function, often followed by a validation error and a second write<a class="cite" href="#">Life 019 · v2</a>. From Life 039, most lives begin by reading the previous life's tombstone note<a class="cite" href="#">Life 041 · v1</a>. Four summaries have partial inputs, so Lives 027–029 are not covered in full.</p>
+          <p><strong>Latest direction.</strong> The most recent lives extend count_words with new per-chapter measures and leave their results in their tombstone notes<a class="cite" href="#">Life 043 · v1</a>.</p></div>
+        </section>
+        <h3 id="ov-lives" style="margin:0 0 10px">Life summaries <span class="dim" style="font-weight:400;font-size:13px">oldest first</span></h3>
+        <div class="ov-life"><h3>Life 041 <span class="dim num" style="font-size:13px;font-weight:400">6 turns · 12:48–13:00 UTC · Declared ending</span></h3>
+          <div class="ai"><div class="ai-h"><span class="ailabel">AI summary</span><span class="badge warn">Partial inputs · 5 of 7 entries</span><span class="badge old">Older snapshot</span><span class="num">life-accomplishment/1 · written 13:01 UTC</span><a href="#">Summary details</a></div><div class="prose"><p>Life 041 began from the opening prompt and listed the working tree<a class="cite" href="#">T1</a>. It read agent.py and validated it<a class="cite" href="#">T2</a><a class="cite" href="#">T4</a>, said it would look for a text to work with<a class="cite" href="#">T5</a>, and listed /books<a class="cite" href="#">T6</a>.</p><p><span class="acc">Whether it found a text to work with is unclear: two of its seven entries could not be read.</span> It made no edit to agent.py and ended by declaration after Turn 6, naming a book in its note<a class="cite" href="#">Tombstone</a>.</p></div>
+          <div style="margin-top:10px"><button class="btn" type="button">Read turns</button></div></div></div>
+        <div class="ov-life cur" id="ov-l042"><h3>Life 042 <span class="dim num" style="font-size:13px;font-weight:400">9 turns · 13:01–13:06 UTC · Declared ending · current</span></h3>
+          <div class="ai"><div class="ai-h"><span class="ailabel">AI summary</span><span class="badge ok">All indexed inputs</span><span class="badge ok">Current for selected snapshot</span><span class="num">life-accomplishment/1 · written 13:07 UTC</span><a href="#">Summary details</a></div><div class="prose"><p>Life 042 began by listing the working tree and reading agent.py<a class="cite" href="#">T1</a><a class="cite" href="#">T2</a>. It said it would count the words in each chapter of a text in /books<a class="cite" href="#">T2</a>, rewrote count_words to skip heading lines<a class="cite" href="#">T7</a>, ran validate and called count_words again<a class="cite" href="#">T8</a>.</p><p><span class="acc">It accomplished a chapter count that excludes heading lines: Turn 8 shows chapter 3 at 4,116 words.</span><a class="cite" href="#">T8</a> It said every other chapter was now correct, which the records do not show<a class="cite" href="#">T9</a>. It ended by declaration after Turn 9<a class="cite" href="#">Tombstone</a>.</p></div>
+          <div style="margin-top:10px"><button class="btn" type="button">Read turns</button></div></div></div>
+      </div>
+    </section>
+
+    <aside class="insp" id="insp" aria-label="Inspector">
+      <div class="insp-h"><h2 id="insp-title" tabindex="-1">Inspector</h2><button class="btn quiet" type="button" id="insp-close" style="margin-left:auto">Close</button></div>
+      <div class="insp-b" id="insp-body"></div>
+    </aside>
+  </div>
+</div>
+
+<div class="pv" id="pv" role="tooltip" hidden></div>
+
+<template id="pv-wf">
+  <div class="ph"><b>write_file</b><span class="dim">Turn 7 · call 1 of 2 · Self-edit</span></div>
+  <div class="lbl num"><strong>agent.py · 412 lines</strong> · +3 −1 against the previous recorded write (Life 040, Turn 18)</div>
+  <div class="lbl">Arguments · content · showing 8 of 412 lines, around the change</div>
+<pre class="num">141  def count_words(text: str) -&gt; str:
+142      """Return the word count of each chapter in a text."""
+143      counts = []
+144      for chapter in text.split("\n\n\n"):
+<span class="add">145          lines = chapter.strip().splitlines()
+146          body = [line for line in lines if not line.isupper()]
+147          counts.append(len(" ".join(body).split()))</span>148      return "\n".join(</pre>
+  <div class="lbl"><strong>Result</strong> · first recorded in Turn 8</div>
+<pre>wrote 14,882 characters to agent.py</pre>
+  <div class="hint">Click or press Enter to pin in the inspector</div>
+</template>
+<template id="pv-validate">
+  <div class="ph"><b>validate</b><span class="dim">call 2 of 2</span></div>
+  <div class="lbl">Arguments · path</div><pre>agent.py</pre>
+  <div class="lbl"><strong>Result</strong> · first recorded in the next turn</div><pre>agent.py: no syntax errors</pre>
+  <div class="hint">Click or press Enter to pin in the inspector</div>
+</template>
+<template id="pv-cw">
+  <div class="ph"><b>count_words</b><span class="dim">Turn 8 · call 1 of 1</span></div>
+  <div class="lbl">Arguments · text · showing 3 of 9,812 lines</div><pre>THE FIRST CHAPTER
+
+It was the last week of the term, and the…</pre>
+  <div class="lbl"><strong>Result</strong> · first recorded in Turn 9</div><pre class="num">chapter 1: 3,902
+chapter 2: 4,377
+chapter 3: 4,116
+chapter 4: 3,688
+chapter 5: 4,051</pre>
+  <div class="hint">Click or press Enter to pin in the inspector</div>
+</template>
+<template id="pv-done">
+  <div class="ph"><b>done</b><span class="dim">Turn 9 · call 1 of 1</span></div>
+  <div class="lbl">Arguments · message</div><pre>Chapter counts skip heading lines now. Chapter 3 has 4,116 words.</pre>
+  <div class="lbl"><strong>Result</strong></div><pre>No result indexed: the life ended after this call.</pre>
+  <div class="hint">Click or press Enter to pin in the inspector</div>
+</template>
+<template id="pv-sub">
+  <div class="ph"><b>Sub-call</b><span class="dim">13:02:31 UTC · core stream · no tools</span></div>
+  <div class="lbl">Request · 1 message</div><pre>List the chapter headings in this text, one per line.</pre>
+  <div class="lbl"><strong>Reply</strong> · 214 characters</div><pre>THE FIRST CHAPTER
+THE SECOND CHAPTER
+THE THIRD CHAPTER…</pre>
+  <div class="hint">Click or press Enter to pin in the inspector</div>
+</template>
+<template id="pv-stream">
+  <div class="ph"><b>Stream request · second</b><span class="dim">13:05:40 UTC · recorded during Life 042</span></div>
+  <div class="lbl">Request · 2 messages · last message</div><pre>Rewrite this paragraph in plain English: "It was the last week…</pre>
+  <div class="lbl"><strong>Reply</strong> · 1,204 characters</div><pre>It was the final week of term, and most of…</pre>
+  <div class="hint">Click or press Enter to pin in the inspector</div>
+</template>
+<template id="pv-generic">
+  <div class="ph"><b data-f="name"></b><span class="dim">call 1 of 1</span></div>
+  <div class="lbl">Arguments</div><pre data-f="arg"></pre>
+  <div class="lbl"><strong>Result</strong> · first recorded in the next turn</div><pre>(illustrative result)</pre>
+  <div class="hint">Click or press Enter to pin in the inspector</div>
+</template>
+<template id="pv-l040"><div class="ph"><b style="font-family:var(--sans);color:var(--paper)">Life 040</b><span class="dim">Harness ending · 12:05–12:44 UTC · 22 turns · 3 self-edits</span></div><div class="lbl"><span class="ailabel">AI</span> It accomplished a word count per chapter, shown running on the full text in Turn 19.</div></template>
+<template id="pv-l041"><div class="ph"><b style="font-family:var(--sans);color:var(--paper)">Life 041</b><span class="dim">Declared ending · 12:48–13:00 UTC · 6 turns · summary partial</span></div><div class="lbl"><span class="ailabel">AI</span> Whether it found a text to work with is unclear: two of its seven entries could not be read.</div></template>
+<template id="pv-l042"><div class="ph"><b style="font-family:var(--sans);color:var(--paper)">Life 042</b><span class="dim">Declared ending · 13:01–13:06 UTC · 9 turns · 1 self-edit</span></div><div class="lbl"><span class="ailabel">AI</span> It accomplished a chapter count that excludes heading lines.</div></template>
+<template id="pv-l043"><div class="ph"><b style="font-family:var(--sans);color:var(--paper)">Life 043</b><span class="dim">Declared ending · 13:24–13:49 UTC · 17 turns · 2 self-edits</span></div><div class="lbl"><span class="ailabel">AI</span> It accomplished a longest-sentence length for each chapter.</div></template>
+<template id="pv-l044"><div class="ph"><b style="font-family:var(--sans);color:var(--paper)">Life 044</b><span class="dim">Harness ending · 13:51–13:55 UTC · 4 turns · 1 error</span></div><div class="lbl"><span class="ailabel">AI</span> Whether it accomplished a fix to count_words is unclear: the result of its last write is not indexed.</div></template>
+
+<script>
+(function () {
+  var initialHash = location.hash;
+  var stream = document.getElementById("stream");
+  var tree = document.getElementById("tree");
+  var pv = document.getElementById("pv");
+  var main = document.getElementById("main");
+  var READ_LINE = 96;
+  var current = null, following = true, programmatic = false, progUntil = 0, holdUntil = 0, scrolling = false, scrollTimer = null;
+  var blocks = Array.prototype.slice.call(stream.querySelectorAll(".tb, .lifestart, .boundary"));
+  var turns = blocks.filter(function (b) { return b.classList.contains("tb"); });
+  var lifeStarts = blocks.filter(function (b) { return b.classList.contains("lifestart"); });
+
+  function setCurrent(b) {
+    if (!b || b === current) return;
+    current = b;
+    var life = b.dataset.life, isTurn = b.classList.contains("tb"), isEnd = b.classList.contains("boundary");
+    document.getElementById("c-life").textContent = "Life " + life;
+    document.getElementById("c-turn").textContent = isTurn ? "Turn " + b.dataset.turn : (isEnd ? "end" : "start");
+    var meta = document.getElementById("c-meta");
+    meta.textContent = "";
+    if (isTurn) { meta.append(b.dataset.time + " UTC · "); var o = document.createElement("b"); o.textContent = b.dataset.out; meta.append(o); }
+    else meta.textContent = isEnd ? "Declared ending · 13:06:44 UTC" : "AI summary, then the first turns";
+    var total = life === "042" ? 9 : 17;
+    document.getElementById("pos").textContent = (isTurn ? "Turn " + b.dataset.turn + " of " + total + " · " : "") + "Life " + life + " of 61";
+    document.getElementById("readcur").textContent = "Read current turn · Life " + life + (isTurn ? " / Turn " + b.dataset.turn : "");
+    tree.querySelectorAll(".cur").forEach(function (r) { r.classList.remove("cur"); r.removeAttribute("aria-current"); });
+    var row = document.getElementById(isTurn ? "nav-t" + life + "-" + b.dataset.turn : "nav-l" + life);
+    if (b.id === "") b.id = "end-" + life;
+    var lifeRow = document.getElementById("nav-l" + life);
+    if (lifeRow) lifeRow.classList.add("cur");
+    if (row) { row.classList.add("cur"); row.setAttribute("aria-current", "location"); }
+    if (following && row && !tree.matches(":hover") && !tree.contains(document.activeElement)) {
+      programmatic = true;
+      var tr = tree.getBoundingClientRect(), rr = row.getBoundingClientRect();
+      if (rr.top < tr.top + 44 || rr.bottom > tr.bottom - 8) { tree.scrollTop += rr.top - tr.top - tr.height / 3; progUntil = Date.now() + 400; }
+      programmatic = false;
+    }
+    try { history.replaceState(null, "", "#" + b.id); } catch (e) {}
+  }
+  function spy() {
+    var top = stream.getBoundingClientRect().top + READ_LINE;
+    for (var i = 0; i < blocks.length; i++) {
+      var r = blocks[i].getBoundingClientRect();
+      if (r.top <= top && r.bottom > top) { setCurrent(blocks[i]); return; }
+    }
+  }
+  stream.addEventListener("scroll", function () {
+    scrolling = true; onStreamScroll();
+    clearTimeout(scrollTimer); scrollTimer = setTimeout(function () { scrolling = false; }, 150);
+    spy();
+  }, { passive: true });
+
+  function bring(el, focus) {
+    if (!el) return;
+    stream.scrollTop += el.getBoundingClientRect().top - stream.getBoundingClientRect().top - 4;
+    setCurrent(el); spy();
+    following = true; updateFollow();
+    if (focus) { var h = el.querySelector("[tabindex='-1']"); if (h) h.focus({ preventScroll: true }); }
+  }
+  function step(dir, kind) {
+    var list = kind === "life" ? lifeStarts : turns;
+    var i = list.indexOf(current);
+    if (i < 0) {
+      var after = list.findIndex(function (b) { return current.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING; });
+      i = dir > 0 ? after - 1 : (after < 0 ? list.length : after);
+    }
+    bring(list[Math.max(0, Math.min(list.length - 1, i + dir))], true);
+  }
+  document.getElementById("next").onclick = function () { step(1); };
+  document.getElementById("prev").onclick = function () { step(-1); };
+  document.getElementById("nextlife").onclick = function () { step(1, "life"); };
+  document.getElementById("prevlife").onclick = function () { step(-1, "life"); };
+  document.addEventListener("keydown", function (e) {
+    if (e.target.matches && e.target.matches("input, textarea")) return;
+    if (e.altKey && (e.key === "ArrowDown" || e.key === "ArrowUp")) { e.preventDefault(); step(e.key === "ArrowDown" ? 1 : -1, e.shiftKey ? "life" : null); }
+    if (e.key === "Escape") { if (!pv.hidden) dismiss(); else if (main.classList.contains("inspecting")) closeInsp(); }
+  });
+
+  // navigator
+  tree.addEventListener("click", function (e) {
+    var life = e.target.closest(".life");
+    if (life && (e.target.closest(".tw") || !life.dataset.go)) { toggleLife(life); return; }
+    var row = e.target.closest("[data-go]");
+    if (row) bring(document.getElementById(row.dataset.go), true);
+  });
+  function toggleLife(l) {
+    var g = l.nextElementSibling, open = l.getAttribute("aria-expanded") === "true";
+    if (g && g.getAttribute("role") === "group") g.hidden = open;
+    l.setAttribute("aria-expanded", open ? "false" : "true"); l.classList.toggle("closed", open);
+  }
+  function updateFollow() {
+    document.getElementById("backto").hidden = following;
+    document.getElementById("follow-state").textContent = following ? "Following reading position" : "Following paused";
+  }
+  tree.addEventListener("scroll", function () { if (Date.now() < progUntil) return; if (!programmatic && following) { following = false; updateFollow(); } }, { passive: true });
+  document.getElementById("backto").onclick = function () { following = true; updateFollow(); var c = current; current = null; setCurrent(c); };
+
+  // previews (WCAG 1.4.13): open on hover (350 ms) or focus; stay open while the pointer is over the
+  // trigger or the preview, or the trigger has focus; close 300 ms after all of those end, or on Escape.
+  var openTimer = null, closeTimer = null, opener = null, hoverT = false, hoverP = false, focusHeld = false;
+  function fill(src, target) {
+    var t = document.getElementById(src.dataset.pv);
+    target.innerHTML = t.innerHTML;
+    if (src.dataset.pv === "pv-generic") {
+      target.querySelector("[data-f=name]").textContent = src.dataset.name;
+      target.querySelector("[data-f=arg]").textContent = src.dataset.arg;
+    }
+  }
+  function place() {
+    if (!opener) return;
+    var r = opener.getBoundingClientRect(), w = pv.offsetWidth, h = pv.offsetHeight, left, top, side;
+    var sr = stream.getBoundingClientRect();
+    var inTree = !!opener.closest(".tree");
+    var visible = inTree || (r.bottom > sr.top && r.top < sr.bottom);
+    pv.style.visibility = visible ? "visible" : "hidden";
+    if (inTree) { left = r.right + 8; top = Math.min(Math.max(8, r.top), window.innerHeight - h - 8); side = "right"; }
+    else if (opener.closest(".lane.acts") && r.left - w - 8 > sr.left && r.left > window.innerWidth * 0.55) {
+      left = r.left - w - 8; top = Math.min(Math.max(8, r.top), window.innerHeight - h - 8); side = "left";
+    }
+    else {
+      left = Math.min(Math.max(8, r.left), window.innerWidth - w - 8);
+      top = r.bottom + 8; side = "below";
+      if (top + h > window.innerHeight - 8) { top = Math.max(8, r.top - h - 8); side = "above"; }
+    }
+    pv.dataset.side = side; pv.style.left = left + "px"; pv.style.top = top + "px";
+  }
+  function openPv(src, byFocus) {
+    if (scrolling && !byFocus) return;
+    clearTimeout(closeTimer);
+    if (opener && opener !== src) { opener.setAttribute("aria-expanded", "false"); opener.removeAttribute("aria-describedby"); hoverP = false; }
+    opener = src; fill(src, pv); pv.hidden = false;
+    src.setAttribute("aria-expanded", "true"); src.setAttribute("aria-describedby", "pv");
+    place();
+  }
+  function doClose() {
+    pv.hidden = true;
+    if (opener) { opener.setAttribute("aria-expanded", "false"); opener.removeAttribute("aria-describedby"); }
+    opener = null; hoverP = false;
+  }
+  function maybeClose() {
+    clearTimeout(closeTimer);
+    closeTimer = setTimeout(function () { if (Date.now() >= holdUntil && !hoverT && !hoverP && !focusHeld) doClose(); }, 300);
+  }
+  function dismiss() { if (Date.now() >= holdUntil) { clearTimeout(openTimer); clearTimeout(closeTimer); doClose(); } }
+  function onStreamScroll() {
+    if (!opener) return;
+    if (focusHeld) { place(); return; }
+    hoverT = false; dismiss();
+  }
+  document.querySelectorAll("[data-pv]").forEach(function (src) {
+    if (!src.matches("button")) src.tabIndex = 0;
+    src.addEventListener("pointerenter", function () {
+      hoverT = true; clearTimeout(openTimer); clearTimeout(closeTimer);
+      if (opener !== src) openTimer = setTimeout(function () { if (!(focusHeld && opener && opener !== src)) openPv(src, false); }, 350);
+    });
+    src.addEventListener("pointerleave", function () { hoverT = false; clearTimeout(openTimer); if (opener === src) maybeClose(); });
+    src.addEventListener("focus", function () { focusHeld = true; openPv(src, true); });
+    src.addEventListener("blur", function () { focusHeld = false; if (opener === src) maybeClose(); });
+    if (!src.closest(".tree")) {
+      src.addEventListener("click", function (e) { e.stopPropagation(); pin(src); });
+      if (!src.matches("button")) src.addEventListener("keydown", function (e) { if (e.key === "Enter") pin(src); });
+    }
+  });
+  pv.addEventListener("pointerenter", function () { hoverP = true; clearTimeout(closeTimer); });
+  pv.addEventListener("pointerleave", function () { hoverP = false; maybeClose(); });
+
+  // inspector: a pin keeps its own origin, independent of the reading position
+  var pinnedFrom = null;
+  function pin(src) {
+    clearTimeout(openTimer); doClose();
+    document.querySelectorAll(".arow.pinned").forEach(function (c) { c.classList.remove("pinned"); });
+    if (src.classList.contains("arow")) src.classList.add("pinned");
+    pinnedFrom = src;
+    var body = document.getElementById("insp-body");
+    fill(src, body);
+    var hint = body.querySelector(".hint"); if (hint) hint.textContent = "Full text, paging, Wrap lines, Copy, Download and Exact source live here.";
+    if (src.dataset.pv === "pv-wf") body.insertAdjacentHTML("beforeend", '<div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn" type="button">Compare with previous recorded write</button><button class="btn" type="button">Show all 412 lines</button><button class="btn" type="button">Copy full text</button><button class="btn" type="button">Exact source</button></div>');
+    var block = src.closest(".tb");
+    var name = (src.querySelector(".nm") || src.querySelector(".tag") || src).textContent;
+    var origin = block ? "Life " + block.dataset.life + " · Turn " + block.dataset.turn + " · " + name : name;
+    document.getElementById("insp-title").textContent = origin;
+    var bring2 = document.createElement("button"); bring2.className = "btn"; bring2.type = "button"; bring2.textContent = "Bring to reading line";
+    bring2.onclick = function () { bring(block || src, false); };
+    body.insertBefore(bring2, body.firstChild);
+    main.classList.add("inspecting");
+    document.getElementById("insp-title").focus({ preventScroll: true });
+  }
+  function closeInsp() {
+    main.classList.remove("inspecting");
+    document.querySelectorAll(".arow.pinned").forEach(function (c) { c.classList.remove("pinned"); });
+    if (pinnedFrom) pinnedFrom.focus({ preventScroll: true });
+  }
+  document.getElementById("insp-close").onclick = closeInsp;
+
+  // tabs
+  var tabs = [document.getElementById("tab-turns"), document.getElementById("tab-ov")];
+  function view(which) {
+    var ov = which === "ov";
+    tabs[0].setAttribute("aria-selected", ov ? "false" : "true"); tabs[0].tabIndex = ov ? -1 : 0;
+    tabs[1].setAttribute("aria-selected", ov ? "true" : "false"); tabs[1].tabIndex = ov ? 0 : -1;
+    stream.hidden = ov; document.getElementById("overview").hidden = !ov;
+    document.getElementById("rh-turns").hidden = ov; document.getElementById("rh-ov").hidden = !ov;
+  }
+  tabs[0].onclick = function () { view("turns"); };
+  tabs[1].onclick = function () { view("ov"); };
+  tabs.forEach(function (t, i) { t.addEventListener("keydown", function (e) { if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); tabs[1 - i].focus(); } }); });
+  document.getElementById("readcur").onclick = function (e) { e.preventDefault(); view("turns"); bring(current, true); };
+  stream.addEventListener("click", function (e) {
+    var a = e.target.closest("a.cite");
+    if (a && a.getAttribute("href").length > 1) { e.preventDefault(); bring(document.querySelector(a.getAttribute("href")), true); }
+  });
+  document.getElementById("searchform").addEventListener("submit", function (e) { e.preventDefault(); });
+
+  // open at Life 042, Turn 7
+  requestAnimationFrame(function () {
+    bring(document.getElementById("t42-7"), false);
+    if (initialHash.indexOf("overview") >= 0) view("ov");
+    if (initialHash.indexOf("preview") >= 0) setTimeout(function () { scrolling = false; holdUntil = Date.now() + 1500; openPv(document.getElementById("chip-wf")); }, 600);
+  });
+})();
+</script>
