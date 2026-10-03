@@ -183,6 +183,15 @@ export function renderBoundary(item) {
     node.append(el("div", "lbl dim", "Recorded note"));
     node.append(el("div", "note", tomb.note));
   }
+  // The excerpt stays; the whole recorded note is one disclosure away.
+  if (tomb.text != null) {
+    const full = el("details", "fullnote");
+    full.append(el("summary", null, "Show full note"));
+    const text = el("div", "note full", tomb.text);
+    text.tabIndex = -1;
+    full.append(text);
+    node.append(full);
+  }
   if (item.gap_seconds != null) {
     const next = life.ordinal + 1;
     const at = tomb.epoch != null ? tomb.epoch + item.gap_seconds : null;
@@ -1039,9 +1048,36 @@ stream.addEventListener("click", async (event) => {
       }
     }
     if (seq !== S.navSeq) return;
-    if (identity) goTo({ life: identity, at: "end" }, {});
+    if (identity) openTombstone(identity, link.dataset.digest || null);
     else flash("That tombstone is not in this revision");
   } else if (kind === "ledger") {
     openLedger(link);
   }
 });
+
+/* A tombstone citation: bring the life's boundary to the reading line and open the full
+   recorded note there, focused. A citation names the note's digest; when the boundary
+   holds a different version, or no readable text, it says so instead of showing the
+   note it has now. */
+export async function openTombstone(identity, digest) {
+  const opened = await goTo({ life: identity, at: "end" }, {});
+  if (!opened) return;
+  const node = stream.querySelector(`.boundary[data-life="${esc(identity)}"]`);
+  const item = node ? ITEM.get(node) : null;
+  if (!item) return;
+  const tomb = item.tombstone || {};
+  const full = node.querySelector("details.fullnote");
+  const old = node.querySelector(".noteversion");
+  if (old) old.remove();
+  if (full && tomb.text != null && (digest == null || digest === tomb.digest)) {
+    full.open = true;
+    full.querySelector(".note").focus();
+    return;
+  }
+  const notice = el("p", "noteversion", "This version of the note is unavailable");
+  notice.tabIndex = -1;
+  if (full) full.open = false;
+  if (full) full.before(notice);
+  else node.append(notice);
+  notice.focus();
+}

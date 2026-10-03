@@ -243,6 +243,8 @@ export function renderCite(cite, life) {
       : query("/history", { host: S.host, life: `after:${cite.label}` });
     a.dataset.go = "tombstone";
     a.dataset.label = cite.label;
+    // The cited note's digest: a different version at the boundary is never shown as it.
+    if (cite.digest) a.dataset.digest = cite.digest;
     if (ended) a.dataset.life = ended;
     return a;
   }

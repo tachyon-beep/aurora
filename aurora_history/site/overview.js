@@ -4,7 +4,7 @@
    current life, and Turns moves to it only when Turns is shown again. */
 import { $, button, count, el, ending, esc, lifeName, plural, span, stream } from "./dom.js";
 import { aborted, api, query, renderNotices, replaceUrl, S } from "./app.js";
-import { focusHeading, goTo, ITEM, ordinalOf, rememberLife } from "./stream.js";
+import { focusHeading, goTo, ITEM, openTombstone, ordinalOf, rememberLife } from "./stream.js";
 import { labelCitations, openLedger, renderSummary } from "./summary.js";
 import { flash, updateHeader } from "./header.js";
 import { resumeLife } from "./navigator.js";
@@ -482,6 +482,6 @@ panel.addEventListener("click", async (event) => {
       return;
     }
     showView("turns", { reposition: false });
-    goTo({ life: identity, at: "end" }, {});
+    openTombstone(identity, link.dataset.digest || null);
   }
 });

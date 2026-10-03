@@ -226,6 +226,10 @@ input::placeholder { color: var(--paper-dim); }
 .boundary .lbl { font-size: 12px; }
 .boundary .note { border-left: 3px solid var(--paper-dim); padding: 2px 0 2px 12px; font-size: 15px; max-width: 80ch; white-space: pre-wrap; overflow-wrap: anywhere; }
 .boundary .gap { font-size: 13px; }
+.boundary details.fullnote > summary { cursor: pointer; font-size: 13px; color: var(--paper-dim); width: max-content; }
+.boundary details.fullnote > summary:hover { color: var(--paper); }
+.boundary .note.full { margin-top: 6px; }
+.boundary .noteversion { margin: 0; font-size: 13px; color: var(--fault); }
 .inexact { color: var(--act); font-weight: 650; }
 .lifestart { margin: 12px 0 8px; padding-top: 4px; }
 .lifestart .lh { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; margin-bottom: 10px; }

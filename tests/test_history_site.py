@@ -1631,3 +1631,93 @@ def test_the_navigator_follows_a_reading_entry_beyond_its_first_rows(tmp_path):
     assert report["reading"] and report["visible"] and report["earlier"]
     assert report["follow"] == "Following reading position"
     assert earlier == rows[first - 1]["key"]
+
+
+LONG_NOTE = (
+    "Listed the directory and read the listing back to check every name in it. "
+    "The word counter registered on the second attempt and returned a count as text. "
+    "Validation passed on agent.py before the run ended."
+)
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_a_boundary_offers_its_full_recorded_note(tmp_path):
+    rec = fixtures._Recorder(parse_epoch(fixtures.FIXTURE_BASE))
+    rec.begin_life()
+    rec.turn_entry("List the directory.", "", [("list_dir", {"path": "."}, fixtures.LISTING)])
+    rec.end_life(LONG_NOTE)
+    runtime = _indexed(tmp_path / "note", rec)
+    with serving({1: runtime}, worker_enabled=False) as server:
+        browser = _Browser(tmp_path)
+        try:
+            driven = _open(browser, server, "")
+            report = json.loads(
+                driven.run(
+                    """
+                    const b = await until(() => document.querySelector(".boundary"));
+                    const full = b.querySelector("details.fullnote");
+                    return JSON.stringify({
+                      excerpt: b.querySelector(".note:not(.full)").textContent,
+                      summary: full.querySelector("summary").textContent,
+                      open: full.open,
+                      text: full.querySelector(".note").textContent,
+                    });
+                    """
+                )
+            )
+        finally:
+            browser.close()
+    assert report["summary"] == "Show full note"
+    assert report["open"] is False
+    assert report["text"] == LONG_NOTE
+    assert len(report["excerpt"]) < len(LONG_NOTE)
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_a_tombstone_citation_opens_the_cited_note_or_says_it_is_unavailable(served, page):
+    _, server = served
+    driven, _ = page
+    life2 = _lives(server)[1]
+    report = json.loads(
+        driven.run(
+            f"""
+            const start = await until(
+              () => document.querySelector('.lifestart[data-life={json.dumps(life2["identity"])}]'));
+            const cite = await until(() => start.querySelector(
+              'a.cite[data-go="tombstone"][data-label={json.dumps(life2["ending_label"])}]'));
+            await wait(300);
+            const boundary = () => document.querySelector(
+              '.boundary[data-life={json.dumps(life2["identity"])}]');
+            cite.click();
+            await until(() => document.activeElement.matches(".boundary .note.full"));
+            const full = boundary().querySelector("details.fullnote");
+            const opened = {{
+              open: full.open,
+              inBoundary: boundary().contains(document.activeElement),
+              digest: cite.dataset.digest,
+              notice: !!boundary().querySelector(".noteversion"),
+            }};
+            cite.dataset.digest = "0".repeat(64);
+            cite.click();
+            await until(() => document.activeElement.matches(".noteversion"));
+            const other = {{
+              open: full.open,
+              text: document.activeElement.textContent,
+              inBoundary: boundary().contains(document.activeElement),
+            }};
+            return JSON.stringify({{ opened, other }});
+            """
+        )
+    )
+    assert report["opened"] == {
+        "open": True,
+        "inBoundary": True,
+        "digest": report["opened"]["digest"],
+        "notice": False,
+    }
+    assert re.fullmatch(r"[0-9a-f]{64}", report["opened"]["digest"])
+    assert report["other"] == {
+        "open": False,
+        "text": "This version of the note is unavailable",
+        "inBoundary": True,
+    }
