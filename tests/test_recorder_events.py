@@ -164,7 +164,7 @@ def fake_upstream(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: _Response())
+    monkeypatch.setattr("proxy.forward_open", lambda *a, **k: _Response())
     return body
 
 
@@ -226,7 +226,7 @@ def test_an_upstream_error_closes_with_its_status(server, transcripts, monkeypat
     def broken(*args, **kwargs):
         raise OSError("upstream gone")
 
-    monkeypatch.setattr("urllib.request.urlopen", broken)
+    monkeypatch.setattr("proxy.forward_open", broken)
     _post(server, {"model": "m", "messages": []})
     closes = [e for e in _events(transcripts) if e["event"] == "close"]
     assert closes[0]["status"] == 500

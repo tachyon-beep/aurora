@@ -37,6 +37,12 @@ _active_bindings = set()
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 FRAMING_HEADERS = ("content-length", "transfer-encoding", "connection", "content-encoding")
+RELAYED_HEADERS = ("content-type", "retry-after")
+ERROR_BODY_READ_MAX = 64 * 1024
+ERROR_MESSAGE_MAX = 2048
+ERROR_TYPE_MAX = 256
+ERROR_LOG_MAX = 4096
+REDIRECT_LOG_MAX = 512
 REASONING_DELTA_FIELDS = ("reasoning", "reasoning_content")
 
 
@@ -227,8 +233,65 @@ def log_event(event, stream, **fields):
 
 
 def passthrough_headers(items):
-    """The upstream response headers, minus the framing the recorder sets itself."""
-    return [(k, v) for k, v in items if k.lower() not in FRAMING_HEADERS]
+    """The upstream response headers the recorder relays.
+
+    Only RELAYED_HEADERS pass; the framing the recorder sets itself is
+    never among them.
+    """
+    return [
+        (k, v)
+        for k, v in items
+        if k.lower() in RELAYED_HEADERS and k.lower() not in FRAMING_HEADERS
+    ]
+
+
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Return a 3xx to the caller as an HTTPError instead of following it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = str(newurl)[:REDIRECT_LOG_MAX]
+        print(f"upstream redirect refused: {code} to {target}", file=sys.stderr, flush=True)
+        return None
+
+
+_FORWARD_OPENER = urllib.request.build_opener(_RefuseRedirects)
+
+
+def forward_open(req, timeout=60):
+    """Open an upstream request without following redirects."""
+    return _FORWARD_OPENER.open(req, timeout=timeout)
+
+
+def _capped_text(value, limit):
+    """value encoded to at most limit bytes, cut on a character boundary."""
+    return value.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+
+
+def sanitised_error(status, body, headers):
+    """The error body and headers relayed to the agent for an upstream error.
+
+    A body whose error.message is a string is reduced to that message, the
+    status and the error type; every other key is dropped. Any other body is
+    replaced by a fixed message. The raw body goes to stderr, never onward.
+    """
+    print(
+        f"upstream error body ({status}): {body[:ERROR_LOG_MAX].decode('utf-8', errors='replace')}",
+        file=sys.stderr,
+        flush=True,
+    )
+    error = {"message": "upstream error", "code": status}
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+    except (ValueError, RecursionError):
+        parsed = None
+    inner = parsed.get("error") if isinstance(parsed, dict) else None
+    if isinstance(inner, dict) and isinstance(inner.get("message"), str):
+        error = {"message": _capped_text(inner["message"], ERROR_MESSAGE_MAX), "code": status}
+        if isinstance(inner.get("type"), str):
+            error["type"] = _capped_text(inner["type"], ERROR_TYPE_MAX)
+    relayed = [("Content-Type", "application/json")]
+    relayed += [(k, v) for k, v in passthrough_headers(headers) if k.lower() == "retry-after"]
+    return json.dumps({"error": error}).encode("utf-8"), relayed
 
 
 def iter_response_chunks(response, size=65536):
@@ -574,7 +637,7 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         upstream_refused = False
 
         try:
-            with urllib.request.urlopen(req, timeout=60) as res:
+            with forward_open(req, timeout=60) as res:
                 response_code = res.status
                 response_headers = passthrough_headers(res.getheaders())
                 if req_data.get("stream") is True:
@@ -583,14 +646,20 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                     response_body = res.read()
         except urllib.error.HTTPError as e:
             response_code = e.code
-            response_body = e.read()
-            response_headers = passthrough_headers(e.headers.items())
+            try:
+                raw_error = e.read(ERROR_BODY_READ_MAX)
+            except Exception:
+                raw_error = b""
+            finally:
+                e.close()
+            response_body, response_headers = sanitised_error(
+                response_code, raw_error, e.headers.items()
+            )
             upstream_refused = True
         except Exception as e:
+            print(f"proxy error: {e!r}", file=sys.stderr, flush=True)
             response_code = 500
-            response_body = json.dumps({"error": {"message": f"Proxy error: {str(e)}"}}).encode(
-                "utf-8"
-            )
+            response_body = json.dumps({"error": {"message": "proxy error"}}).encode("utf-8")
             response_headers = [("Content-Type", "application/json")]
 
         if relayed is not None:

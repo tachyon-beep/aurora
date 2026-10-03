@@ -57,7 +57,7 @@ def fake_upstream(monkeypatch):
         def __exit__(self, *exc):
             return False
 
-    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: _Response())
+    monkeypatch.setattr("proxy.forward_open", lambda *a, **k: _Response())
     return body
 
 

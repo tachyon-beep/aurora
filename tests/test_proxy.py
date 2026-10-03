@@ -256,7 +256,7 @@ def upstream(monkeypatch):
         holder["seen"]["url"] = request.full_url
         return holder["response"]()
 
-    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("proxy.forward_open", fake_urlopen)
     return holder
 
 
@@ -1097,7 +1097,7 @@ def test_an_upstream_error_releases_the_reservation(stream_factory, upstream, re
 
     upstream["response"] = None
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr("urllib.request.urlopen", refused)
+        mp.setattr("proxy.forward_open", refused)
         path = stream_factory(max_tokens=400)
         response = _post(path, {"model": "m", "messages": []})
 
@@ -1112,7 +1112,7 @@ def test_a_transport_failure_keeps_its_reservation(stream_factory, upstream, reg
         raise OSError("connection reset")
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr("urllib.request.urlopen", dropped)
+        mp.setattr("proxy.forward_open", dropped)
         path = stream_factory(max_tokens=400)
         response = _post(path, {"model": "m", "messages": []})
 
@@ -1173,3 +1173,240 @@ def test_a_close_event_ignores_malformed_cache_usage_fields(core_server, upstrea
     assert usage["total_tokens"] == 7
     assert "cached_tokens" not in usage
     assert "cache_discount" not in usage
+
+
+# --- upstream error relay -------------------------------------------------
+
+import http.server  # noqa: E402
+
+import openai  # noqa: E402
+
+import chassis  # noqa: E402
+
+
+class _StubUpstream:
+    """A loopback upstream that answers every POST with one prepared response."""
+
+    def __init__(self, status, headers, body):
+        outer = self
+        self.requests = 0
+        self.auth_seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                outer.requests += 1
+                outer.auth_seen.append(self.headers.get("Authorization"))
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(status)
+                for k, v in headers:
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/api/v1"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def live_upstream(tmp_path, transcripts, stream_env):
+    """Serve a prepared upstream response through the real forwarding opener."""
+    created = []
+    servers = []
+
+    def make(status, headers, body):
+        stub = _StubUpstream(status, headers, body)
+        created.append(stub)
+        stream_env.setenv("LLM_BASE_URL", stub.url)
+        stream_env.setenv("LLM_API_KEY", "sk-real-key")
+        path = str(tmp_path / f"core{len(servers)}.sock")
+        instance = proxy.UnixHTTPServer(path, proxy.ProxyHTTPRequestHandler)
+        instance.stream_name = "core"
+        threading.Thread(target=instance.serve_forever, daemon=True).start()
+        servers.append(instance)
+        return stub, path
+
+    yield make
+    for instance in servers:
+        instance.shutdown()
+        instance.server_close()
+    for stub in created:
+        stub.close()
+
+
+def _classify_relayed(response):
+    """Classify a relayed error the way the chassis sees it, via the SDK's factory."""
+    client = openai.OpenAI(api_key="dummy")
+    wire = httpx.Response(
+        response.status_code,
+        content=response.content,
+        request=httpx.Request("POST", "http://upstream.invalid/chat/completions"),
+    )
+    return chassis.classify_error(client._make_status_error_from_response(wire))
+
+
+_NOISY = (
+    '{"error": {"message": "%s", "type": "t_kind", "code": 1, "metadata": '
+    '{"raw": "provider text", "headers": {"cf-ray": "abc"}}}, "user_id": "acct-9"}'
+)
+_NOISY_HEADERS = [
+    ("Content-Type", "application/json"),
+    ("Retry-After", "7"),
+    ("Set-Cookie", "session=secret"),
+    ("CF-Ray", "ray-123"),
+    ("X-RateLimit-Remaining", "0"),
+    ("X-Account-Id", "acct-9"),
+]
+
+
+def _assert_no_leak(response):
+    names = {k.lower() for k in response.headers}
+    assert not names & {"set-cookie", "cf-ray", "x-ratelimit-remaining", "x-account-id"}
+    for leaked in (b"acct-9", b"provider text", b"cf-ray", b"metadata", b"127.0.0.1"):
+        assert leaked not in response.content
+
+
+def test_an_error_with_a_message_relays_only_the_message(live_upstream, transcripts, capsys):
+    body = (_NOISY % "Insufficient credits").encode()
+    _, path = live_upstream(402, _NOISY_HEADERS, body)
+    response = _post(path, {"model": "m", "messages": []})
+    assert response.status_code == 402
+    assert response.json() == {
+        "error": {"message": "Insufficient credits", "code": 402, "type": "t_kind"}
+    }
+    assert response.headers["retry-after"] == "7"
+    _assert_no_leak(response)
+    # classification: 402 is transient
+    assert _classify_relayed(response) == "transient"
+    # the transcript carries the sanitised body; the raw body goes to stderr only
+    transcript = (transcripts / "transcript.jsonl").read_text()
+    assert "provider text" not in transcript and "acct-9" not in transcript
+    assert "ray-123" not in transcript and "Set-Cookie" not in transcript
+    err = capsys.readouterr().err
+    assert "provider text" in err
+    assert "ray-123" not in err and "secret" not in err
+
+
+def test_an_exhaustion_phrase_still_classifies_as_transient(live_upstream):
+    body = b'{"error": {"message": "You exceeded your current quota"}}'
+    _, path = live_upstream(429, [("Content-Type", "application/json")], body)
+    response = _post(path, {"model": "m", "messages": []})
+    assert response.json() == {"error": {"message": "You exceeded your current quota", "code": 429}}
+    assert _classify_relayed(response) == "transient"
+    # an exhaustion phrase under a status that is otherwise a request fault
+    _, path = live_upstream(403, [], b'{"error": {"message": "insufficient_quota"}}')
+    assert _classify_relayed(_post(path, {"model": "m", "messages": []})) == "transient"
+
+
+def test_a_model_error_message_keeps_the_model_swap_path(live_upstream):
+    body = b'{"error": {"message": "gpt-x is not a valid model ID"}}'
+    _, path = live_upstream(400, [], body)
+    response = _post(path, {"model": "m", "messages": []})
+    assert _classify_relayed(response) == "model"
+
+
+@pytest.mark.parametrize(
+    "status, body, expected",
+    [
+        (402, b"<html>payment required acct-9</html>", "transient"),
+        (500, b'{"detail": "boom", "user_id": "acct-9"}', "transient"),
+        (400, b'{"error": "plain string"}', "invalid_request"),
+        (400, b'{"error": {"message": 5}}', "invalid_request"),
+        (503, b"", "transient"),
+    ],
+)
+def test_an_unparseable_error_relays_the_fixed_body(live_upstream, status, body, expected):
+    _, path = live_upstream(status, _NOISY_HEADERS, body)
+    response = _post(path, {"model": "m", "messages": []})
+    assert response.status_code == status
+    assert response.json() == {"error": {"message": "upstream error", "code": status}}
+    _assert_no_leak(response)
+    assert _classify_relayed(response) == expected
+
+
+def test_a_redirect_is_refused_not_followed_and_not_relayed(live_upstream, capsys):
+    final = _StubUpstream(200, [], b'{"choices": []}')
+    try:
+        location = final.url + "/chat/completions"
+        _, path = live_upstream(302, [("Location", location)], b"moved")
+        response = _post(path, {"model": "m", "messages": []})
+    finally:
+        final.close()
+    assert response.status_code == 302
+    assert response.json() == {"error": {"message": "upstream error", "code": 302}}
+    assert "location" not in {k.lower() for k in response.headers}
+    assert b"127.0.0.1" not in response.content
+    assert final.requests == 0
+    assert final.auth_seen == []
+    assert location in capsys.readouterr().err
+    assert _classify_relayed(response) == "transient"
+
+
+def test_the_redirect_target_is_logged_capped(live_upstream, capsys):
+    long_target = "http://127.0.0.1:9/" + "a" * 5000
+    _, path = live_upstream(301, [("Location", long_target)], b"")
+    _post(path, {"model": "m", "messages": []})
+    err = capsys.readouterr().err
+    line = next(x for x in err.splitlines() if "redirect refused" in x)
+    assert len(line) < proxy.REDIRECT_LOG_MAX + 100
+
+
+def test_error_message_and_body_are_capped(live_upstream):
+    huge = '{"error": {"message": "%s"}}' % ("m" * 10000)
+    _, path = live_upstream(400, [], huge.encode())
+    response = _post(path, {"model": "m", "messages": []})
+    assert len(response.json()["error"]["message"]) == proxy.ERROR_MESSAGE_MAX
+    # a body past the read cap is cut before parsing and so is not valid JSON
+    over = b'{"error": {"message": "x"}, "pad": "' + b"p" * (proxy.ERROR_BODY_READ_MAX + 10) + b'"}'
+    _, path = live_upstream(400, [], over)
+    response = _post(path, {"model": "m", "messages": []})
+    assert response.json() == {"error": {"message": "upstream error", "code": 400}}
+
+
+def test_the_stderr_copy_of_an_error_body_is_capped(live_upstream, capsys):
+    _, path = live_upstream(400, [], b"z" * 20000)
+    _post(path, {"model": "m", "messages": []})
+    err = capsys.readouterr().err
+    assert "z" * proxy.ERROR_LOG_MAX in err
+    assert "z" * (proxy.ERROR_LOG_MAX + 1) not in err
+
+
+def test_a_transport_exception_relays_a_fixed_body(live_upstream, monkeypatch, capsys):
+    _, path = live_upstream(200, [], b"{}")
+
+    def broken(*args, **kwargs):
+        raise OSError("connect to http://10.0.0.5/secret-path failed")
+
+    monkeypatch.setattr("proxy.forward_open", broken)
+    response = _post(path, {"model": "m", "messages": []})
+    assert response.status_code == 500
+    assert response.json() == {"error": {"message": "proxy error"}}
+    assert b"10.0.0.5" not in response.content
+    assert "10.0.0.5" in capsys.readouterr().err
+
+
+def test_the_success_path_relays_only_allow_listed_headers(live_upstream):
+    body = json.dumps({"choices": [{"message": {"content": "hi"}}]}).encode()
+    _, path = live_upstream(200, _NOISY_HEADERS, body)
+    response = _post(path, {"model": "m", "messages": []})
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/json"
+    assert response.headers["retry-after"] == "7"
+    _assert_no_leak(response)
+
+
+def test_a_streamed_success_keeps_its_content_type(live_upstream):
+    body = b'data: {"choices": [{"delta": {"content": "hi"}}]}\n\ndata: [DONE]\n\n'
+    headers = [("Content-Type", "text/event-stream"), ("Set-Cookie", "s=1"), ("CF-Ray", "r")]
+    _, path = live_upstream(200, headers, body)
+    response = _post(path, {"model": "m", "messages": [], "stream": True})
+    assert response.headers["content-type"] == "text/event-stream"
+    assert "set-cookie" not in response.headers and "cf-ray" not in response.headers
