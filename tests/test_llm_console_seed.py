@@ -416,3 +416,42 @@ def test_generated_seed_is_world_readable(tmp_path):
 def test_seed_is_the_console_the_recorder_reads():
     assert os.path.basename(rs.CONSOLE_FILE) == "console.json"
     assert build_console_seed.DEFAULT_DEST.name == "llm_console_seed.json"
+
+
+def test_every_console_seeding_cp_is_guarded_against_exit():
+    """Console seeding is best-effort; an agent that damages the console volume
+    must not prevent the container from starting. Every cp seeding a console
+    must be followed by || ... to prevent exit under set -eu."""
+    text = (ROOT / "entrypoint.sh").read_text(encoding="utf-8")
+    lines = text.splitlines()
+
+    for i, line in enumerate(lines):
+        if "llm_console_seed.json" in line:
+            # Find the complete command (may span multiple lines with \)
+            command = line
+            j = i + 1
+            while j < len(lines) and command.rstrip().endswith("\\"):
+                command = command.rstrip()[:-1] + " " + lines[j].lstrip()
+                j += 1
+
+            # The command must have || ... after the cp to guard against exit
+            # Count || operators: first one is the condition check ([ -e X ] ||),
+            # second one guards the cp against exit (cp Y || echo ...)
+            or_count = command.count("||")
+            assert or_count >= 2, (
+                f"Line {i + 1} seeds console but missing || guard after cp: {line}"
+            )
+            # Find the position of the cp command and the second ||
+            cp_pos = command.index("cp")
+            or_positions = []
+            pos = 0
+            while True:
+                pos = command.find("||", pos)
+                if pos == -1:
+                    break
+                or_positions.append(pos)
+                pos += 1
+            # The second || must come after the cp
+            assert or_positions[1] > cp_pos, (
+                f"Line {i + 1} cp is not guarded by || after it: {line}"
+            )

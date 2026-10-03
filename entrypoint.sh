@@ -7,13 +7,13 @@ if [ -d /build ]; then
     chmod -R u+rwX /build 2>/dev/null || true
     find /build -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
 fi
-[ -e /llm/console/console.json ] || cp /usr/local/share/aurora/llm_console_seed.json /llm/console/console.json
+[ -e /llm/console/console.json ] || cp /usr/local/share/aurora/llm_console_seed.json /llm/console/console.json || echo "warning: could not seed the llm console" >&2
 ( while true; do python /usr/local/bin/pump.py || true; sleep 5; done ) &
 AURORA_HOSTS="${AURORA_HOSTS:-1}"
 n=2
 while [ "$n" -le "$AURORA_HOSTS" ]; do
     [ -e "/llm/console$n/console.json" ] \
-        || cp /usr/local/share/aurora/llm_console_seed.json "/llm/console$n/console.json"
+        || cp /usr/local/share/aurora/llm_console_seed.json "/llm/console$n/console.json" || echo "warning: could not seed the llm console" >&2
     mkdir -p "/work$n"
     cp -r /opt/agent/. "/work$n/"
     eval "host_model=\${HOST${n}_LLM_MODEL:-}"
