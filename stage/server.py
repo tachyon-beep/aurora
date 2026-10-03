@@ -97,11 +97,14 @@ def console_token():
 HANDLER_TIMEOUT_SECONDS = 10
 MAX_IN_FLIGHT_REQUESTS = 32
 SNAPSHOT_TTL_SECONDS = 1.0
+SNAPSHOT_COLD_WAIT_SECONDS = 5.0
 
 _REFUSAL = (
     b"HTTP/1.1 503 Service Unavailable\r\n"
     b"Content-Type: text/plain; charset=utf-8\r\n"
     b"Content-Length: 5\r\n"
+    b"Cache-Control: no-store\r\n"
+    b"X-Content-Type-Options: nosniff\r\n"
     b"Retry-After: 1\r\n"
     b"Connection: close\r\n\r\nbusy\n"
 )
@@ -1125,7 +1128,8 @@ def cached_stream_snapshot():
         entry = _snapshot_cache
         if entry is not None:
             return entry[0]
-        _snapshot_lock.acquire()
+        if not _snapshot_lock.acquire(timeout=SNAPSHOT_COLD_WAIT_SECONDS):
+            return _empty_snapshot(time.time())
     try:
         entry = _snapshot_cache
         if entry is not None and _clock() - entry[1] < SNAPSHOT_TTL_SECONDS:
@@ -1246,6 +1250,9 @@ class _BoundedServer(ThreadingHTTPServer):
     The permit is taken before the thread exists and returned only when the
     thread's work ends, so the cap bounds threads rather than handlers.
     """
+
+    # Daemon threads are never added to _threads, so an unstarted one cannot linger there.
+    daemon_threads = True
 
     def __init__(self, *args, **kwargs):
         self._permits = threading.BoundedSemaphore(MAX_IN_FLIGHT_REQUESTS)

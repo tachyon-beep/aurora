@@ -376,7 +376,7 @@ def read_post(diode_dir, name):
     try:
         with handle as f:
             st = os.fstat(f.fileno())
-            key = (diode_dir, name, st.st_mtime_ns, st.st_size)
+            key = (diode_dir, name, st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
             cached = _cached_post(key)
             if cached is not None:
                 return cached

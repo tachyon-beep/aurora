@@ -1687,6 +1687,8 @@ def test_failed_thread_start_returns_the_permit(monkeypatch):
         httpd.process_request(sock, ("127.0.0.1", 1))
         assert calls == [sock]
         assert httpd._permits._value == 2
+        assert httpd.daemon_threads
+        assert not list(getattr(httpd._threads, "_threads", ()))
     finally:
         httpd.server_close()
 
@@ -1708,23 +1710,28 @@ def test_permit_is_returned_after_handle_error_and_runs_to_the_end(monkeypatch):
 def test_cap_is_enforced_over_a_real_socket(monkeypatch):
     httpd = _bounded_server(monkeypatch, 1)
     monkeypatch.setattr(server._BaseHandler, "timeout", 3)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    port = httpd.server_address[1]
-    idle = socket.create_connection(("127.0.0.1", port), timeout=3)
+    idle = None
     try:
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        port = httpd.server_address[1]
+        idle = socket.create_connection(("127.0.0.1", port), timeout=3)
         deadline = time.monotonic() + 3
         while httpd._permits._value != 0 and time.monotonic() < deadline:
             time.sleep(0.01)
         assert httpd._permits._value == 0
         probe = socket.create_connection(("127.0.0.1", port), timeout=3)
         try:
-            assert probe.recv(64).startswith(b"HTTP/1.1 503")
+            response = probe.recv(256)
+            assert response.startswith(b"HTTP/1.1 503")
+            assert b"Cache-Control: no-store" in response
+            assert b"X-Content-Type-Options: nosniff" in response
         finally:
             probe.close()
+    finally:
         httpd.shutdown()
         assert httpd._permits._value == 0
-    finally:
-        idle.close()
+        if idle is not None:
+            idle.close()
         httpd.server_close()
 
 
@@ -1742,10 +1749,47 @@ def test_snapshot_builds_once_within_the_window(monkeypatch):
 
 def test_request_during_a_build_gets_the_cached_snapshot(monkeypatch):
     now = [100.0]
+    gate = threading.Event()
+    entered = threading.Event()
+    builds = []
+
+    def build():
+        builds.append(1)
+        if len(builds) == 2:
+            entered.set()
+            gate.wait(5)
+        return {"n": len(builds)}
+
     monkeypatch.setattr(server, "_clock", lambda: now[0])
-    monkeypatch.setattr(server, "stream_snapshot", lambda: {"n": 1})
+    monkeypatch.setattr(server, "stream_snapshot", build)
     assert server.cached_stream_snapshot() == {"n": 1}
     now[0] += 5
+    builder_result = []
+    builder = threading.Thread(
+        target=lambda: builder_result.append(server.cached_stream_snapshot()), daemon=True
+    )
+    builder.start()
+    try:
+        assert entered.wait(2)
+        result = []
+        t = threading.Thread(
+            target=lambda: result.append(server.cached_stream_snapshot()), daemon=True
+        )
+        t.start()
+        t.join(2)
+        assert not t.is_alive()
+        assert result == [{"n": 1}]
+        assert builds == [1, 1]
+    finally:
+        gate.set()
+        builder.join(3)
+    assert builder_result == [{"n": 2}]
+    assert builds == [1, 1]
+
+
+def test_cold_cache_wait_gives_up_with_an_empty_snapshot(monkeypatch):
+    monkeypatch.setattr(server, "SNAPSHOT_COLD_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(server, "stream_snapshot", lambda: {"n": "built"})
     assert server._snapshot_lock.acquire(blocking=False)
     try:
         result = []
@@ -1755,7 +1799,8 @@ def test_request_during_a_build_gets_the_cached_snapshot(monkeypatch):
         t.start()
         t.join(2)
         assert not t.is_alive()
-        assert result == [{"n": 1}]
+        assert result[0].get("n") != "built"
+        assert "now" in result[0]
     finally:
         server._snapshot_lock.release()
 

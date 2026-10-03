@@ -412,3 +412,16 @@ def test_cached_post_expires_with_the_clock(monkeypatch):
     assert blog._cached_post(("d", "n", 1, 1)) == {"name": "n"}
     now[0] += blog.POST_CACHE_TTL + 1
     assert blog._cached_post(("d", "n", 1, 1)) is None
+
+
+def test_same_size_rewrite_with_restored_mtime_rerenders(tmp_path):
+    diode = tmp_path / "diode"
+    (diode / "blog").mkdir(parents=True)
+    path = diode / "blog" / "20260817_120000_000000.md"
+    path.write_text("# One\n", encoding="utf-8")
+    os.utime(path, ns=(5, 5))
+    assert blog.read_post(str(diode), "20260817_120000_000000")["title"] == "One"
+    time.sleep(0.02)  # let the filesystem's change-time tick advance
+    path.write_text("# Two\n", encoding="utf-8")
+    os.utime(path, ns=(5, 5))
+    assert blog.read_post(str(diode), "20260817_120000_000000")["title"] == "Two"
