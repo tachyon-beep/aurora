@@ -104,6 +104,35 @@ def test_verifier_checks_the_socket_rather_than_a_recorder_port():
     assert "socket is not unlinkable from the agent" in text
 
 
+def test_verifier_checks_the_console_as_its_own_service():
+    text = _script()
+    assert "console_cid=$(docker compose ps -q stage_console)" in text
+    assert (
+        '[ -n "$console_cid" ] || { echo "FAIL: stage_console container not running"; exit 1; }'
+        in text
+    )
+    for path in ("/video", "/state"):
+        assert f'echo "FAIL: stage mounts {path}"; exit 1' in text
+        assert f'echo "FAIL: stage_console mounts {path}"; exit 1' in text
+    assert "for svc in recorder diode sense video viewer stage stage_console; do" in text
+
+
+def test_verifier_checks_the_console_is_off_the_stream_network():
+    text = _script()
+    block = text.split('echo "==> the console runs as stage_console, alone on its own network"')[1]
+    block = block.split('echo "==> pump volume is mounted into the agent and nowhere else"')[0]
+    assert '[ "$console_nets" = "${COMPOSE_PROJECT_NAME}_console " ]' in block
+    assert 'if docker port "$stage_cid" 8092 >/dev/null 2>&1; then' in block
+    assert 'echo "FAIL: stage publishes the console port"; exit 1' in block
+    assert "grep -q '^STAGE_CONSOLE_TOKEN='" in block
+    assert 'echo "FAIL: stage holds the console token"; exit 1' in block
+    assert "grep -qx 'STAGE_ROLE=stream'" in block
+    # The token check targets the console port, which only stage_console
+    # publishes once the checks above have passed.
+    assert block.index("STAGE_ROLE=stream") < block.index("console fails closed without a token")
+    assert "http://127.0.0.1:${STAGE_CONSOLE_PORT}/api/roots" in block
+
+
 def test_verifier_cleans_up_the_socket_volumes():
     text = _script()
     assert '"${COMPOSE_PROJECT_NAME}_llm_sock"' in text

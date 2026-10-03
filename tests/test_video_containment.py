@@ -423,6 +423,10 @@ def test_verify_script_video_stage_mount_check_inspects_the_running_container():
     assert 'docker inspect "$stage_cid"' in block
     assert '"Destination": "/video"' in block
     assert 'echo "FAIL: stage mounts /video"; exit 1' in block
+    # The console runs from the same image as its own service.
+    assert "console_cid=$(docker compose ps -q stage_console)" in block
+    assert 'docker inspect "$console_cid"' in block
+    assert 'echo "FAIL: stage_console mounts /video"; exit 1' in block
 
 
 def test_verify_script_video_network_check_is_checked_from_both_sides():

@@ -247,11 +247,16 @@ if printf '%s\n' "$video_env" \
   echo "FAIL: a credential is present in the video service environment"; exit 1
 fi
 
-echo "==> stage (aurora-stage) does not mount the video volume"
+echo "==> stage and stage_console (aurora-stage) do not mount the video volume"
 stage_cid=$(docker compose ps -q stage)
 [ -n "$stage_cid" ] || { echo "FAIL: stage container not running"; exit 1; }
 if docker inspect "$stage_cid" 2>/dev/null | grep -q '"Destination": "/video"'; then
   echo "FAIL: stage mounts /video"; exit 1
+fi
+console_cid=$(docker compose ps -q stage_console)
+[ -n "$console_cid" ] || { echo "FAIL: stage_console container not running"; exit 1; }
+if docker inspect "$console_cid" 2>/dev/null | grep -q '"Destination": "/video"'; then
+  echo "FAIL: stage_console mounts /video"; exit 1
 fi
 
 echo "==> the video service shares no network with the viewer"
@@ -535,18 +540,43 @@ else
   echo "    skipped: ENABLE_SPEECH is set in this stack"
 fi
 
-echo "==> stage (aurora-stage) does not mount the state volume"
+echo "==> stage and stage_console (aurora-stage) do not mount the state volume"
 stage_cid=$(docker compose ps -q stage)
 [ -n "$stage_cid" ] || { echo "FAIL: stage container not running"; exit 1; }
 if docker inspect "$stage_cid" 2>/dev/null | grep -q '"Destination": "/state"'; then
   echo "FAIL: stage mounts /state"; exit 1
+fi
+console_cid=$(docker compose ps -q stage_console)
+[ -n "$console_cid" ] || { echo "FAIL: stage_console container not running"; exit 1; }
+if docker inspect "$console_cid" 2>/dev/null | grep -q '"Destination": "/state"'; then
+  echo "FAIL: stage_console mounts /state"; exit 1
 fi
 
 echo "==> stream port refuses mutating methods"
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:${STAGE_STREAM_PORT}/api/stream || true)
 [ "$code" = "405" ] || { echo "FAIL: stream port accepted POST ($code)"; exit 1; }
 
+echo "==> the console runs as stage_console, alone on its own network"
+# cloudflared joins the stream network, so nothing on it may serve the console
+# or hold its token. The console's only network is its own.
+console_nets=$(docker inspect "$console_cid" \
+  --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}')
+[ "$console_nets" = "${COMPOSE_PROJECT_NAME}_console " ] || {
+  echo "FAIL: stage_console is on networks: $console_nets"; exit 1
+}
+if docker port "$stage_cid" 8092 >/dev/null 2>&1; then
+  echo "FAIL: stage publishes the console port"; exit 1
+fi
+stage_env=$(docker inspect "$stage_cid" --format '{{range .Config.Env}}{{println .}}{{end}}')
+if printf '%s\n' "$stage_env" | grep -q '^STAGE_CONSOLE_TOKEN='; then
+  echo "FAIL: stage holds the console token"; exit 1
+fi
+printf '%s\n' "$stage_env" | grep -qx 'STAGE_ROLE=stream' || {
+  echo "FAIL: stage does not run as the stream page alone"; exit 1
+}
+
 echo "==> console fails closed without a token"
+# STAGE_CONSOLE_PORT is published by stage_console alone (checked above).
 code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${STAGE_CONSOLE_PORT}/api/roots || true)
 [ "$code" = "401" ] || [ "$code" = "403" ] || { echo "FAIL: console served without token ($code)"; exit 1; }
 
@@ -556,7 +586,7 @@ agent_cid=$(docker compose ps -q agent)
 if ! docker inspect "$agent_cid" 2>/dev/null | grep -q '"Destination": "/pump"'; then
   echo "FAIL: the agent does not mount /pump"; exit 1
 fi
-for svc in recorder diode sense video viewer stage; do
+for svc in recorder diode sense video viewer stage stage_console; do
   cid=$(docker compose ps -q "$svc" 2>/dev/null || true)
   [ -n "$cid" ] || continue
   if docker inspect "$cid" 2>/dev/null | grep -q '"Destination": "/pump"'; then
