@@ -140,4 +140,4 @@ def test_headless_entry_link_opens_its_neighbourhood(served, tmp_path):
     key = host.key(19)
     dom = _dump_dom(f"http://127.0.0.1:{port}/history?host=1&entry={key}", tmp_path)
     assert f'data-key="{key}"' in dom
-    assert re.search(r'id="crumb"[^>]*>.*Turn 8', dom, re.DOTALL)
+    assert re.search(r'id="crumb"[^>]*>(?:(?!</h2>).)*Turn 8', dom, re.DOTALL)
