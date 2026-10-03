@@ -887,7 +887,7 @@ def poll_once(registry, servers, sock_dir, console_path, state_path):
     declarations, enabled, error = recorder_streams.load_console(console_path)
     if declarations is not None:
         accepted, rejected = recorder_streams.evaluate_console(declarations, enabled)
-        added, removed = registry.apply(accepted, rejected)
+        _added, removed = registry.apply(accepted, rejected)
         for name in removed:
             server = servers.pop(name, None)
             if server is not None:
@@ -898,14 +898,29 @@ def poll_once(registry, servers, sock_dir, console_path, state_path):
             except OSError:
                 pass
             log_event("unbind", name)
-        for name in added:
-            bind_stream(registry, servers, sock_dir, name)
+        for name in accepted:
+            if name in servers:
+                continue
+            try:
+                bind_stream(registry, servers, sock_dir, name)
+            except Exception as e:
+                registry.reject(name, f"bind failed: {type(e).__name__}")
+                print(f"bind fault for {name}: {type(e).__name__}", file=sys.stderr, flush=True)
+                continue
             if name in servers:
                 log_event("bind", name)
     recorder_streams.write_models(sock_dir)
     recorder_streams.write_state(
         state_path, registry.state(streams_enabled=enabled, console_error=error)
     )
+
+
+def poll_safely(registry, servers, sock_dir, console_path, state_path):
+    """Run one poll. A fault is logged and the current stream set is kept."""
+    try:
+        poll_once(registry, servers, sock_dir, console_path, state_path)
+    except Exception as e:
+        print(f"poll fault: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
 
 
 def main():
@@ -940,7 +955,7 @@ def main():
     state_path = os.path.join(sock_dir, "streams.json")
     try:
         while True:
-            poll_once(registry, servers, sock_dir, recorder_streams.CONSOLE_FILE, state_path)
+            poll_safely(registry, servers, sock_dir, recorder_streams.CONSOLE_FILE, state_path)
             time.sleep(recorder_streams.POLL_SECONDS)
     except KeyboardInterrupt:
         print("\nShutting down proxy server...")

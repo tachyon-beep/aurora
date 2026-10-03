@@ -1,4 +1,4 @@
-import io
+import os
 import json
 
 import pytest
@@ -82,28 +82,22 @@ def test_enable_streams_absent_is_disabled(tmp_path):
     assert error is None
 
 
-def test_console_parser_reads_only_bounded_input(monkeypatch):
-    class ReadProbe(io.BytesIO):
-        def __init__(self):
-            super().__init__(b'{"streams": {}}' + b" " * rs.CONSOLE_MAX_BYTES)
-            self.sizes = []
+def test_console_parser_reads_only_bounded_input(monkeypatch, tmp_path):
+    path = tmp_path / "console.json"
+    path.write_bytes(b'{"streams": {}}' + b" " * (rs.CONSOLE_MAX_BYTES * 4))
+    requested = []
+    real_read = os.read
 
-        def read(self, size=-1):
-            self.sizes.append(size)
-            return super().read(size)
+    def spy(fd, size):
+        data = real_read(fd, size)
+        requested.append(len(data))
+        return data
 
-        def __enter__(self):
-            return self
+    monkeypatch.setattr(rs.os, "read", spy)
 
-        def __exit__(self, *args):
-            return False
+    declarations, enabled, error = rs.load_console(str(path))
 
-    probe = ReadProbe()
-    monkeypatch.setattr("builtins.open", lambda *args, **kwargs: probe)
-
-    declarations, enabled, error = rs.load_console("agent-controlled.json")
-
-    assert probe.sizes == [rs.CONSOLE_MAX_BYTES + 1]
+    assert sum(requested) == rs.CONSOLE_MAX_BYTES + 1
     assert declarations is None
     assert enabled is False
     assert error == "console is too large"

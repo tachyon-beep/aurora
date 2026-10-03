@@ -1,7 +1,9 @@
+import errno
 import json
 import math
 import os
 import re
+import stat
 import threading
 import time
 
@@ -35,6 +37,50 @@ REASONING_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high")
 DEFAULT_REASONING_ALLOWANCE = 8192
 
 
+def _read_agent_file(path, cap):
+    """Read a file another party can write. Returns (data, None) or (None, reason).
+
+    The open does not follow a symlink and does not wait on a pipe. Only a
+    regular file is read, and at most cap bytes are accepted.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        if e.errno == errno.ENOENT:
+            return None, "absent"
+        if e.errno == errno.ELOOP:
+            try:
+                os.stat(path)
+            except OSError as target_error:
+                if target_error.errno == errno.ENOENT:
+                    return None, "absent"
+            return None, "not a regular file"
+        return None, "unreadable"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, "not a regular file"
+        chunks = []
+        remaining = cap + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        if len(data) > cap:
+            return None, "over cap"
+        return data, None
+    except OSError:
+        return None, "unreadable"
+    finally:
+        os.close(fd)
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-finite number: {name}")
+
+
 def load_console(path=None):
     """Read the console file. Returns (declarations, enabled, error).
 
@@ -47,18 +93,16 @@ def load_console(path=None):
     """
     if path is None:
         path = CONSOLE_FILE
-    try:
-        with open(path, "rb") as f:
-            raw = f.read(CONSOLE_MAX_BYTES + 1)
-    except FileNotFoundError:
+    raw, reason = _read_agent_file(path, CONSOLE_MAX_BYTES)
+    if reason == "absent":
         return {}, False, None
-    except OSError:
-        return None, False, "console is not readable"
-    if len(raw) > CONSOLE_MAX_BYTES:
+    if reason == "over cap":
         return None, False, "console is too large"
+    if reason is not None:
+        return None, False, "console is not readable"
     try:
-        data = json.loads(raw)
-    except ValueError:
+        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+    except (ValueError, RecursionError, OverflowError):
         return None, False, "console is not valid json"
     if not isinstance(data, dict):
         return None, False, "console is not an object"
