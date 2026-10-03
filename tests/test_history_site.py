@@ -19,11 +19,13 @@ from pathlib import Path
 
 import pytest
 
-from aurora_history import fixtures
+from aurora_history import config, fixtures
 from aurora_history.indexer import Indexer
 from aurora_history.server import STATIC, HostRuntime
 from aurora_history.sources import DirectorySource
 from aurora_history.store import Store
+from aurora_history.summaries import DemoWriter
+from aurora_history.worker import Worker
 from stage.data import parse_epoch
 from tests.test_history_api import Host, get, request, serving
 
@@ -1721,3 +1723,94 @@ def test_a_tombstone_citation_opens_the_cited_note_or_says_it_is_unavailable(ser
         "text": "This version of the note is unavailable",
         "inBoundary": True,
     }
+
+
+COVERAGE_VIEWS = """
+await until(() => document.querySelector("#tree .lifeitem"));
+const sm = await import("/static/summary.js");
+const view = (coverage, detail) => ({
+  status: "available", coverage, freshness: "current", activity: "idle",
+  version: { id: "v1", template: "life-accomplishment/1", written_at: 20, life_ended_at: 10,
+             model: "m", paragraphs: [[{ text: "It listed the directory.", cites: [] }]],
+             ledger: null, coverage_detail: detail,
+             manifest: [{ type: "entry", key: "FIRST" }, { type: "entry", key: "PART", partial: true }] },
+});
+const read = (node) => ({
+  badge: node.querySelector(".ai-h .badge").textContent,
+  coverage: [...node.querySelectorAll(".facts dt")].find((d) => d.textContent === "Source coverage")
+    .nextElementSibling.textContent,
+  sources: [...node.querySelector(".sources").children].map((li) => li.textContent),
+  keys: [...node.querySelector(".sources").querySelectorAll("a.cite[data-key]")].map((a) => a.dataset.key),
+});
+const detail = { covered: 40, expected: 52, partly: ["PART"],
+                 omitted: [{ first_key: "FIRST", last_key: "LAST", count: 12 }] };
+return JSON.stringify({
+  partial: read(sm.renderAiSummary(view("partial", detail), null)),
+  unrecorded: read(sm.renderAiSummary(view("partial", null), null)),
+});
+"""
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_partial_inputs_say_how_much_was_covered(page):
+    driven, key = page
+    first, last, part = key, "b" * 64, "c" * 64
+    script = COVERAGE_VIEWS.replace("FIRST", first).replace("LAST", last).replace("PART", part)
+    report = json.loads(driven.run(script))
+    partial = report["partial"]
+    assert partial["badge"] == "Partial inputs · 40 of 52 indexed entries covered"
+    assert partial["coverage"] == "Partial inputs · 40 of 52 indexed entries covered"
+    assert partial["sources"][0] == "40 of 52 indexed entries covered"
+    assert re.fullmatch(r"Omitted: T7 – Entry · 12 entries", partial["sources"][1])
+    assert partial["sources"][2] == "Partly read: Entry"
+    assert partial["keys"] == [first, last, part]
+    unrecorded = report["unrecorded"]
+    assert unrecorded["badge"] == "Partial inputs"
+    note = "coverage details were not recorded for this version"
+    assert unrecorded["coverage"] == f"Partial inputs · {note}"
+    assert unrecorded["sources"][0] == f"2 indexed entries · {note}"
+    assert unrecorded["sources"][1] == "Partly read: Entry"
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_a_partial_summary_names_its_omitted_range(tmp_path):
+    host = Host(tmp_path / "partial")
+    host.index()
+    settings = config.Settings(enabled=True, model="demo", chunk_chars=700, max_chunks=2)
+    host.worker = Worker(host.store, DemoWriter(), settings, host.indexer.state, host.clock)
+    host.summarise()
+    with serving({1: host.runtime()}) as server:
+        life2 = _lives(server)[1]["identity"]
+        summary = get(server, f"/api/lives?host=1&around={life2}&limit=1&summaries=1")
+        (row,) = [life for life in summary["lives"] if life["identity"] == life2]
+        detail = row["summary"]["version"]["coverage_detail"]
+        assert row["summary"]["coverage"] == "partial" and detail["omitted"]
+        browser = _Browser(tmp_path)
+        try:
+            driven = _open(browser, server, "&view=overview")
+            report = json.loads(
+                driven.run(
+                    f"""
+                    const card = await until(
+                      () => document.querySelector('.ov-life[data-life={json.dumps(life2)}]'));
+                    const chips = () => [...card.querySelectorAll(".sources li")]
+                      .filter((li) => li.textContent.startsWith("Omitted"))
+                      .flatMap((li) => [...li.querySelectorAll("a.cite")]);
+                    await until(() => chips().length && chips().every((a) => a.textContent !== "Entry"));
+                    return JSON.stringify({{
+                      badge: card.querySelector(".ai-h .badge").textContent,
+                      first: card.querySelector(".sources li").textContent,
+                      omitted: chips().map((a) => [a.dataset.key, a.textContent]),
+                    }});
+                    """
+                )
+            )
+        finally:
+            browser.close()
+    covered = f"{detail['covered']} of {detail['expected']} indexed entries covered"
+    assert report["badge"] == f"Partial inputs · {covered}"
+    assert report["first"] == covered
+    (gap,) = detail["omitted"]
+    assert [key for key, _ in report["omitted"]] == [gap["first_key"], gap["last_key"]]
+    for _, label in report["omitted"]:
+        assert re.fullmatch(r"T\d+|(Sub-call|Stream request|Loop entry) \d\d:\d\d", label), label

@@ -58,9 +58,33 @@ export function renderNoSummary(view) {
 }
 
 // ---------------------------------------------------------------- the summary
+const NO_DETAIL = "coverage details were not recorded for this version";
+
+/* How many of the life's indexed entries the version covered, or null for a version
+   stored before that was recorded. */
+function detailOf(view) {
+  const detail = view.version && view.version.coverage_detail;
+  return detail && typeof detail.covered === "number" && typeof detail.expected === "number" ? detail : null;
+}
+
+function coveredText(detail) {
+  return `${count(detail.covered)} of ${count(detail.expected)} indexed entries covered`;
+}
+
+/* The coverage fact: its state and, where recorded, the size of what it covered. */
+function coverageText(view) {
+  const coverage = COVERAGE[view.coverage];
+  if (!coverage) return "Coverage unavailable";
+  const detail = detailOf(view);
+  return `${coverage} · ${detail ? coveredText(detail) : NO_DETAIL}`;
+}
+
 function badges(head, view) {
   const coverage = COVERAGE[view.coverage];
-  head.append(el("span", coverage === COVERAGE.all ? "badge ok" : coverage ? "badge warn" : "badge old", coverage || "Coverage unavailable"));
+  const detail = detailOf(view);
+  // A partial summary says how large its gap is before its accomplishment line is read.
+  const text = coverage === COVERAGE.partial && detail ? `${coverage} · ${coveredText(detail)}` : coverage;
+  head.append(el("span", coverage === COVERAGE.all ? "badge ok" : coverage ? "badge warn" : "badge old", text || "Coverage unavailable"));
   const freshness = FRESHNESS[view.freshness];
   head.append(el("span", view.freshness === "current" ? "badge ok" : "badge old", freshness || "Freshness unavailable"));
   if (view.activity && view.activity !== "idle") {
@@ -131,23 +155,41 @@ function sourceItem(c, life) {
   return li;
 }
 
-/* What the summary covered (its stored manifest) and, separately, what it cites. */
+function entryChip(key, life) {
+  return renderCite({ type: "entry", key }, life);
+}
+
+/* What the summary covered (its stored manifest, and how much of the life that was)
+   and, separately, what it cites. Omitted ranges are named by their first and last
+   entries, labelled by turn where the turn is known. */
 function renderSources(box, version, life) {
   const manifest = version.manifest;
+  const detail = detailOf({ version });
   if (Array.isArray(manifest)) {
     const entries = manifest.filter((c) => c.type === "entry");
-    const partial = entries.filter((c) => c.partial);
+    const partly = detail ? (detail.partly || []) : entries.filter((c) => c.partial).map((c) => c.key);
     box.append(el("h4", null, "Sources covered"));
     const list = el("ul", "num sources");
-    const line = el("li", null, plural(entries.length, "indexed entry", "indexed entries"));
-    if (partial.length) {
-      line.append(" · ");
-      partial.forEach((c, i) => {
-        if (i) line.append(", ");
-        line.append(renderCite({ ...c, partial: false }, life), " ", el("span", "badge warn", "Partly read"));
-      });
-    }
+    const line = el("li");
+    if (detail) line.append(coveredText(detail));
+    else line.append(plural(entries.length, "indexed entry", "indexed entries"), ` · ${NO_DETAIL}`);
     list.append(line);
+    const omitted = detail ? detail.omitted || [] : [];
+    for (const range of omitted) {
+      const li = el("li", null, "Omitted: ");
+      li.append(entryChip(range.first_key, life));
+      if (range.last_key && range.last_key !== range.first_key) li.append(" – ", entryChip(range.last_key, life));
+      li.append(` · ${plural(range.count, "entry", "entries")}`);
+      list.append(li);
+    }
+    if (partly.length) {
+      const li = el("li", null, "Partly read: ");
+      partly.forEach((key, i) => {
+        if (i) li.append(", ");
+        li.append(entryChip(key, life));
+      });
+      list.append(li);
+    }
     for (const c of manifest.filter((m) => m.type === "tombstone")) list.append(sourceItem(c, life));
     if (manifest.some((c) => c.type === "ledger")) list.append(el("li", null, "Action ledger"));
     box.append(list);
@@ -170,7 +212,7 @@ function renderDetails(view, life) {
   fact("Model", version.model || "not recorded");
   fact("Written", stamp(version.written_at));
   fact("Life ended", stamp(version.life_ended_at));
-  fact("Source coverage", COVERAGE[view.coverage] || "Coverage unavailable");
+  fact("Source coverage", coverageText(view));
   fact("Version freshness", FRESHNESS[view.freshness] || "Freshness unavailable");
   fact("Generation", ACTIVITY[view.activity] || "Idle");
   if (view.job) {
@@ -269,6 +311,13 @@ function chipKeys(version) {
     for (const c of sentence.cites || []) if (c.type === "entry") keys.add(c.key);
   }
   for (const c of version.manifest || []) if (c.type === "entry" && c.partial) keys.add(c.key);
+  const detail = version.coverage_detail;
+  if (detail) {
+    for (const range of detail.omitted || []) keys.add(range.first_key).add(range.last_key);
+    for (const key of detail.partly || []) keys.add(key);
+  }
+  keys.delete(undefined);
+  keys.delete(null);
   return [...keys];
 }
 
