@@ -76,7 +76,7 @@ def _tools_change(snap: Snapshot, row, place) -> dict | None:
         "SELECT e.tools FROM placement p JOIN entries e ON e.seq = p.seq"
         " WHERE p.rev = ? AND p.life_ix = ? AND p.seq < ? AND e.kind = 'loop'"
         " ORDER BY p.seq DESC LIMIT 1",
-        (snap.rev, place["life_ix"], row["seq"]),
+        (snap.place_rev, place["life_ix"], row["seq"]),
     ).fetchone()
     if previous is None:
         return None
@@ -96,7 +96,7 @@ def _compact_discards(snap: Snapshot, row, place) -> list[dict]:
         " JOIN calls c ON c.seq = p.seq JOIN entries e ON e.seq = p.seq"
         " WHERE p.rev = ? AND p.life_ix = ? AND p.seq < ? AND e.kind = 'loop'"
         " AND c.name = 'compact' ORDER BY c.seq, c.pos",
-        (snap.rev, place["life_ix"], row["seq"]),
+        (snap.place_rev, place["life_ix"], row["seq"]),
     )
     found = []
     for call in calls:

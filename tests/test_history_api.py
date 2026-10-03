@@ -642,10 +642,156 @@ def test_missing_entry_reports_missing(site):
     get(server, query("/api/stream", host=1, entry="not-a-key"), 400)
 
 
-def test_old_revision_answers_409_after_three_newer(tmp_path):
+def _refused_line(epoch: float, n: int) -> bytes:
+    """A loop request the model refused, timed after the fixture's last entry."""
+    entry = {
+        "timestamp": _stamp(epoch),
+        "stream": "core",
+        "request": {
+            "model": "m",
+            "messages": [{"role": "system", "content": "s"}, {"role": "user", "content": f"u {n}"}],
+            "tools": [{"type": "function", "function": {"name": "read_file"}}],
+        },
+        "response": {"error": {"message": "Rate limit exceeded", "code": 429}},
+    }
+    return json.dumps(entry).encode("utf-8")
+
+
+def _untimed_line(n: int) -> bytes:
+    entry = {
+        "stream": "core",
+        "request": {"model": "m", "messages": [{"role": "user", "content": f"untimed {n}"}]},
+        "response": {"choices": [{"index": 0, "message": {"role": "assistant", "content": "x"}}]},
+    }
+    return json.dumps(entry).encode("utf-8")
+
+
+def _pinned_reading(server, rev: int) -> dict:
+    """Everything a reader pinned to rev reads: every life, the whole stream, each life's
+    navigator rows, every entry's details, every turn found by number, and coverage."""
+
+    def at(path: str, **params) -> dict:
+        return get(server, query(path, host=1, rev=rev, **params))
+
+    lives = at("/api/lives", start=1, summaries=1)
+    page = at("/api/stream", start=1, limit=7)
+    items = list(page["items"])
+    while page["has_later"]:
+        page = at("/api/stream", after=page["items"][-1]["cursor"], limit=7)
+        items += page["items"]
+    rows = {life["identity"]: at("/api/turns", life=life["identity"]) for life in lives["lives"]}
+    keys = [row["key"] for page in rows.values() for row in page["rows"]]
+    finds = {
+        f"{life['identity']}#{turn}": at("/api/find", **{"in": life["identity"]}, turn=turn)
+        for life in lives["lives"]
+        for turn in range(1, life["turns"] + 2)
+    }
+    return {
+        "lives": lives,
+        "items": items,
+        "rows": rows,
+        "entries": {key: at("/api/entry", key=key) for key in keys},
+        "previews": {key: at("/api/preview", key=key) for key in keys},
+        "finds": finds,
+        "coverage": at("/api/coverage"),
+        "latest": at("/api/stream", latest=1),
+        "unplaced": at("/api/stream", unplaced=1),
+    }
+
+
+def test_pinned_revision_reads_the_same_while_the_host_records(tmp_path):
+    """A reader keeps its revision after ten appends and ten cycles: every view it reads is
+    what it read when the revision was new, including a revision that ended on a refused
+    attempt whose reply arrived later, an ended life that gained an entry, and an untimed
+    entry that marks the lives beside it inexact."""
+    host = Host(tmp_path)
+    host.index()
+    host.summarise()
+    t = host.fixture.base_epoch + 7200
+    with serving({1: host.runtime()}) as server:
+        ended = get(server, query("/api/lives", host=1, start=1))["lives"][1]
+        inside = (ended["first_epoch"] + ended["last_epoch"]) / 2
+        lines = [
+            _loop_line(t + 1, 1),
+            _refused_line(t + 2, 2),
+            _loop_line(t + 3, 3),
+            _sub_line(inside, 4),
+            _untimed_line(5),
+            _loop_line(t + 6, 6),
+            _refused_line(t + 7, 7),
+            _sub_line(t + 8, 8),
+            _loop_line(t + 9, 9),
+            _sub_line(t + 10, 10),
+        ]
+        pinned = {1: _pinned_reading(server, 1)}
+        for rev, line in enumerate(lines, start=2):
+            host.append(line)
+            assert host.index() == rev
+            if rev in (3, 8, 9):
+                pinned[rev] = _pinned_reading(server, rev)
+
+        with closing(host.store.connect()) as conn:
+            assert host.store.revisions_kept(conn) == [9, 10, 11]
+        for rev, reading in pinned.items():
+            assert _pinned_reading(server, rev) == reading, rev
+        newest = get(server, query("/api/lives", host=1, start=1))["lives"]
+        assert newest[1]["subcalls"] == ended["subcalls"] + 1
+        assert _pinned_reading(server, 1)["lives"]["lives"][1]["subcalls"] == ended["subcalls"]
+
+
+def test_refused_attempt_at_a_revisions_end_stays_its_own_final_attempt(tmp_path):
+    host = Host(tmp_path)
+    host.index()
+    t = host.fixture.base_epoch + 7200
+    host.append(_loop_line(t + 1, 1), _refused_line(t + 2, 2))
+    rev = host.index()
+    refused = host.key(_max_seq(host))
+    host.append(_loop_line(t + 3, 3))
+    host.index()
+    replied = host.key(_max_seq(host))
+    for n in range(3):
+        host.append(_sub_line(t + 4 + n, n))
+        host.index()
+
+    with serving({1: host.runtime()}) as server:
+        with closing(host.store.connect()) as conn:
+            assert rev not in host.store.revisions_kept(conn)
+        old = get(server, query("/api/stream", host=1, rev=rev, entry=refused))
+        (turn,) = [item for item in old["items"] if item.get("key") == refused]
+        assert old["target"] == turn["cursor"] and old["target_attempt"] is None
+        assert turn["type"] == "turn" and turn["outcome"] == "HTTP 429"
+        assert (turn["attempt"], turn["attempt_count"], turn["refused"]) == (1, 1, [])
+        identity = turn["life"]
+        rows = get(server, query("/api/turns", host=1, rev=rev, life=identity))["rows"]
+        assert rows[-1]["key"] == refused and rows[-1]["kind"] == "turn"
+        assert rows[-1]["attempt_count"] == 1
+        found = get(
+            server, query("/api/find", host=1, rev=rev, turn=turn["turn"], **{"in": identity})
+        )
+        assert found["key"] == refused
+        entry = get(server, query("/api/entry", host=1, rev=rev, key=refused))
+        assert (entry["turn"], entry["attempt"], entry["attempt_count"]) == (turn["turn"], 1, 1)
+
+        new = get(server, query("/api/stream", host=1, entry=refused))
+        (now,) = [item for item in new["items"] if item.get("key") == replied]
+        assert new["target_attempt"] == refused and now["turn"] == turn["turn"]
+        assert now["attempt_count"] == 2 and [r["key"] for r in now["refused"]] == [refused]
+
+
+def _max_seq(host) -> int:
+    with closing(host.store.connect()) as conn:
+        return conn.execute("SELECT MAX(seq) FROM entries").fetchone()[0]
+
+
+def test_revision_before_a_tombstone_change_becomes_unavailable(tmp_path):
+    """Only a tombstone change makes a revision unrestorable: once no stored revision shares
+    its tombstone manifest it answers 409, while later revisions that share one still read."""
     host = Host(tmp_path)
     host.index()
     with serving({1: host.runtime()}) as server:
+        tombstones = host.fixture.telemetry / "work" / "tombstones"
+        sorted(tombstones.iterdir())[-1].unlink()
+        assert host.index() == 2
         assert get(server, query("/api/lives", host=1, rev=1))["revision"] == 1
         for n in range(3):
             host.append(_sub_line(host.fixture.base_epoch + 7200 + n, n))
@@ -653,9 +799,11 @@ def test_old_revision_answers_409_after_three_newer(tmp_path):
 
         for route in ("/api/lives", "/api/stream", "/api/coverage"):
             refused = get(server, query(route, host=1, rev=1), 409)
-            assert refused == {"error": "revision_unavailable", "revision": 4}
+            assert refused == {"error": "revision_unavailable", "revision": 5}
+        life = get(server, query("/api/lives", host=1, start=1))["lives"][0]["identity"]
+        get(server, query("/api/turns", host=1, rev=1, life=life), 409)
         assert get(server, query("/api/lives", host=1, rev=2))["revision"] == 2
-        assert get(server, query("/api/lives", host=1, rev=9), 409)["revision"] == 4
+        assert get(server, query("/api/lives", host=1, rev=9), 409)["revision"] == 5
 
 
 def test_field_pages_and_download_preserve_unicode(tmp_path):

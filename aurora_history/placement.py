@@ -138,23 +138,40 @@ def _fill_life(life: LifeInfo, members: list[EntryMeta], slots: dict[int, Slot])
     life.last_epoch = max(epochs) if epochs else None
 
 
-def _straddled_lives(ordered: list[EntryMeta], slots: dict[int, Slot]) -> set[int]:
-    """The lives of the nearest placed entries before and after each untimed entry."""
-    straddled: set[int] = set()
+def refill(life: LifeInfo, members: list[EntryMeta]) -> dict[int, Slot]:
+    """Count a life afresh from the given entries, in index order, as place() counts it.
+
+    The life's counts start from zero and its seqs and epochs are replaced; the returned
+    slots number the entries' turns and attempts. A reader of an older revision uses
+    this to see a life as it stood when only some of its entries were indexed.
+    """
+    slots = {entry.seq: Slot(entry.seq, life.ix, None, None, None, False) for entry in members}
+    _fill_life(life, members, slots)
+    return slots
+
+
+def straddled(life_ixs) -> set[int]:
+    """The lives of the nearest placed entries before and after each untimed entry, given
+    every entry's life (None when untimed) in index order."""
+    found: set[int] = set()
     previous: int | None = None
     waiting = False
-    for entry in ordered:
-        life_ix = slots[entry.seq].life_ix
+    for life_ix in life_ixs:
         if life_ix is None:
             if previous is not None:
-                straddled.add(previous)
+                found.add(previous)
             waiting = True
             continue
         if waiting:
-            straddled.add(life_ix)
+            found.add(life_ix)
             waiting = False
         previous = life_ix
-    return straddled
+    return found
+
+
+def _straddled_lives(ordered: list[EntryMeta], slots: dict[int, Slot]) -> set[int]:
+    """The lives of the nearest placed entries before and after each untimed entry."""
+    return straddled(slots[entry.seq].life_ix for entry in ordered)
 
 
 def place(entries: list[EntryMeta], tombstones: list[Tomb]) -> Placement:

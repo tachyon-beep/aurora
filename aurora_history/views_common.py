@@ -6,6 +6,12 @@ units, so rows above the revision's highest sequence number can exist while a re
 runs; every query here is bounded by that number, and a result first observed above it
 reads as not yet paired. A view never writes, never calls a model and never enqueues a
 summary job: it reads the store, and an entry's exact line through the indexer.
+
+The index keeps lives and placement for its newest revisions only. An older revision is
+still read while a kept revision shares its tombstone manifest: entries only append under
+one manifest, so the kept placement holds the older one's entries with the same lives and
+turn numbers, and only what the newer entries continued is counted again, bounded by the
+older revision's entry bound (see Snapshot).
 """
 
 import json
@@ -13,6 +19,7 @@ import math
 import re
 
 from aurora_history.observe import SHOWN_DIFFERENTLY, observe_whole
+from aurora_history.placement import EntryMeta, LifeInfo, life_digest, refill, straddled
 from aurora_history.records import (
     ELLIPSIS,
     FIELD_PAGE_CHARS,
@@ -144,12 +151,31 @@ def parse_cursor(params: dict, name: str) -> tuple[int, int, int] | None:
 # The reading revision.
 
 
-class Snapshot:
-    """One revision as a reader sees it: its entry bound, its lives and its tombstones."""
+LIFE_ENTRIES = (
+    "SELECT e.seq, e.key, e.epoch, e.stream, e.kind, e.has_reply, e.error IS NOT NULL AS error,"
+    " COALESCE((SELECT SUM(c.self_edit) FROM calls c WHERE c.seq = e.seq), 0) AS self_edits,"
+    " p.turn AS p_turn, p.attempt AS p_attempt, p.attempts AS p_attempts, p.final AS p_final"
+    " FROM placement p JOIN entries e ON e.seq = p.seq"
+    " WHERE p.rev = ? AND p.life_ix = ? AND p.seq <= ? ORDER BY p.seq"
+)
+SLOT_FIELDS = ("turn", "attempt", "attempts", "final")
 
-    def __init__(self, conn, rev: int | None, max_seq: int, lives: list):
+
+class Snapshot:
+    """One revision as a reader sees it: its entry bound, its lives and its tombstones.
+
+    ``rev`` is the revision the reader holds, and the one every response names.
+    ``place_rev`` is the revision whose stored placement is read: the same one while it
+    is kept, else the newest kept revision with the same tombstone manifest. Read
+    through a newer placement, every query stays bounded by ``max_seq``; the turns and
+    lives that newer entries continued are counted again from the entries within the
+    bound (``_bound``), and ``slot`` and ``final_seq`` give their placement as it stood.
+    """
+
+    def __init__(self, conn, rev: int | None, max_seq: int, lives: list, place_rev=None):
         self.conn = conn
         self.rev = rev
+        self.place_rev = rev if place_rev is None else place_rev
         self.max_seq = max_seq
         self.lives = lives
         self._by_identity = {life["identity"]: life for life in lives}
@@ -157,21 +183,137 @@ class Snapshot:
         self._tombstones: dict | None = None
         self._unplaced: int | None = None
         self._rows: dict[int, dict] = {}
+        self._slots: dict[int, dict] = {}
+        self._finals: dict[tuple[int, int], int] = {}
 
     @classmethod
     def load(cls, ctx, conn, params: dict) -> "Snapshot":
-        """The revision a request names, else the newest; a named one must still be stored."""
+        """The revision a request names, else the newest.
+
+        A named revision whose own lives and placement are no longer kept is read from
+        the newest kept revision sharing its tombstone manifest. When none does, its
+        boundaries cannot be restored and it is refused with the newest.
+        """
         latest = ctx.store.latest_revision(conn)
         rev = int_param(params, "rev", minimum=1)
         if rev is None:
             rev = latest
-        elif rev not in ctx.store.revisions_kept(conn):
-            raise RevisionUnavailable(latest)
         if rev is None:
             return cls(conn, None, 0, [])
-        max_seq = conn.execute("SELECT max_seq FROM revisions WHERE id = ?", (rev,)).fetchone()[0]
-        lives = conn.execute("SELECT * FROM lives WHERE rev = ? ORDER BY ix", (rev,)).fetchall()
-        return cls(conn, rev, max_seq, lives)
+        row = conn.execute(
+            "SELECT max_seq, tombstones FROM revisions WHERE id = ?", (rev,)
+        ).fetchone()
+        if row is None:
+            raise RevisionUnavailable(latest)
+        kept = ctx.store.revisions_kept(conn)
+        place_rev = rev
+        if rev not in kept:
+            sharing = [k for k in kept if k > rev]
+            marks = ", ".join("?" * len(sharing))
+            place_rev = conn.execute(
+                f"SELECT MAX(id) FROM revisions WHERE id IN ({marks}) AND tombstones = ?",
+                (*sharing, row["tombstones"]),
+            ).fetchone()[0]
+            if place_rev is None:
+                raise RevisionUnavailable(latest)
+        lives = conn.execute(
+            "SELECT * FROM lives WHERE rev = ? ORDER BY ix", (place_rev,)
+        ).fetchall()
+        snap = cls(conn, rev, row["max_seq"], lives, place_rev)
+        if place_rev != rev:
+            snap._bound()
+        return snap
+
+    def _bound(self) -> None:
+        """Count again what the newer placement's later entries changed, within max_seq.
+
+        Under one tombstone manifest an entry keeps its life and turn number as entries
+        are added, so only the lives holding entries above the bound differ: their
+        counts, epochs and digest, and the attempts and final attempt of a turn the
+        later entries continued. An untimed entry above the bound can also mark a life
+        inexact, so the inexact marks are worked out again whenever any entry is untimed.
+        """
+        conn, rev, bound = self.conn, self.place_rev, self.max_seq
+        touched = [
+            row[0]
+            for row in conn.execute(
+                "SELECT DISTINCT life_ix FROM placement"
+                " WHERE rev = ? AND seq > ? AND life_ix IS NOT NULL",
+                (rev, bound),
+            )
+        ]
+        untimed = conn.execute(
+            "SELECT 1 FROM placement WHERE rev = ? AND life_ix IS NULL LIMIT 1", (rev,)
+        ).fetchone()
+        if not touched and untimed is None:
+            return
+        lives = [dict(life) | {"rev": self.rev} for life in self.lives]
+        tombs = self.tombstones()
+        for ix in touched:
+            self._recount(lives[ix], tombs)
+        if untimed is not None:
+            order = conn.execute(
+                "SELECT life_ix FROM placement WHERE rev = ? AND seq <= ? ORDER BY seq",
+                (rev, bound),
+            )
+            marked = straddled(row[0] for row in order)
+            undatable = any(epoch is None for epoch, _, present in tombs.values() if present)
+            for life in lives:
+                life["inexact"] = int(undatable or life["ix"] in marked)
+        self.lives = lives
+        self._by_identity = {life["identity"]: life for life in lives}
+
+    def _recount(self, life: dict, tombs: dict) -> None:
+        """One life's counts from its entries within the bound, and the placement of any
+        of them that differs from the newer revision's."""
+        rows = self.conn.execute(LIFE_ENTRIES, (self.place_rev, life["ix"], self.max_seq))
+        members, stored = [], {}
+        for row in rows:
+            flags = {"has_reply": bool(row["has_reply"]), "error": bool(row["error"])}
+            fields = {name: row[name] for name in ("seq", "key", "epoch", "stream", "kind")}
+            members.append(EntryMeta(**fields, self_edits=row["self_edits"], **flags))
+            stored[row["seq"]] = tuple(row[f"p_{name}"] for name in SLOT_FIELDS)
+        info = LifeInfo(
+            ix=life["ix"],
+            identity=life["identity"],
+            ordinal=life["ordinal"],
+            start_label=life["start_label"],
+            end_label=life["end_label"],
+            began=None,
+            ended=life["ended"],
+            ending_kind=life["ending_kind"],
+            inexact=bool(life["inexact"]),
+        )
+        for seq, slot in refill(info, members).items():
+            placed = (slot.turn, slot.attempt, slot.attempts, int(slot.final))
+            if placed != stored[seq]:
+                self._slots[seq] = dict(zip(SLOT_FIELDS, placed))
+                if slot.final:
+                    self._finals[(life["ix"], slot.turn)] = seq
+
+        def sha(label):
+            return None if label is None else (tombs.get(label, (None, None, False))[1] or "")
+
+        start = life["start_label"]
+        life.update(
+            first_seq=info.seqs[0] if info.seqs else None,
+            last_seq=info.seqs[-1] if info.seqs else None,
+            first_epoch=info.first_epoch,
+            last_epoch=info.last_epoch,
+            began=life["began"] if start is not None else info.first_epoch,
+            turns=info.turns,
+            subcalls=info.subcalls,
+            stream_requests=info.stream_requests,
+            errors=info.errors,
+            self_edits=info.self_edits,
+            digest=life_digest(
+                [entry.key for entry in members],
+                start,
+                sha(start),
+                life["end_label"],
+                sha(life["end_label"]),
+            ),
+        )
 
     @property
     def unplaced_ix(self) -> int:
@@ -184,15 +326,34 @@ class Snapshot:
     def life_by_identity(self, identity: str | None):
         return self._by_identity.get(identity)
 
+    def slot(self, row):
+        """A placement row with this revision's turn, attempt, attempts and final."""
+        fixed = self._slots.get(row["seq"]) if self._slots and row is not None else None
+        return row if fixed is None else dict(row) | fixed
+
+    def final_seq(self, life_ix: int, turn: int) -> int | None:
+        """The seq of a turn's final attempt at this revision, or None beyond the bound."""
+        if (life_ix, turn) in self._finals:
+            return self._finals[(life_ix, turn)]
+        row = self.conn.execute(
+            "SELECT seq FROM placement"
+            " WHERE rev = ? AND life_ix = ? AND turn = ? AND final = 1 AND seq <= ?",
+            (self.place_rev, life_ix, turn, self.max_seq),
+        ).fetchone()
+        return None if row is None else row[0]
+
     def place(self, seq: int):
         """An entry's placement at this revision, with its kind; None above the bound."""
         if seq is None or seq > self.max_seq or self.rev is None:
             return None
-        return self.conn.execute(
-            "SELECT p.seq, p.life_ix, p.turn, p.attempt, p.attempts, p.final, e.kind"
-            " FROM placement p JOIN entries e ON e.seq = p.seq WHERE p.rev = ? AND p.seq = ?",
-            (self.rev, seq),
-        ).fetchone()
+        return self.slot(
+            self.conn.execute(
+                "SELECT p.seq, p.life_ix, p.turn, p.attempt, p.attempts, p.final, e.kind"
+                " FROM placement p JOIN entries e ON e.seq = p.seq"
+                " WHERE p.rev = ? AND p.seq = ?",
+                (self.place_rev, seq),
+            ).fetchone()
+        )
 
     def entry(self, key: str):
         """The entry a key names, if this revision holds it."""
@@ -209,7 +370,7 @@ class Snapshot:
             self._first_loop[life_ix] = self.conn.execute(
                 "SELECT MIN(p.seq) FROM placement p JOIN entries e ON e.seq = p.seq"
                 " WHERE p.rev = ? AND p.life_ix = ? AND p.seq <= ? AND e.kind = 'loop'",
-                (self.rev, life_ix, self.max_seq),
+                (self.place_rev, life_ix, self.max_seq),
             ).fetchone()[0]
         return self._first_loop[life_ix]
 
@@ -233,7 +394,7 @@ class Snapshot:
             if self.rev is not None:
                 self._unplaced = self.conn.execute(
                     "SELECT COUNT(*) FROM placement WHERE rev = ? AND life_ix IS NULL AND seq <= ?",
-                    (self.rev, self.max_seq),
+                    (self.place_rev, self.max_seq),
                 ).fetchone()[0]
         return self._unplaced
 
@@ -379,7 +540,7 @@ def first_text(snap: Snapshot, row, place, message: dict) -> str | None:
             "SELECT e.input FROM placement p JOIN entries e ON e.seq = p.seq"
             " WHERE p.rev = ? AND p.life_ix = ? AND p.seq < ? AND e.input IS NOT NULL"
             " AND instr(e.input, ?) > 0 ORDER BY p.seq DESC",
-            (snap.rev, place["life_ix"], row["seq"], needle),
+            (snap.place_rev, place["life_ix"], row["seq"], needle),
         )
         for candidate in earlier:
             for seen in json.loads(candidate["input"]):

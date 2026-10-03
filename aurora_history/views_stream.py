@@ -66,9 +66,9 @@ def _entry_units(snap: Snapshot, section: int, low: int, high: int, descending: 
     life_ix = None if section == snap.unplaced_ix else section
     rows = snap.conn.execute(
         UNITS.format(order="DESC" if descending else "ASC"),
-        (snap.rev, life_ix, snap.max_seq, low, high),
+        (snap.place_rev, life_ix, snap.max_seq, low, high),
     )
-    for row in rows:
+    for row in map(snap.slot, rows):
         cursor = (section, 1, row["seq"])
         if row["kind"] == "loop" and row["attempts"] is not None:
             if row["final"]:
@@ -184,13 +184,10 @@ def _entry_unit(snap: Snapshot, seq: int) -> tuple[Unit | None, bool]:
         return Unit((section, 1, seq), "row", seq, 1), False
     if place["final"]:
         return Unit((section, 1, seq), "turn", seq, place["attempts"]), False
-    final = snap.conn.execute(
-        "SELECT seq FROM placement WHERE rev = ? AND life_ix = ? AND turn = ? AND final = 1",
-        (snap.rev, place["life_ix"], place["turn"]),
-    ).fetchone()
-    if final is None or final["seq"] > snap.max_seq:
+    final = snap.final_seq(place["life_ix"], place["turn"])
+    if final is None:
         return None, False
-    return Unit((section, 1, final["seq"]), "turn", final["seq"], place["attempts"]), True
+    return Unit((section, 1, final), "turn", final, place["attempts"]), True
 
 
 def _target(snap: Snapshot, params: dict) -> tuple[Unit | None, str | None]:
@@ -217,7 +214,8 @@ def _target(snap: Snapshot, params: dict) -> tuple[Unit | None, str | None]:
         return next(backward(snap, (ix, 2, 0))), None
     if flag(params, "latest"):
         seq = snap.conn.execute(
-            "SELECT MAX(seq) FROM placement WHERE rev = ? AND seq <= ?", (snap.rev, snap.max_seq)
+            "SELECT MAX(seq) FROM placement WHERE rev = ? AND seq <= ?",
+            (snap.place_rev, snap.max_seq),
         ).fetchone()[0]
         return (_entry_unit(snap, seq)[0] if seq is not None else None), None
     if snap.rev is None or not snap.unplaced_count():
@@ -294,9 +292,10 @@ class _Filler:
     def turn(self, unit: Unit) -> dict:
         ix = unit.cursor[0]
         place = self.snap.place(unit.seq)
-        rows = self.conn.execute(
-            TURN_ROWS, (self.snap.rev, ix, place["turn"], self.snap.max_seq)
-        ).fetchall()
+        found = self.conn.execute(
+            TURN_ROWS, (self.snap.place_rev, ix, place["turn"], self.snap.max_seq)
+        )
+        rows = [self.snap.slot(row) for row in found]
         final = next(row for row in rows if row["seq"] == unit.seq)
         life = self.snap.lives[ix]
         obs = observation(self.ctx, self.conn, self.snap, final, place)

@@ -204,13 +204,16 @@ def _label(names: list[str], output: str | None, prompt: str | None) -> str:
 def _nav_rows(snap: Snapshot, life_ix: int, low: int, high: int, limit: int, descending=False):
     """Up to limit of a life's placed rows with low < seq < high, in index order or reversed."""
     sql = NAV_ROWS.format(order="DESC" if descending else "ASC")
-    params = (LABEL_SOURCE_CHARS, LABEL_SOURCE_CHARS, snap.rev, life_ix, low, high, snap.max_seq)
-    return snap.conn.execute(sql, (*params, limit)).fetchall()
+    params = (LABEL_SOURCE_CHARS, LABEL_SOURCE_CHARS, snap.place_rev, life_ix, low, high)
+    rows = snap.conn.execute(sql, (*params, snap.max_seq, limit))
+    return [snap.slot(row) for row in rows]
 
 
 def _nav_any(snap: Snapshot, life_ix: int, low: int, high: int) -> bool:
     """Whether the life holds any placed row with low < seq < high at this revision."""
-    found = snap.conn.execute(NAV_ANY, (snap.rev, life_ix, low, high, snap.max_seq)).fetchone()
+    found = snap.conn.execute(
+        NAV_ANY, (snap.place_rev, life_ix, low, high, snap.max_seq)
+    ).fetchone()
     return found is not None
 
 
@@ -328,11 +331,10 @@ def find_view(ctx, conn, params: dict) -> dict:
         life = snap.life_by_identity(identity)
         if life is None:
             raise NotFound("life_not_found")
-        row = conn.execute(
-            "SELECT e.key FROM placement p JOIN entries e ON e.seq = p.seq"
-            " WHERE p.rev = ? AND p.life_ix = ? AND p.turn = ? AND p.final = 1 AND p.seq <= ?",
-            (snap.rev, life["ix"], turn, snap.max_seq),
-        ).fetchone()
+        seq = snap.final_seq(life["ix"], turn)
+        row = None
+        if seq is not None:
+            row = conn.execute("SELECT key FROM entries WHERE seq = ?", (seq,)).fetchone()
         return {"revision": snap.rev, "key": row["key"] if row else None}
     text = (text_param(params, "life", required=True) or "").strip()
     if not text:
