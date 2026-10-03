@@ -148,7 +148,8 @@ The UI must not show controls for deferred features. A missing feature is absent
 ```sql
 CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);              -- live_head, live_offset, archived_heads (JSON), waiting_for_archive, live_complete, schema
 CREATE TABLE segments(name TEXT PRIMARY KEY, kind TEXT, size INTEGER, sha256 TEXT, head TEXT,
-                      present INTEGER, mismatch INTEGER DEFAULT 0, out_of_order INTEGER DEFAULT 0, ingested REAL);
+                      present INTEGER, mismatch INTEGER DEFAULT 0, out_of_order INTEGER DEFAULT 0, ingested REAL,
+                      error TEXT);                          -- e.g. corrupt archive; "archive not found; entries retained"
 CREATE TABLE entries(seq INTEGER PRIMARY KEY, sha TEXT NOT NULL, occ INTEGER NOT NULL, key TEXT NOT NULL UNIQUE,
                      segment TEXT NOT NULL, line INTEGER NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL,
                      timestamp TEXT, epoch REAL, stream TEXT NOT NULL, kind TEXT NOT NULL,
@@ -165,7 +166,8 @@ CREATE INDEX calls_call_id ON calls(call_id);
 CREATE VIRTUAL TABLE fts USING fts5(text, field UNINDEXED, seq UNINDEXED, tokenize='unicode61');
 CREATE TABLE tombstones(label TEXT PRIMARY KEY, mtime REAL, epoch REAL, size INTEGER, sha256 TEXT,
                         text TEXT, ending_kind TEXT, present INTEGER NOT NULL);
-CREATE TABLE revisions(id INTEGER PRIMARY KEY, created REAL, max_seq INTEGER, segments TEXT, tombstones TEXT);
+CREATE TABLE manifests(hash TEXT PRIMARY KEY, body TEXT NOT NULL);   -- each segment/tombstone manifest stored once
+CREATE TABLE revisions(id INTEGER PRIMARY KEY, created REAL, max_seq INTEGER, segments TEXT, tombstones TEXT);  -- segments/tombstones hold manifests.hash
 CREATE TABLE lives(rev INTEGER, ix INTEGER, identity TEXT, ordinal INTEGER, start_label TEXT, end_label TEXT,
                    began REAL, ended REAL, ending_kind TEXT, inexact INTEGER, first_seq INTEGER, last_seq INTEGER,
                    first_epoch REAL, last_epoch REAL, turns INTEGER, subcalls INTEGER, stream_requests INTEGER,
