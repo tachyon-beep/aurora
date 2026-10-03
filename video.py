@@ -10,6 +10,7 @@ this service's environment.
 
 import datetime
 import errno
+import heapq
 import ipaddress
 import json
 import math
@@ -337,33 +338,75 @@ def _reject_float(text):
     return value
 
 
-def _replace_text(path, text):
-    """Write text to path through a temporary file and one os.replace.
+def _open_directory(path):
+    """A descriptor for a directory, never following a symlink at path itself."""
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def _replace_bytes(path, data):
+    """Write data to path through a temporary file and one os.replace.
 
     A write interrupted partway leaves the existing file as it was, so a
     reader after a crash sees the previous contents rather than a truncated
-    file it would have to discard. os.replace also replaces a symlink planted
-    at path instead of following it the way a plain open would -- /video is
-    agent-writable, so that link is one the agent can create. A symlink's own
-    permission bits are never inherited for the same reason; only a regular
-    file's are.
+    file it would have to discard. The containing directory is opened once
+    without following a symlink, and the temporary file, the mode lookup and
+    the replace all work relative to that descriptor, so a directory swapped
+    for a link while this runs is neither written through nor followed. An
+    entry at path itself (a link, a pipe) is replaced rather than opened --
+    /video is agent-writable, so those are ones the agent can create. A
+    symlink's own permission bits are never inherited for the same reason;
+    only a regular file's are. The temporary file is removed on failure.
     """
-    try:
-        mode = 0o644 if os.path.islink(path) else os.stat(path).st_mode & 0o777
-    except OSError:
-        mode = 0o644
     directory = os.path.dirname(path) or "."
-    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory)
+    name = os.path.basename(path)
+    dfd = _open_directory(directory)
     try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp, path)
-    finally:
         try:
-            os.remove(tmp)
-        except FileNotFoundError:
-            pass
+            info = os.lstat(name, dir_fd=dfd)
+            mode = stat.S_IMODE(info.st_mode) if stat.S_ISREG(info.st_mode) else 0o644
+        except OSError:
+            mode = 0o644
+        tmp = None
+        for _ in range(10):
+            candidate = f".{secrets.token_hex(6)}.tmp"
+            try:
+                fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=dfd,
+                )
+            except FileExistsError:
+                continue
+            tmp = candidate
+            break
+        if tmp is None:
+            raise FileExistsError(errno.EEXIST, "no unused temporary name")
+        try:
+            try:
+                os.fchmod(fd, mode)
+                with os.fdopen(fd, "wb") as f:
+                    fd = None
+                    f.write(data)
+            finally:
+                if fd is not None:
+                    os.close(fd)
+            os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+    finally:
+        os.close(dfd)
+
+
+def _replace_text(path, text):
+    """Write text to path as UTF-8 through _replace_bytes.
+
+    Encoding happens before any file is created.
+    """
+    _replace_bytes(path, text.encode("utf-8"))
 
 
 def _replace_json(path, data):
@@ -463,45 +506,20 @@ def _output_slug(command):
     return slug or "result"
 
 
-def _publish_bytes(path, data):
-    """Write data to path through a temporary file in the same directory and os.replace.
-
-    Nothing is opened by name for writing, so a pipe or symlink at path is
-    replaced rather than opened or followed. The temporary file is removed on
-    failure.
-    """
-    directory = os.path.dirname(path) or "."
-    fd, tmp = tempfile.mkstemp(prefix=".", suffix=".tmp", dir=directory)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        os.replace(tmp, path)
-    finally:
-        _unlink_if_present(tmp)
-
-
-def _publish_text(path, text):
-    """_publish_bytes for text; encoding happens before any file is created."""
-    _publish_bytes(path, text.encode("utf-8"))
-
-
 def write_output(command, text):
     """Write a command result into OUTPUT_DIR; returns the path written, or None on failure.
 
-    /video is agent-writable, so OUTPUT_DIR can be replaced with a plain
-    file between one poll cycle and the next (ensure_dirs degrades rather
-    than raising for exactly this reason, but does not make OUTPUT_DIR
-    usable again). This function's own guard only covers OSError, and text
-    is not always safe to encode -- a lone UTF-16 surrogate reaching here
-    from a command word (valid JSON; json.load does not reject an
-    unpaired \\uXXXX escape) makes f.write's implicit UTF-8 encode raise
-    UnicodeEncodeError, a ValueError this function does not itself catch.
-    run_cycle calls this once per dispatched command, for both successful
-    and failed dispatches, and wraps the call in its own broader
-    try/except as a second line of defense -- so a write that cannot land,
-    by that route or any other, must degrade to "nothing written" rather
-    than raise, or one malformed volume or one malformed command would end
-    the poll loop after the first command that tried to report a result.
+    /video is agent-writable. ensure_dirs repairs OUTPUT_DIR when it has been
+    replaced with a file, pipe or symlink; where that cannot be repaired, or
+    the directory is swapped again before the write, the write is refused and
+    this returns None. The write goes through _replace_text, relative to a
+    directory descriptor that does not follow a symlink. Text is not always
+    safe to encode -- a lone UTF-16 surrogate reaching here from a command
+    word (valid JSON) makes the UTF-8 encode raise UnicodeEncodeError, a
+    ValueError this function does not itself catch. run_cycle calls this once
+    per dispatched command and wraps the call in its own broader try/except,
+    so a write that cannot land degrades to "nothing written" rather than
+    ending the poll loop.
     """
     ensure_dirs()
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
@@ -512,51 +530,116 @@ def write_output(command, text):
         name = f"{stamp}_{slug}.txt"
     path = os.path.join(OUTPUT_DIR, name)
     try:
-        _publish_text(path, text)
+        _replace_text(path, text)
     except OSError:
         return None
     return path
 
 
+MAX_PRUNE_REMOVALS_PER_CYCLE = 5000
+MAX_PRUNE_DEPTH = 32
+
+
+def _remove_entry(dfd, name, budget):
+    """Remove one entry of the directory dfd, never following a link.
+
+    budget is a one-item list counting the removals still allowed this
+    cycle. A directory is emptied depth-first through descriptors opened
+    without following links, streaming each directory rather than listing it,
+    and is left in place for a later cycle when the budget runs out or it is
+    nested deeper than MAX_PRUNE_DEPTH.
+    """
+
+    def clear(parent_fd, child, depth):
+        if budget[0] <= 0:
+            return
+        try:
+            info = os.lstat(child, dir_fd=parent_fd)
+        except OSError:
+            return
+        if not stat.S_ISDIR(info.st_mode):
+            try:
+                os.unlink(child, dir_fd=parent_fd)
+                budget[0] -= 1
+            except OSError:
+                pass
+            return
+        if depth >= MAX_PRUNE_DEPTH:
+            return
+        try:
+            fd = os.open(child, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        except OSError:
+            return
+        try:
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    if budget[0] <= 0:
+                        return
+                    clear(fd, entry.name, depth + 1)
+        except OSError:
+            return
+        finally:
+            os.close(fd)
+        try:
+            os.rmdir(child, dir_fd=parent_fd)
+            budget[0] -= 1
+        except OSError:
+            pass
+
+    clear(dfd, name, 0)
+
+
 def prune_tree(directory, keep, suffix):
     """Keep the newest `keep` files with `suffix`; remove everything else.
 
-    Entries this service never writes (directories, symlinks, names with
-    another suffix) are removed too, without following links. Only the two
-    service directories are ever passed here; the volume root is the agent's
-    own space and is not pruned.
+    Entries this service never writes (directories, symlinks, pipes, names
+    with another suffix) are removed too. The directory is opened once without
+    following a symlink and everything is done relative to that descriptor, so
+    a directory swapped for a link is skipped for this cycle (ensure_dirs
+    repairs it on the next) and a link inside it is unlinked, not followed.
+    The listing is streamed and only `keep` candidates are held, and at most
+    MAX_PRUNE_REMOVALS_PER_CYCLE entries are removed per call, so a directory
+    the agent filled with a very large number of entries is cleared over
+    several cycles without exhausting memory. Only the two service
+    directories are ever passed here; the volume root is the agent's own
+    space and is not pruned.
 
     Runs on the poll cycle regardless of console state. A cleanup command would
     be unreachable exactly when it is needed: an agent whose volume is full
     cannot write the command that would clean it.
     """
     try:
-        names = os.listdir(directory)
+        dfd = _open_directory(directory)
     except OSError:
         return
-    entries = []
-    for name in names:
-        path = os.path.join(directory, name)
-        try:
-            info = os.lstat(path)
-        except OSError:
-            continue
-        if stat.S_ISREG(info.st_mode) and name.endswith(suffix):
-            entries.append((info.st_mtime, path))
-            continue
-        try:
-            if stat.S_ISDIR(info.st_mode):
-                shutil.rmtree(path, ignore_errors=True)
-            else:
-                os.unlink(path)
-        except OSError:
-            continue
-    entries.sort()
-    for _, path in entries[: max(0, len(entries) - keep)]:
-        try:
-            os.unlink(path)
-        except OSError:
-            continue
+    budget = [MAX_PRUNE_REMOVALS_PER_CYCLE]
+    newest = []
+    try:
+        with os.scandir(dfd) as entries:
+            for entry in entries:
+                if budget[0] <= 0:
+                    break
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and entry.name.endswith(suffix):
+                    item = (info.st_mtime, entry.name)
+                    if len(newest) < keep:
+                        heapq.heappush(newest, item)
+                        continue
+                    evicted = heapq.heappushpop(newest, item) if newest else item
+                    try:
+                        os.unlink(evicted[1], dir_fd=dfd)
+                        budget[0] -= 1
+                    except OSError:
+                        pass
+                    continue
+                _remove_entry(dfd, entry.name, budget)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
 
 
 RESOLVE_TIMEOUT_SECONDS = 60
@@ -604,7 +687,7 @@ def run_binary(args, timeout):
     are replaced rather than raised, since third-party output (a video title,
     extractor metadata) arrives in an arbitrary encoding and a mangled byte
     must not crash the poll loop; any other failure is likewise swallowed
-    rather than raised. Worst-case wall clock is bounded at timeout + 5
+    rather than raised. Worst-case wall clock is bounded at timeout + 6
     seconds.
     """
     if not isinstance(args, (list, tuple)):
@@ -1112,7 +1195,7 @@ def capture_still(binding, seconds, now):
         try:
             with open(frame, "rb") as f:
                 data = f.read()
-            _publish_bytes(final, data)
+            _replace_bytes(final, data)
         except OSError:
             return None, binding
     finally:
@@ -1270,20 +1353,28 @@ def newest_names(directory, count=10):
     offset, token) does not. Sorting on the filesystem's own answer keeps this
     listing correct for both, and for any later naming scheme. A file that
     disappears between the listing and its stat is dropped rather than raised
-    on, and an unreadable directory degrades to empty.
+    on, and an unreadable directory (or one that is a symlink) degrades to
+    empty. The listing is streamed, holding only `count` entries.
     """
     try:
-        names = os.listdir(directory)
+        dfd = _open_directory(directory)
     except OSError:
         return []
-    stamped = []
-    for name in names:
-        try:
-            stamped.append((os.stat(os.path.join(directory, name)).st_mtime, name))
-        except OSError:
-            continue
-    stamped.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return [name for _, name in stamped[:count]]
+
+    def stamped():
+        with os.scandir(dfd) as entries:
+            for entry in entries:
+                try:
+                    yield (entry.stat(follow_symlinks=False).st_mtime, entry.name)
+                except OSError:
+                    continue
+
+    try:
+        return [name for _, name in heapq.nlargest(count, stamped())]
+    except OSError:
+        return []
+    finally:
+        os.close(dfd)
 
 
 def write_state(variables, state, now=None):

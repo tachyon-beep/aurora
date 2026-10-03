@@ -2381,15 +2381,15 @@ def test_write_output_goes_through_a_temporary_file(volume, monkeypatch):
     seen = []
     real = video.os.replace
 
-    def spy(src, dst):
+    def spy(src, dst, **kw):
         seen.append((src, dst))
-        return real(src, dst)
+        return real(src, dst, **kw)
 
     monkeypatch.setattr(video.os, "replace", spy)
     path = video.write_output("search tide pools", "text")
-    assert seen and seen[-1][1] == path
-    assert seen[-1][0] != path
-    assert _os.path.dirname(seen[-1][0]) == video.OUTPUT_DIR
+    assert seen and seen[-1][1] == _os.path.basename(path)
+    assert seen[-1][0] != seen[-1][1]
+    assert _stat.S_IMODE(_os.stat(path).st_mode) == 0o644
 
 
 def test_run_video_reports_a_cycle_fault_and_keeps_the_stamps(volume, monkeypatch, capsys):
@@ -2412,3 +2412,168 @@ def test_run_video_reports_a_cycle_fault_and_keeps_the_stamps(volume, monkeypatc
         video.run_video()
     assert states[0].text_history == [1.0]
     assert capsys.readouterr().err.count("video cycle failed") == 1
+
+
+# directory swaps during a cycle, bounded listings, real-path stamps, modes
+
+
+def _plant_agent_work(tmp_path, name):
+    target = tmp_path.parent / f"{tmp_path.name}_{name}"
+    target.mkdir()
+    (target / "mine.txt").write_text("agent file")
+    (target / "mine.jpg").write_bytes(b"x")
+    (target / "sub").mkdir()
+    (target / "sub" / "deep.txt").write_text("agent file")
+    return target
+
+
+def _assert_untouched(target):
+    assert (target / "mine.txt").read_text() == "agent file"
+    assert (target / "mine.jpg").read_bytes() == b"x"
+    assert (target / "sub" / "deep.txt").read_text() == "agent file"
+
+
+def test_prune_tree_skips_a_directory_that_is_a_symlink(tmp_path, volume):
+    target = _plant_agent_work(tmp_path, "linked")
+    _os.rmdir(str(volume / "output"))
+    _os.symlink(str(target), str(volume / "output"))
+    video.prune_tree(video.OUTPUT_DIR, keep=0, suffix=".txt")
+    _assert_untouched(target)
+
+
+def test_a_service_directory_swapped_for_a_link_mid_cycle_is_not_pruned(
+    tmp_path, volume, monkeypatch
+):
+    target = _plant_agent_work(tmp_path, "swapped")
+    real_prune = video.prune_tree
+    calls = []
+
+    def swapping_prune(directory, keep, suffix):
+        calls.append(directory)
+        if len(calls) == 1:
+            _os.rmdir(video.OUTPUT_DIR)
+            _os.symlink(str(target), video.OUTPUT_DIR)
+        real_prune(directory, keep, suffix)
+
+    monkeypatch.setattr(video, "prune_tree", swapping_prune)
+    video.run_cycle(_state())
+    assert len(calls) == 2
+    _assert_untouched(target)
+
+
+def test_replace_bytes_refuses_a_directory_that_is_a_symlink(tmp_path, volume):
+    target = _plant_agent_work(tmp_path, "publish")
+    _os.rmdir(str(volume / "stills"))
+    _os.symlink(str(target), str(volume / "stills"))
+    with pytest.raises(OSError):
+        video._replace_bytes(str(volume / "stills" / "x.jpg"), b"data")
+    assert sorted(p.name for p in target.iterdir()) == ["mine.jpg", "mine.txt", "sub"]
+    _assert_untouched(target)
+
+
+def test_capture_still_does_not_publish_through_a_directory_swapped_during_ffmpeg(
+    tmp_path, volume, monkeypatch
+):
+    target = _plant_agent_work(tmp_path, "midstill")
+    monkeypatch.setattr(video, "classify_manifest", lambda url, **kw: (True, ""))
+
+    def fake(args, timeout):
+        _os.rmdir(video.STILLS_DIR)
+        _os.symlink(str(target), video.STILLS_DIR)
+        _Image.new("RGB", (20, 20), "teal").save(args[-1], "JPEG")
+        return 0, ""
+
+    monkeypatch.setattr(video, "run_binary", fake)
+    path, _ = video.capture_still(_binding(), 120, now=1000.0)
+    assert path is None
+    assert sorted(p.name for p in target.iterdir()) == ["mine.jpg", "mine.txt", "sub"]
+    _assert_untouched(target)
+
+
+def test_prune_tree_streams_and_bounds_removals_per_cycle(volume, monkeypatch):
+    stills = volume / "stills"
+    monkeypatch.setattr(video, "MAX_PRUNE_REMOVALS_PER_CYCLE", 100)
+
+    def no_listing(*args, **kwargs):
+        raise AssertionError("whole-directory listing")
+
+    monkeypatch.setattr(video.os, "listdir", no_listing)
+    foreign = stills / "bulk"
+    foreign.mkdir()
+    for i in range(1000):
+        (foreign / f"{i}.bin").write_bytes(b"")
+    for i in range(300):
+        (stills / f"f{i:04d}.jpg").write_bytes(b"x")
+        _os.utime(stills / f"f{i:04d}.jpg", (1000 + i, 1000 + i))
+    video.prune_tree(str(stills), keep=250, suffix=".jpg")
+    # One call removes no more than the budget.
+    left = sum(1 for _ in foreign.iterdir()) + sum(1 for _ in stills.glob("*.jpg"))
+    assert left >= 1000 + 300 - 100 - 1
+    for _ in range(40):
+        video.prune_tree(str(stills), keep=250, suffix=".jpg")
+    names = sorted(p.name for p in stills.iterdir())
+    assert len(names) == 250
+    assert names[0] == "f0050.jpg" and names[-1] == "f0299.jpg"
+
+
+def test_prune_tree_gives_up_on_a_tree_nested_past_the_depth_limit(volume, monkeypatch):
+    stills = volume / "stills"
+    path = stills / "d"
+    path.mkdir()
+    for _ in range(video.MAX_PRUNE_DEPTH + 5):
+        path = path / "d"
+        path.mkdir()
+    video.prune_tree(str(stills), keep=1, suffix=".jpg")
+    assert (stills / "d").exists()
+
+
+def test_newest_names_streams_a_large_directory(volume, monkeypatch):
+    for i in range(3000):
+        f = volume / "output" / f"{i:05d}.txt"
+        f.write_text("x")
+        _os.utime(f, (1000 + i, 1000 + i))
+    monkeypatch.setattr(
+        video.os, "listdir", lambda *a, **k: (_ for _ in ()).throw(AssertionError("listing"))
+    )
+    names = video.newest_names(video.OUTPUT_DIR, 3)
+    assert names == ["02999.txt", "02998.txt", "02997.txt"]
+
+
+def test_newest_names_degrades_for_a_symlinked_directory(tmp_path, volume):
+    target = _plant_agent_work(tmp_path, "names")
+    _os.rmdir(str(volume / "output"))
+    _os.symlink(str(target), str(volume / "output"))
+    assert video.newest_names(video.OUTPUT_DIR) == []
+
+
+def test_a_spend_stamp_survives_a_fault_through_the_real_handle_command(volume, monkeypatch):
+    calls = []
+
+    def exploding_search(query):
+        calls.append(query)
+        raise RuntimeError("fault after the stamp")
+
+    monkeypatch.setattr(video, "search", exploding_search)
+    state = _state()
+    console = {"commands": ["search tide pools"], "variables": {"text_budget": 1}}
+    (volume / "console.json").write_text(_json.dumps(console))
+    state = video.run_cycle(state)
+    (volume / "console.json").write_text(_json.dumps(console))
+    state = video.run_cycle(state)
+    assert calls == ["tide pools"]
+    texts = sorted(p.read_text() for p in (volume / "output").glob("*.txt"))
+    assert texts[0] == "command failed: RuntimeError"
+    assert texts[1].startswith("rate limited: at most 1 text operation(s) per hour")
+
+
+def test_published_files_keep_the_existing_mode_and_default_to_0644(volume):
+    state_file = volume / "state.json"
+    state_file.write_text("{}")
+    state_file.chmod(0o640)
+    video._replace_json(video.STATE_FILE, {"a": 1})
+    assert _stat.S_IMODE(state_file.stat().st_mode) == 0o640
+    fresh = volume / "fresh.txt"
+    video._replace_text(str(fresh), "x")
+    assert _stat.S_IMODE(fresh.stat().st_mode) == 0o644
+    path = video.write_output("search x", "text")
+    assert _stat.S_IMODE(_os.stat(path).st_mode) == 0o644
