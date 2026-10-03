@@ -94,10 +94,27 @@ def test_hostile_console_keeps_existing_streams(tmp_path, monkeypatch):
             server.server_close()
 
 
-def test_huge_integer_in_a_declaration_does_not_raise(tmp_path):
-    declarations = {"aux": {"budget": 10**399, "temperature": 10**399, "max_tokens": 10**399}}
-    accepted, rejected = recorder_streams.evaluate_console(declarations, True)
-    assert isinstance(accepted, dict) and isinstance(rejected, dict)
+def test_huge_integer_in_a_declaration_is_judged_by_field(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+    big = 10**399
+    for field in ("budget", "token_budget", "max_tokens"):
+        settings, reason = recorder_streams.validate_declaration("aux", {field: big})
+        assert reason is None and settings[field] == big, field
+    assert recorder_streams.validate_declaration("aux", {"temperature": big}) == (
+        None,
+        "temperature must be a number from 0 to 2",
+    )
+    assert recorder_streams.validate_declaration("aux", {"top_p": big}) == (
+        None,
+        "top_p must be a number from 0 to 1",
+    )
+    accepted, rejected = recorder_streams.evaluate_console(
+        {"a": {"budget": big, "max_tokens": big}, "b": {"temperature": big}}, True
+    )
+    assert "a" in accepted and "b" in rejected
+    registry = recorder_streams.StreamRegistry()
+    registry.apply(accepted, rejected)
+    registry.state(streams_enabled=True, console_error=None)
 
 
 def test_poll_fault_does_not_end_the_loop(tmp_path, monkeypatch, capsys):
@@ -118,7 +135,28 @@ def test_main_loop_survives_a_poll_fault(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("LLM_SOCKET_PATH", str(tmp_path / "core.sock"))
     monkeypatch.setattr(proxy, "TRANSCRIPT_DIR", str(tmp_path))
     monkeypatch.setattr(proxy, "EVENTS_FILE", str(tmp_path / "events.jsonl"))
+    monkeypatch.setattr(proxy, "_active_bindings", set())
     monkeypatch.setattr(recorder_streams, "load_console", lambda path=None: 1 / 0)
+
+    class FakeServer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def server_close(self):
+            pass
+
+        def serve_forever(self):
+            pass
+
+    class FakeThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(proxy, "UnixHTTPServer", FakeServer)
+    monkeypatch.setattr(proxy.threading, "Thread", FakeThread)
 
     class Stop(Exception):
         pass
@@ -164,6 +202,40 @@ def test_a_bind_that_raises_once_is_retried(tmp_path, monkeypatch, capsys):
         proxy.poll_once(registry, servers, str(tmp_path), str(console), str(state))
         assert "aux" in servers
         assert json.loads(state.read_text())["streams"]["aux"]["status"] == "active"
+    finally:
+        for server in servers.values():
+            server.shutdown()
+            server.server_close()
+
+
+def test_a_thread_start_that_raises_once_is_retried(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(proxy, "TRANSCRIPT_DIR", str(tmp_path))
+    monkeypatch.setattr(proxy, "EVENTS_FILE", str(tmp_path / "events.jsonl"))
+    monkeypatch.setattr(proxy, "_active_bindings", set())
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test")
+    real_thread = proxy.threading.Thread
+    starts = []
+
+    class FlakyThread(real_thread):
+        def start(self):
+            starts.append(self)
+            if len(starts) == 1:
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr(proxy.threading, "Thread", FlakyThread)
+    registry = recorder_streams.StreamRegistry()
+    servers = {}
+    console = tmp_path / "console.json"
+    state = tmp_path / "streams.json"
+    console.write_text(json.dumps({"enable_streams": True, "streams": {"aux": {}}}))
+    try:
+        proxy.poll_once(registry, servers, str(tmp_path), str(console), str(state))
+        assert servers == {}
+        assert not (tmp_path / "aux.sock").exists()
+        proxy.poll_once(registry, servers, str(tmp_path), str(console), str(state))
+        assert "aux" in servers
+        assert starts[1].is_alive()
     finally:
         for server in servers.values():
             server.shutdown()

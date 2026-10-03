@@ -5,7 +5,6 @@ A helper module, not a test module: pytest does not collect it.
 
 import json
 import os
-import tempfile
 import threading
 
 FIFO_CASE = "fifo"
@@ -35,7 +34,8 @@ def hostile_cases(directory, cap, build_valid):
     zero = os.path.join(directory, "symlink_zero")
     os.symlink("/dev/zero", zero)
     yield "symlink_to_device", zero
-    outside = tempfile.mkdtemp(prefix="hostile-outside-")
+    outside = os.path.join(directory, "outside")
+    os.mkdir(outside)
     target = os.path.join(outside, "target.json")
     with open(target, "w", encoding="utf-8") as f:
         json.dump(build_valid(1), f)

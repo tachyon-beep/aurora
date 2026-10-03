@@ -878,8 +878,16 @@ def bind_stream(registry, servers, sock_dir, name):
         return
     server.stream_name = name
     server.registry = registry
+    try:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    except BaseException:
+        server.server_close()
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
     servers[name] = server
-    threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
 def poll_once(registry, servers, sock_dir, console_path, state_path):
@@ -920,7 +928,7 @@ def poll_safely(registry, servers, sock_dir, console_path, state_path):
     try:
         poll_once(registry, servers, sock_dir, console_path, state_path)
     except Exception as e:
-        print(f"poll fault: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        print(f"poll fault: {type(e).__name__}: {e!r}", file=sys.stderr, flush=True)
 
 
 def main():
