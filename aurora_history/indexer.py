@@ -1,0 +1,648 @@
+"""One host's history index, built from its transcript segments and tombstones.
+
+A host's history is its rotated archives in name order, then the live file. The recorder
+rotates by compressing the live file into a new archive and then truncating it, so the
+lines of one live *generation* (identified by the digest of its first line) later
+reappear, unchanged and in order, at the start of an archive. The indexer remembers the
+generation it is reading; when an archive starts with that generation's first line, the
+entries already read from the live file are moved to the archive with their keys and
+sequence numbers unchanged, and only the lines the live file never showed are added.
+A live file whose first line names an archived generation is waiting to be truncated,
+and a new generation seen before the old one's archive is listed is left unread until
+that archive arrives, so no line is indexed twice and none is read out of order.
+
+Each cycle ends by recording a revision whenever the entry bound, the segment inventory
+or the tombstone manifest changed, with the lives and placement computed for it.
+"""
+
+import datetime
+import difflib
+import gzip
+import hashlib
+import json
+import re
+import shutil
+import time
+from collections.abc import Callable
+from contextlib import contextmanager
+from pathlib import Path
+
+from aurora_history.observe import AMBIGUOUS, NEW, observe
+from aurora_history.placement import EntryMeta, Tomb, place
+from aurora_history.records import Call, Record, entry_key, message_text, parse_line
+from aurora_history.sources import ArchiveInfo, Source, SourceUnavailable
+from aurora_history.store import Store
+from stage.data import _ending_kind
+
+LIVE_PREFIX = "live:"
+TOMBSTONE_TEXT_BYTES = 64 * 1024
+FUTURE_SLACK_SECONDS = 86_400
+PROMPT_CHARS = 2_000
+KEPT_REVISIONS = 3
+ERROR_DETAIL_CHARS = 300
+COPY_CHUNK = 1 << 20
+SELF_EDIT_TOOLS = ("write_file", "migrate")
+LINE_EDITS = {"replace": (1, 1), "insert": (1, 0), "delete": (0, 1)}
+SOURCE_NEWLINES = 2
+_TOMBSTONE_STAMP = re.compile(r"^incarnation-(\d{8}_\d{6}_\d{6})-")
+
+
+def _insert(table: str, columns: str) -> str:
+    """An INSERT binding each column to the named parameter of the same name."""
+    names = [name.strip() for name in columns.split(",")]
+    placeholders = ", ".join(f":{name}" for name in names)
+    return f"INSERT INTO {table}({', '.join(names)}) VALUES ({placeholders})"
+
+
+INSERT_ENTRY = _insert(
+    "entries",
+    "sha, occ, key, segment, line, offset, length, timestamp, epoch, stream, kind, model,"
+    " status, error, has_reply, msg_count, reasoning, output, usage, tools, prompt, input,"
+    " input_counts",
+)
+INSERT_CALL = _insert(
+    "calls",
+    "seq, pos, call_id, name, arguments, self_edit, edit_kind, added, removed, prev_seq, prev_pos",
+)
+INSERT_LIFE = _insert(
+    "lives",
+    "rev, ix, identity, ordinal, start_label, end_label, began, ended, ending_kind, inexact,"
+    " first_seq, last_seq, first_epoch, last_epoch, turns, subcalls, stream_requests, errors,"
+    " self_edits, digest",
+)
+INSERT_PLACEMENT = _insert("placement", "rev, seq, life_ix, turn, attempt, attempts, final")
+ENTRY_META = (
+    "SELECT e.seq, e.key, e.epoch, e.stream, e.kind, e.has_reply, e.error IS NOT NULL AS error,"
+    " COALESCE(SUM(c.self_edit), 0) AS self_edits"
+    " FROM entries e LEFT JOIN calls c ON c.seq = e.seq GROUP BY e.seq ORDER BY e.seq"
+)
+PRESENT_TOMBSTONES = (
+    "SELECT label, epoch, sha256 AS sha, ending_kind FROM tombstones WHERE present = 1"
+)
+SEGMENT_MANIFEST = "SELECT name, size, sha256, present FROM segments ORDER BY name"
+TOMBSTONE_MANIFEST = "SELECT label, epoch, sha256, present FROM tombstones ORDER BY label"
+
+
+def live_segment(head: str) -> str:
+    """The segment name of the live generation whose first line has this digest."""
+    return f"{LIVE_PREFIX}{head[:16]}"
+
+
+def tombstone_epoch(label: str, mtime: float | None, now: float) -> float | None:
+    """The time a tombstone ends its life: its mtime, else the stamp in its name.
+
+    An mtime more than a day ahead of the clock is not a time the note was written.
+    """
+    if mtime is not None and mtime <= now + FUTURE_SLACK_SECONDS:
+        return mtime
+    match = _TOMBSTONE_STAMP.match(label)
+    if match is None:
+        return None
+    try:
+        moment = datetime.datetime.strptime(match.group(1), "%Y%m%d_%H%M%S_%f")
+    except ValueError:
+        return None
+    return moment.replace(tzinfo=datetime.timezone.utc).timestamp()
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _file_digest(path: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as f:
+        while block := f.read(COPY_CHUNK):
+            digest.update(block)
+            size += len(block)
+    return digest.hexdigest(), size
+
+
+def _lines(f):
+    """(1-based line number, byte offset, bytes without the newline) for every line."""
+    offset = 0
+    for number, raw in enumerate(f, start=1):
+        yield number, offset, raw[:-1] if raw.endswith(b"\n") else raw
+        offset += len(raw)
+
+
+def _arguments(arguments: str) -> dict | None:
+    try:
+        value = json.loads(arguments)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _source_argument(args: dict) -> str | None:
+    """The key of the longest string argument spanning lines, as a whole source would."""
+    best = None
+    for key, value in args.items():
+        if isinstance(value, str) and value.count("\n") >= SOURCE_NEWLINES:
+            if best is None or len(value) > len(args[best]):
+                best = key
+    return best
+
+
+def _diff_size(old: str, new: str) -> tuple[int, int]:
+    """Lines added and removed between two texts, as a unified diff counts them."""
+    added = removed = 0
+    diff = difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0)
+    for number, line in enumerate(diff):
+        if number < 2:
+            continue
+        if line.startswith("+"):
+            added += 1
+        elif line.startswith("-"):
+            removed += 1
+    return added, removed
+
+
+@contextmanager
+def _write(conn):
+    """One immediate write transaction, committed on success and rolled back otherwise."""
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        yield
+
+
+class Indexer:
+    """Reads one host's source into its store, one bounded cycle at a time."""
+
+    def __init__(
+        self,
+        store: Store,
+        source: Source,
+        cache_dir: Path,
+        clock: Callable[[], float] = time.time,
+        live_chunk_bytes: int = 8 * 2**20,
+        live_bytes_per_cycle: int = 64 * 2**20,
+    ):
+        self.store = store
+        self.source = source
+        self.cache_dir = Path(cache_dir)
+        self.clock = clock
+        self.live_chunk_bytes = live_chunk_bytes
+        self.live_bytes_per_cycle = live_bytes_per_cycle
+        self._state: dict | None = None
+        self._new = 0
+        self._forget()
+
+    def _forget(self) -> None:
+        """Drop what is held in memory so it is reloaded from the store."""
+        self._prev_loop: Record | None = None
+        self._prev_loaded = False
+
+    def cache_path(self, name: str) -> Path:
+        """Where an archive is kept decompressed, so reading one entry is a seek."""
+        return self.cache_dir / f"{name}.jsonl"
+
+    def state(self) -> dict:
+        """The last cycle's result; before the first, what the store last recorded.
+
+        Until this process has read the live file it does not claim it is complete.
+        """
+        if self._state is not None:
+            return dict(self._state)
+        conn = self.store.connect()
+        try:
+            return {
+                "new_entries": 0,
+                "revision": self.store.latest_revision(conn),
+                "changed": False,
+                "waiting_for_archive": bool(
+                    self.store.get_meta(conn, "waiting_for_archive", False)
+                ),
+                "live_complete": False,
+                "error": None,
+            }
+        finally:
+            conn.close()
+
+    def cycle(self) -> dict:
+        """Read what is new, then record a revision if anything a reader sees changed.
+
+        A source that cannot be read, or any other failure while reading it, is reported
+        in ``error`` as ``{"reason", "detail"}`` rather than raised; what was committed
+        before it stays indexed and is covered by the revision this cycle records.
+        """
+        conn = self.store.connect()
+        try:
+            self._new = 0
+            error = None
+            waiting = None
+            complete = False
+            try:
+                self._tombstones(conn)
+                self._archives(conn)
+                waiting, complete = self._live(conn)
+            except SourceUnavailable as exc:
+                self._forget()
+                error = {"reason": exc.reason, "detail": exc.detail}
+            except Exception as exc:
+                self._forget()
+                detail = f"{type(exc).__name__}: {exc}"[:ERROR_DETAIL_CHARS]
+                error = {"reason": "index_error", "detail": detail}
+            if waiting is None:
+                waiting = bool(self.store.get_meta(conn, "waiting_for_archive", False))
+            with _write(conn):
+                self.store.set_meta(conn, "waiting_for_archive", waiting)
+                self.store.set_meta(conn, "live_complete", complete)
+            revision, changed = self._revise(conn)
+            self._state = {
+                "new_entries": self._new,
+                "revision": revision,
+                "changed": changed,
+                "waiting_for_archive": waiting,
+                "live_complete": complete,
+                "error": error,
+            }
+            return dict(self._state)
+        finally:
+            conn.close()
+
+    def raw_line(self, conn, seq: int) -> bytes:
+        """An entry's exact line, read from where the index says it now is.
+
+        The bytes are checked against the entry's digest, so an offset that has gone
+        stale (a rewritten or rotated live file) raises LookupError instead of
+        returning another line.
+        """
+        row = conn.execute(
+            "SELECT sha, segment, offset, length FROM entries WHERE seq = ?", (seq,)
+        ).fetchone()
+        if row is None:
+            raise LookupError(f"no entry {seq}")
+        if row["segment"].startswith(LIVE_PREFIX):
+            chunk = self.source.read_live(row["offset"], row["length"] + 1)
+            raw = chunk.data.split(b"\n", 1)[0]
+        else:
+            try:
+                with open(self.cache_path(row["segment"]), "rb") as f:
+                    f.seek(row["offset"])
+                    raw = f.read(row["length"])
+            except OSError as exc:
+                raise LookupError(f"segment {row['segment']} is not cached") from exc
+        if _sha(raw) != row["sha"]:
+            raise LookupError(f"entry {seq} is no longer at its recorded offset")
+        return raw
+
+    # Step 1: tombstones.
+
+    def _tombstones(self, conn) -> None:
+        listed = self.source.list_tombstones()
+        known = {row["label"]: row for row in conn.execute("SELECT * FROM tombstones")}
+        now = self.clock()
+        changed = []
+        for info in listed:
+            row = known.get(info.label)
+            if row is not None and (row["size"], row["mtime"]) == (info.size, info.mtime):
+                continue
+            data = self.source.read_tombstone(info.label)
+            text = data[:TOMBSTONE_TEXT_BYTES].decode("utf-8", errors="replace")
+            changed.append(
+                (
+                    info.label,
+                    info.mtime,
+                    tombstone_epoch(info.label, info.mtime, now),
+                    info.size,
+                    _sha(data),
+                    text,
+                    _ending_kind(text),
+                )
+            )
+        labels = {info.label for info in listed}
+        with _write(conn):
+            conn.executemany(
+                "INSERT OR REPLACE INTO tombstones"
+                "(label, mtime, epoch, size, sha256, text, ending_kind, present)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+                changed,
+            )
+            for label, row in known.items():
+                present = 1 if label in labels else 0
+                if row["present"] != present:
+                    conn.execute(
+                        "UPDATE tombstones SET present = ? WHERE label = ?", (present, label)
+                    )
+
+    # Step 2: archives.
+
+    def _archives(self, conn) -> None:
+        listed = self.source.list_archives()
+        names = {info.name for info in listed}
+        known = {
+            row["name"]: row
+            for row in conn.execute("SELECT name, present FROM segments WHERE kind = 'archive'")
+        }
+        with _write(conn):
+            for name, row in known.items():
+                present = 1 if name in names else 0
+                if row["present"] != present:
+                    conn.execute("UPDATE segments SET present = ? WHERE name = ?", (present, name))
+        for info in listed:
+            if info.name in known:
+                continue
+            newest = conn.execute(
+                "SELECT MAX(name) FROM segments WHERE kind = 'archive' AND out_of_order = 0"
+            ).fetchone()[0]
+            if newest is not None and info.name < newest:
+                with _write(conn):
+                    conn.execute(
+                        "INSERT INTO segments(name, kind, size, present, out_of_order)"
+                        " VALUES (?, 'archive', ?, 1, 1)",
+                        (info.name, info.size),
+                    )
+                continue
+            self._ingest_archive(conn, info)
+
+    def _ingest_archive(self, conn, info: ArchiveInfo) -> None:
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        part = self.cache_dir / f"{info.name}.part"
+        cache = self.cache_path(info.name)
+        self.source.fetch_archive(info.name, part)
+        digest, size = _file_digest(part)
+        with gzip.open(part, "rb") as src, open(cache, "wb") as dst:
+            shutil.copyfileobj(src, dst, COPY_CHUNK)
+        part.unlink()
+        with open(cache, "rb") as f:
+            first = f.readline()
+        head = _sha(first[:-1] if first.endswith(b"\n") else first) if first else None
+
+        live_head = self.store.get_meta(conn, "live_head")
+        archived = self.store.get_meta(conn, "archived_heads", [])
+        with _write(conn):
+            conn.execute(
+                "INSERT INTO segments(name, kind, size, sha256, head, present, ingested)"
+                " VALUES (?, 'archive', ?, ?, ?, 1, ?)",
+                (info.name, size, digest, head, self.clock()),
+            )
+            generation = []
+            if head is not None and head == live_head:
+                generation = conn.execute(
+                    "SELECT seq, sha FROM entries WHERE segment = ? ORDER BY seq",
+                    (live_segment(live_head),),
+                ).fetchall()
+            remapped = 0
+            remapping = bool(generation)
+            with open(cache, "rb") as f:
+                for number, offset, raw in _lines(f):
+                    if not raw.strip():
+                        continue
+                    if remapping and _sha(raw) == generation[remapped]["sha"]:
+                        conn.execute(
+                            "UPDATE entries SET segment = ?, line = ?, offset = ? WHERE seq = ?",
+                            (info.name, number, offset, generation[remapped]["seq"]),
+                        )
+                        remapped += 1
+                        remapping = remapped < len(generation)
+                        continue
+                    remapping = False
+                    self._ingest(conn, raw, info.name, number, offset)
+            if remapped < len(generation):
+                conn.execute("UPDATE segments SET mismatch = 1 WHERE name = ?", (info.name,))
+            if head is not None and head not in archived:
+                self.store.set_meta(conn, "archived_heads", archived + [head])
+            if head is not None and head == live_head:
+                self._retire_generation(conn, live_head)
+
+    def _retire_generation(self, conn, head: str) -> None:
+        """The live generation is archived: read the live file afresh from its start."""
+        self.store.set_meta(conn, "live_head", None)
+        self.store.set_meta(conn, "live_offset", 0)
+        self.store.set_meta(conn, "live_line", 0)
+        name = live_segment(head)
+        left = conn.execute("SELECT COUNT(*) FROM entries WHERE segment = ?", (name,)).fetchone()[0]
+        if left:
+            conn.execute("UPDATE segments SET present = 0 WHERE name = ?", (name,))
+        else:
+            conn.execute("DELETE FROM segments WHERE name = ?", (name,))
+
+    # Step 3: the live file.
+
+    def _live(self, conn) -> tuple[bool, bool]:
+        """Read the live file's new complete lines; returns (waiting, complete)."""
+        live_head = self.store.get_meta(conn, "live_head")
+        live_offset = self.store.get_meta(conn, "live_offset", 0)
+        live_line = self.store.get_meta(conn, "live_line", 0)
+        archived = self.store.get_meta(conn, "archived_heads", [])
+        chunk = self.source.read_live(live_offset, self.live_chunk_bytes)
+        head = chunk.head
+        if head is None:
+            return False, live_offset == chunk.size
+        if head in archived:
+            return False, False
+        if head != live_head:
+            if live_head is not None and live_head not in archived:
+                return True, False
+            live_head, live_offset, live_line = head, 0, 0
+            with _write(conn):
+                self.store.set_meta(conn, "live_head", head)
+                self.store.set_meta(conn, "live_offset", 0)
+                self.store.set_meta(conn, "live_line", 0)
+                conn.execute(
+                    "INSERT OR REPLACE INTO segments(name, kind, size, head, present, ingested)"
+                    " VALUES (?, 'live', 0, ?, 1, ?)",
+                    (live_segment(head), head, self.clock()),
+                )
+            chunk = self.source.read_live(0, self.live_chunk_bytes)
+
+        segment = live_segment(head)
+        read = 0
+        while chunk.head == head:
+            end = chunk.data.rfind(b"\n") + 1
+            if end == 0:
+                break
+            with _write(conn):
+                offset = chunk.offset
+                for raw in chunk.data[: end - 1].split(b"\n"):
+                    live_line += 1
+                    if raw.strip():
+                        self._ingest(conn, raw, segment, live_line, offset)
+                    offset += len(raw) + 1
+                live_offset = chunk.offset + end
+                self.store.set_meta(conn, "live_offset", live_offset)
+                self.store.set_meta(conn, "live_line", live_line)
+                conn.execute(
+                    "UPDATE segments SET size = ?, ingested = ? WHERE name = ?",
+                    (live_offset, self.clock(), segment),
+                )
+            read += end
+            if live_offset >= chunk.size or read >= self.live_bytes_per_cycle:
+                break
+            chunk = self.source.read_live(live_offset, self.live_chunk_bytes)
+        return False, chunk.head == head and live_offset == chunk.size
+
+    # Step 4: one line.
+
+    def _previous_loop(self, conn) -> Record | None:
+        """The previous loop entry in index order, reloaded from its line after a restart."""
+        if not self._prev_loaded:
+            row = conn.execute(
+                "SELECT seq FROM entries WHERE kind = 'loop' ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            self._prev_loop = None
+            if row is not None:
+                try:
+                    self._prev_loop = parse_line(self.raw_line(conn, row["seq"]))
+                except LookupError:
+                    self._prev_loop = None
+            self._prev_loaded = True
+        return self._prev_loop
+
+    def _ingest(self, conn, raw: bytes, segment: str, line: int, offset: int) -> None:
+        rec = parse_line(raw)
+        occ = (
+            1 + conn.execute("SELECT COUNT(*) FROM entries WHERE sha = ?", (rec.sha,)).fetchone()[0]
+        )
+        observation = None
+        prompt = None
+        if rec.kind == "loop":
+            observation = observe(self._previous_loop(conn), rec)
+            self._prev_loop = rec
+        elif rec.kind in ("subcall", "stream") and rec.messages:
+            prompt = message_text(rec.messages[-1])[:PROMPT_CHARS]
+        values = vars(rec) | {
+            "occ": occ,
+            "key": entry_key(rec.sha, occ),
+            "segment": segment,
+            "line": line,
+            "offset": offset,
+            "length": len(raw),
+            "msg_count": None if rec.kind == "unreadable" else len(rec.messages),
+            "usage": None if rec.usage is None else json.dumps(rec.usage),
+            "tools": json.dumps(rec.tools),
+            "prompt": prompt,
+            "input": None if observation is None else json.dumps(observation.stored()),
+            "input_counts": None if observation is None else json.dumps(observation.to_counts()),
+        }
+        seq = conn.execute(INSERT_ENTRY, values).lastrowid
+        self._new += 1
+        for call in rec.calls:
+            conn.execute(INSERT_CALL, vars(call) | {"seq": seq} | self._edit(conn, call))
+
+        texts = []
+        if observation is not None:
+            texts.extend(
+                ("input", m.text)
+                for m in observation.messages
+                if m.status in (NEW, AMBIGUOUS) and m.text
+            )
+            texts.append(("reasoning", rec.reasoning))
+        elif prompt is not None:
+            texts.append(("prompt", prompt))
+        if rec.kind != "unreadable":
+            texts.append(("output", rec.output))
+        conn.executemany(
+            "INSERT INTO fts(text, field, seq) VALUES (?, ?, ?)",
+            [(text, field, seq) for field, text in texts if text],
+        )
+        if observation is not None:
+            self._pair(conn, seq, observation)
+
+    def _pair(self, conn, seq: int, observation) -> None:
+        """Pair each newly arrived tool result with the one earlier unanswered call it names."""
+        for message in observation.messages:
+            if message.status != NEW or message.role != "tool" or not message.tool_call_id:
+                continue
+            candidates = conn.execute(
+                "SELECT seq, pos FROM calls WHERE call_id = ? AND result_seq IS NULL AND seq < ?",
+                (message.tool_call_id, seq),
+            ).fetchall()
+            if len(candidates) == 1:
+                conn.execute(
+                    "UPDATE calls SET result_seq = ?, result_msg = ?, result_state = 'paired'"
+                    " WHERE seq = ? AND pos = ?",
+                    (seq, message.pos, candidates[0]["seq"], candidates[0]["pos"]),
+                )
+            elif len(candidates) > 1:
+                conn.executemany(
+                    "UPDATE calls SET result_state = 'ambiguous' WHERE seq = ? AND pos = ?",
+                    [(row["seq"], row["pos"]) for row in candidates],
+                )
+
+    def _edit(self, conn, call: Call) -> dict:
+        """Whether a call edits the agent's own source, and by how many lines.
+
+        A genesis write_file changes one line; a write or migrate carrying a string
+        that spans lines is a whole source, measured against the previous one.
+        """
+        edit = dict.fromkeys(("edit_kind", "added", "removed", "prev_seq", "prev_pos"))
+        edit["self_edit"] = int(call.name in SELF_EDIT_TOOLS)
+        args = _arguments(call.arguments) if edit["self_edit"] else None
+        if args is None:
+            return edit
+        mode = args.get("mode")
+        genesis = call.name == "write_file" and type(args.get("line_number")) is int
+        if genesis and mode in LINE_EDITS:
+            edit["edit_kind"] = "line"
+            edit["added"], edit["removed"] = LINE_EDITS[mode]
+            return edit
+        key = _source_argument(args)
+        if key is None:
+            return edit
+        edit["edit_kind"] = "source"
+        previous = self._previous_source(conn, key)
+        if previous is None:
+            edit["added"], edit["removed"] = len(args[key].splitlines()), 0
+        else:
+            edit["prev_seq"], edit["prev_pos"], old = previous
+            edit["added"], edit["removed"] = _diff_size(old, args[key])
+        return edit
+
+    def _previous_source(self, conn, key: str) -> tuple[int, int, str] | None:
+        """The newest earlier whole-source edit carrying the same argument key."""
+        rows = conn.execute(
+            "SELECT seq, pos, arguments FROM calls WHERE edit_kind = 'source'"
+            " ORDER BY seq DESC, pos DESC"
+        )
+        for row in rows:
+            args = _arguments(row["arguments"])
+            if args is not None and isinstance(args.get(key), str):
+                return row["seq"], row["pos"], args[key]
+        return None
+
+    # Step 5: the revision.
+
+    def _revise(self, conn) -> tuple[int, bool]:
+        """Record a revision when the manifest changed, with its lives and placement."""
+        with _write(conn):
+            max_seq = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM entries").fetchone()[0]
+            segments = json.dumps([list(row) for row in conn.execute(SEGMENT_MANIFEST)])
+            tombstones = json.dumps([list(row) for row in conn.execute(TOMBSTONE_MANIFEST)])
+            manifest = (max_seq, segments, tombstones)
+            latest = conn.execute("SELECT * FROM revisions ORDER BY id DESC LIMIT 1").fetchone()
+            if latest is not None:
+                if (latest["max_seq"], latest["segments"], latest["tombstones"]) == manifest:
+                    return latest["id"], False
+
+            entries = []
+            for row in conn.execute(ENTRY_META):
+                flags = {"has_reply": bool(row["has_reply"]), "error": bool(row["error"])}
+                entries.append(EntryMeta(**dict(row) | flags))
+            tombs = [Tomb(**dict(row)) for row in conn.execute(PRESENT_TOMBSTONES)]
+            placement = place(entries, tombs)
+            rev = conn.execute(
+                "INSERT INTO revisions(created, max_seq, segments, tombstones) VALUES (?, ?, ?, ?)",
+                (self.clock(), *manifest),
+            ).lastrowid
+            conn.executemany(
+                INSERT_LIFE,
+                [
+                    vars(life)
+                    | {
+                        "rev": rev,
+                        "first_seq": life.seqs[0] if life.seqs else None,
+                        "last_seq": life.seqs[-1] if life.seqs else None,
+                    }
+                    for life in placement.lives
+                ],
+            )
+            conn.executemany(
+                INSERT_PLACEMENT, [vars(slot) | {"rev": rev} for slot in placement.slots.values()]
+            )
+            kept = "SELECT id FROM revisions ORDER BY id DESC LIMIT ?"
+            conn.execute(f"DELETE FROM lives WHERE rev NOT IN ({kept})", (KEPT_REVISIONS,))
+            conn.execute(f"DELETE FROM placement WHERE rev NOT IN ({kept})", (KEPT_REVISIONS,))
+        return rev, True
