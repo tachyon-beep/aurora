@@ -296,11 +296,20 @@ summary key, all read from `.env`. The summary model is the stage's summary mode
 the pump's. The page writes only under `$XDG_STATE_HOME/aurora-history`, mounts no volume, and is
 shipped into no image. Summaries are written when a life ends, so they need the service running at
 that time: run it as a long-lived operator service, not only while the page is open. `--demo DIR`
-serves fixture data and uses no console, no `.env` and no model.
+serves fixture data and uses no console, no `.env` and no model; it writes into `DIR`, building the
+fixture there when `DIR` is empty or missing and keeping its index under `DIR/state`.
+
+Storage: each host's index lives in its own folder under the state directory. Every transcript
+archive the page reads is kept there decompressed, so that showing an entry is a seek; with the
+recorder's default rotation that is about 128 MiB per archive, and the copies are never pruned.
+
+Summary budget: at most 200 model requests in any 24 hours, counted per host. Every host's
+summaries go to the one summary key, so N hosts can make N × 200 requests a day on it.
 
 The live file is read through a console route that is new in the stage. Until the stage image is
-rebuilt (`docker compose build stage`) and the stage container recreated, the page indexes archives
-and tombstones but reports the live file as unavailable.
+rebuilt (`docker compose build stage`) and the stage container recreated, the page still indexes
+archives and tombstones, but it reports the host's console as unreachable, with the live step named
+in the detail (`live: … does not serve the live file`).
 
 ---
 

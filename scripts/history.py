@@ -14,7 +14,8 @@ service rather than only while someone reads it.
     python scripts/history.py                      # 127.0.0.1:8098
     python scripts/history.py --enable-summaries
     python scripts/history.py --summaries status   # retry, resume
-    python scripts/history.py --demo DIR           # fixture data, no console, no model
+    python scripts/history.py --demo DIR           # fixture data written into DIR,
+                                                   # no console, no model
 """
 
 import argparse

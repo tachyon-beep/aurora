@@ -317,3 +317,13 @@ def test_overview_commentator_refuses_redirects(monkeypatch, status):
     assert state["text"] == "" and str(status) in state["error"]
     assert "redirect" in state["error"]
     assert KEY not in state["error"] and "127.0.0.1" not in state["error"]
+
+
+def test_env_example_names_the_history_settings_commented_out():
+    lines = (ROOT / ".env.example").read_text(encoding="utf-8").splitlines()
+
+    for name in ("HISTORY_SUMMARIES", "HISTORY_SUMMARY_MODEL"):
+        entries = [line for line in lines if line.lstrip("#").startswith(f"{name}=")]
+        assert len(entries) == 1 and entries[0].startswith("#"), name
+        at = lines.index(entries[0])
+        assert lines[at - 1].startswith("#"), name
