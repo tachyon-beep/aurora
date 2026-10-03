@@ -1,0 +1,576 @@
+/* The inspector: one pinned item at a time, a tool call or one of an entry's evidence
+   items (Input received, Request as sent, Record details, Raw JSON), with its own
+   identity independent of the reading position and a pin history for Back. A response
+   for a pin that is no longer the open one is dropped, so a late answer can never
+   reopen a closed inspector or replace a newer pin. */
+import { $, button, clip, count, el, esc, hm, lifeName, plural, stream } from "./dom.js";
+import { aborted, api, fitLayout, query, replaceUrl, S } from "./app.js";
+import { focusHeading, goTo, ROW_TAGS } from "./stream.js";
+import { closePreview } from "./preview.js";
+import { showView } from "./overview.js";
+// ---------------------------------------------------------------- constants
+export const ITEMS = {
+  input: "Input received",
+  request: "Request as sent",
+  details: "Record details",
+  raw: "Raw JSON",
+};
+const PIN = /^([0-9a-f]{64}(?:~[0-9]+)?):(?:call:([0-9]+)|(input|request|details|raw))$/;
+const RESULT_STATES = {
+  none: "No result indexed",
+  unmatched: "Result not matched",
+  ambiguous: "Result cannot be matched uniquely",
+};
+const GROUPS = [
+  ["new", "First observed here"],
+  ["shown_differently", "Shown differently in this request"],
+  ["ambiguous", "Occurrence ambiguous"],
+];
+
+const insp = $("insp");
+const title = $("insp-title");
+const body = $("insp-body");
+const status = $("insp-status");
+let token = 0;
+let wrap = true;
+let detailsGen = -1;
+const detailsCache = new Map();
+
+// ---------------------------------------------------------------- pins
+/* A pin names an entry and one item within it: <key>:call:<pos>, or <key>:<item>. */
+export function parsePin(id) {
+  const match = PIN.exec(String(id || ""));
+  if (!match) return null;
+  return { key: match[1], call: match[2] ? Number(match[2]) : null, item: match[3] || "call" };
+}
+
+export function currentPin() {
+  return S.pins.length ? S.pins[S.pins.length - 1] : null;
+}
+
+export function pinOpener() {
+  const top = currentPin();
+  return top && top.opener && top.opener.isConnected ? top.opener : null;
+}
+
+/* Pin one item. It replaces the inspector's content, adds to the pin history, appears in
+   Copy link, and never changes the reading position. */
+export function pin(id, opener, origin, opts) {
+  const parsed = parsePin(id);
+  if (!parsed) return false;
+  closePreview();
+  const top = currentPin();
+  if (top && top.id === id) {
+    if (opener) top.opener = opener;
+    if (origin) top.origin = origin;
+  } else {
+    S.pins.push({ id, opener: opener || null, origin: origin || null, name: null, ...parsed });
+  }
+  insp.hidden = false;
+  markPinned();
+  fitLayout();
+  replaceUrl();
+  render();
+  if (!opts || opts.focus !== false) title.focus({ preventScroll: true });
+  return true;
+}
+
+export function markPinned() {
+  for (const node of stream.querySelectorAll(".arow.pinned")) node.classList.remove("pinned");
+  const top = currentPin();
+  if (!top || top.call == null || insp.hidden) return;
+  const row = stream.querySelector(`.arow[data-call="${esc(top.id)}"]`);
+  if (row) row.classList.add("pinned");
+}
+
+/* A pin= link: pin the item, with its row as the opener when that row is mounted. */
+export function restorePin(id, opts) {
+  const parsed = parsePin(id);
+  if (!parsed) return;
+  const key = esc(id);
+  let opener = stream.querySelector(`.arow[data-call="${key}"], [data-pin="${key}"]`);
+  if (!opener && parsed.item === "details") {
+    opener = stream.querySelector(`.between[data-key="${esc(parsed.key)}"]`);
+  }
+  pin(id, opener, null, opts);
+}
+
+/* The opener focus returns to: the newest pin's opener still on the page and outside
+   the inspector, whose own links are redrawn with each pin. */
+function returnTarget() {
+  for (let i = S.pins.length - 1; i >= 0; i -= 1) {
+    const node = S.pins[i].opener;
+    if (node && node.isConnected && !insp.contains(node)) return node;
+  }
+  return null;
+}
+
+export function closeInspector(opts) {
+  if (insp.hidden) return;
+  const target = returnTarget();
+  token += 1;
+  S.pins = [];
+  insp.hidden = true;
+  markPinned();
+  body.replaceChildren();
+  status.textContent = "";
+  fitLayout();
+  if (opts && opts.silent) return;
+  replaceUrl();
+  if (target) target.focus({ preventScroll: true });
+  else if (S.view === "overview") ($("overview").querySelector("h3") || $("tab-ov")).focus({ preventScroll: true });
+  else if (S.pos && S.pos.el && S.pos.el.isConnected) focusHeading(S.pos.el);
+}
+
+function back() {
+  if (S.pins.length < 2) return;
+  S.pins.pop();
+  markPinned();
+  replaceUrl();
+  render();
+  title.focus({ preventScroll: true });
+}
+
+function bringToLine(entry) {
+  if (S.view === "overview") showView("turns", { reposition: false });
+  goTo({ entry }, {});
+}
+
+// ---------------------------------------------------------------- loading
+function stale(my) {
+  return my !== token || insp.hidden;
+}
+
+function details(key) {
+  if (detailsGen !== S.gen) {
+    detailsCache.clear();
+    detailsGen = S.gen;
+  }
+  const id = `${S.rev}|${key}`;
+  if (!detailsCache.has(id)) {
+    const promise = api(query("/api/entry", { host: S.host, rev: S.rev, key }));
+    detailsCache.set(id, promise);
+    promise.catch(() => detailsCache.delete(id));
+  }
+  return detailsCache.get(id);
+}
+
+function field(key, name, page) {
+  return api(query("/api/field", { host: S.host, rev: S.rev, key, field: name, page }));
+}
+
+function nameOf(entry) {
+  if (entry.name) return entry.name;
+  return entry.call != null ? `call ${entry.call}` : ITEMS[entry.item];
+}
+
+function titleFor(top, d) {
+  const parts = [d.life_ordinal != null ? lifeName(d.life_ordinal) : d.life ? "Life" : "Unplaced entries"];
+  if (d.turn != null) {
+    parts.push(`Turn ${d.turn}`);
+    if (d.attempt_count > 1) parts.push(`attempt ${d.attempt} of ${d.attempt_count}`);
+  } else {
+    parts.push(`${ROW_TAGS[d.kind] || "Entry"}${d.epoch == null ? "" : ` ${hm(d.epoch)}`}`);
+  }
+  if (top.call != null) {
+    const action = d.actions.find((a) => a.pos === top.call);
+    parts.push(action ? action.name : `call ${top.call}`, `call ${top.call} of ${d.actions.length}`);
+  } else {
+    parts.push(ITEMS[top.item]);
+  }
+  return parts.join(" · ");
+}
+
+// ---------------------------------------------------------------- rendering
+async function render() {
+  const top = currentPin();
+  if (!top) return;
+  token += 1;
+  const my = token;
+  body.replaceChildren();
+  body.classList.toggle("nowrap", !wrap);
+  title.textContent = top.origin || "Pinned record";
+  body.append(controls(top));
+  const loading = el("p", "dim", "Loading");
+  body.append(loading);
+  let d;
+  try {
+    d = await details(top.key);
+  } catch (err) {
+    if (stale(my) || aborted(err)) return;
+    loading.className = "fault";
+    if (err.status === 404) {
+      loading.textContent = "Exact record unavailable: this entry is not in the indexed history";
+    } else {
+      loading.textContent = "Couldn't load this record";
+      loading.append(" · ", button("linkish", "Retry", render));
+    }
+    return;
+  }
+  if (stale(my)) return;
+  title.textContent = titleFor(top, d);
+  if (top.call != null) {
+    const action = d.actions.find((a) => a.pos === top.call);
+    if (action) top.name = action.name;
+  }
+  loading.remove();
+  const parts = { call: renderCall, input: renderInput, request: renderRequest, details: renderDetails, raw: renderRaw };
+  parts[top.item](top, d, my);
+  body.append(evidence(top));
+}
+
+function controls(top) {
+  const row = el("div", "row2 insp-nav");
+  row.append(button("btn", "Bring to reading line", () => bringToLine(top.key)));
+  if (S.pins.length > 1) row.append(button("btn quiet", `Back to ${nameOf(S.pins[S.pins.length - 2])}`, back));
+  const toggle = button("btn quiet", "Wrap lines", () => {
+    wrap = !wrap;
+    toggle.setAttribute("aria-pressed", String(wrap));
+    body.classList.toggle("nowrap", !wrap);
+  });
+  toggle.setAttribute("aria-pressed", String(wrap));
+  row.append(toggle);
+  return row;
+}
+
+/* The links to the entry's other evidence; each pins its item in place of this one. */
+function evidence(top) {
+  const nav = el("div", "tb-f ilinks");
+  nav.setAttribute("aria-label", "Evidence");
+  for (const [item, text] of Object.entries(ITEMS)) {
+    if (top.item === item) continue;
+    const id = `${top.key}:${item}`;
+    const link = button(null, text, () => pin(id, link, null));
+    link.dataset.pin = id;
+    nav.append(link);
+  }
+  return nav;
+}
+
+/* One recorded field, paged at 16,384 characters, with Load more, Copy full text (every
+   page) and Download. */
+function fieldBlock(heading, key, name, my) {
+  const section = el("section", "ifield");
+  const head = el("div", "ifh");
+  const h = el("h3", null, heading);
+  h.tabIndex = -1;
+  const meta = el("span", "dim num", "Loading");
+  head.append(h, meta);
+  const tools = el("div", "row2 tools");
+  const copy = button("btn small", "Copy full text", () => copyAll(key, name, copy));
+  const download = el("a", "btn small", "Download");
+  download.href = query("/api/download", { host: S.host, key, field: name });
+  download.setAttribute("download", "");
+  tools.append(copy, download);
+  const pre = el("pre");
+  const more = button("btn small", "Load more");
+  more.hidden = true;
+  const note = el("span", "fault");
+  section.append(head, tools, pre, more, note);
+  let page = 0;
+  let busy = false;
+  // A busy flag rather than disabled: disabling the focused button would drop focus.
+  const load = async () => {
+    if (busy) return;
+    busy = true;
+    more.setAttribute("aria-disabled", "true");
+    note.textContent = "";
+    try {
+      const res = await field(key, name, page + 1);
+      if (stale(my)) return;
+      page = res.page;
+      pre.append(document.createTextNode(res.text));
+      let text = plural(res.chars, "character", "characters");
+      if (res.pages > 1) text += page === 1 ? ` · page 1 of ${res.pages}` : ` · pages 1–${page} of ${res.pages}`;
+      meta.textContent = text;
+      const done = page >= res.pages;
+      if (done && more.contains(document.activeElement)) h.focus({ preventScroll: true });
+      more.hidden = done;
+      more.textContent = `Load more · page ${page + 1} of ${res.pages}`;
+    } catch (err) {
+      if (stale(my)) return;
+      if (page === 0 && err.status === 404) {
+        meta.textContent = "No text recorded for this field";
+        tools.hidden = true;
+        pre.hidden = true;
+        return;
+      }
+      note.textContent = page === 0 ? "Couldn't load this field" : `Couldn't load page ${page + 1}`;
+      more.textContent = "Retry";
+      more.hidden = false;
+    } finally {
+      busy = false;
+      more.removeAttribute("aria-disabled");
+    }
+  };
+  more.addEventListener("click", load);
+  load();
+  return section;
+}
+
+async function copyAll(key, name, control) {
+  if (control.getAttribute("aria-disabled") === "true") return;
+  control.setAttribute("aria-disabled", "true");
+  status.textContent = "Copying the full text";
+  try {
+    const first = await field(key, name, 1);
+    let text = first.text;
+    for (let page = 2; page <= first.pages; page += 1) text += (await field(key, name, page)).text;
+    await navigator.clipboard.writeText(text);
+    status.textContent = `Copied ${plural(text.length, "character", "characters")}`;
+  } catch (err) {
+    status.textContent = "Couldn't copy the text; Download saves the whole field";
+  } finally {
+    control.removeAttribute("aria-disabled");
+  }
+}
+
+function sub(text, cls) {
+  return el("p", `insp-sub num${cls ? ` ${cls}` : ""}`, text);
+}
+
+function renderCall(top, d, my) {
+  const action = d.actions.find((a) => a.pos === top.call);
+  if (!action) {
+    body.append(sub(`Exact record unavailable: this entry has no call ${top.call}`, "fault"));
+    return;
+  }
+  const line = el("p", "insp-sub ph");
+  line.append(el("b", null, action.name));
+  if (action.arg) line.append(el("span", "dim", action.arg));
+  if (action.self_edit) line.append(el("span", "mk", "Self-edit"));
+  body.append(line);
+  const result = action.result || { state: "none" };
+  if (result.state === "paired") {
+    const where = result.life_ordinal != null && result.life_ordinal !== d.life_ordinal
+      ? `${lifeName(result.life_ordinal)} · Turn ${result.turn}`
+      : `Turn ${result.turn}`;
+    body.append(sub(`Result first recorded in ${where}`));
+  }
+  if (action.edit) body.append(editBlock(top, action, my));
+  body.append(fieldBlock("Arguments", top.key, `args:${top.call}`, my));
+  if (result.state === "paired") {
+    body.append(fieldBlock("Result", top.key, `result:${top.call}`, my));
+  } else {
+    const section = el("section", "ifield");
+    const head = el("div", "ifh");
+    head.append(el("h3", null, "Result"), el("span", "dim", RESULT_STATES[result.state] || RESULT_STATES.none));
+    section.append(head);
+    body.append(section);
+  }
+}
+
+/* A self-edit's size. A whole-source write names the previous recorded write it was
+   measured against, read from its preview, and can be compared with it; a genesis line
+   edit, or a first whole-source write, has nothing to compare with. */
+function editBlock(top, action, my) {
+  const box = el("div", "iedit");
+  const size = `+${action.edit.added ?? 0} −${action.edit.removed ?? 0}`;
+  if (action.edit.kind !== "source") {
+    box.append(sub(`Self-edit · line edit · ${size}`));
+    return box;
+  }
+  const line = sub(`Self-edit · ${size}`);
+  box.append(line);
+  api(query("/api/preview", { host: S.host, rev: S.rev, key: top.key, call: top.call }))
+    .then((res) => {
+      if (stale(my)) return;
+      const against = res.edit && res.edit.against;
+      if (!against) {
+        line.textContent = `Self-edit · ${size} · No earlier recorded write`;
+        return;
+      }
+      const where = `${lifeName(against.life_ordinal)}, Turn ${against.turn}`;
+      line.textContent = `Self-edit · ${size} against the previous recorded write (${where})`;
+      box.append(compareControl(top, my));
+    })
+    .catch(() => {});
+  return box;
+}
+
+function compareControl(top, my) {
+  const box = el("div", "icompare");
+  const out = el("div");
+  let busy = false;
+  const compare = button("btn small", "Compare with previous recorded write", async () => {
+    if (busy) return;
+    busy = true;
+    out.replaceChildren(el("p", "dim", "Loading the comparison"));
+    try {
+      const res = await api(query("/api/compare", { host: S.host, rev: S.rev, key: top.key, call: top.call }));
+      if (stale(my)) return;
+      const hadFocus = compare.contains(document.activeElement);
+      out.replaceChildren();
+      const head = el("h3", null, "Compared with the previous recorded write");
+      head.tabIndex = -1;
+      out.append(head);
+      if (!res.against) {
+        out.append(el("p", "dim", "No earlier recorded write"));
+      } else {
+        out.append(el("p", "dim num", `${lifeName(res.against.life_ordinal)} · Turn ${res.against.turn}`));
+        out.append(diffBlock(res.diff));
+      }
+      compare.remove();
+      if (hadFocus) head.focus({ preventScroll: true });
+    } catch (err) {
+      if (stale(my)) return;
+      out.replaceChildren(el("p", "fault", "Couldn't load the comparison"));
+    } finally {
+      busy = false;
+    }
+  });
+  box.append(compare, out);
+  return box;
+}
+
+function diffBlock(diff) {
+  const pre = el("pre", "diff");
+  for (const line of String(diff || "").split("\n")) {
+    const cls = line.startsWith("+") && !line.startsWith("+++") ? "add"
+      : line.startsWith("-") && !line.startsWith("---") ? "del" : null;
+    pre.append(el("span", cls, `${line}\n`));
+  }
+  return pre;
+}
+
+export function countsSentence(input) {
+  const parts = [`Request sent ${plural(input.sent ?? 0, "message", "messages")}`];
+  if (input.prev_sent != null) parts.push(`previous loop request sent ${count(input.prev_sent)}`);
+  parts.push(`${count(input.new ?? 0)} first observed here`);
+  if (input.not_sent_again != null) parts.push(`${count(input.not_sent_again)} not sent again`);
+  return parts.join(" · ");
+}
+
+function renderInput(top, d, my) {
+  const input = d.input;
+  if (!input) {
+    body.append(sub(d.kind === "unreadable" ? "Unreadable entry" : "No input is recorded for this entry", "dim"));
+    return;
+  }
+  if (input.identical_to_attempt != null) {
+    body.append(sub(`No new input; same request as attempt ${input.identical_to_attempt}`));
+  }
+  body.append(sub(countsSentence(input)));
+  if (d.compact_discards && d.compact_discards.length) {
+    const line = el("p", "insp-sub dim num");
+    line.append("Recorded compact(discard=true) calls earlier in this life: ");
+    d.compact_discards.forEach((call, i) => {
+      if (i) line.append(", ");
+      const id = `${call.key}:call:${call.pos}`;
+      const link = button("linkish", `Turn ${call.turn}`, () => pin(id, link, null));
+      line.append(link);
+    });
+    body.append(line);
+  }
+  for (const [kind, heading] of GROUPS) {
+    const messages = (input.messages || []).filter((m) => m.status === kind);
+    if (!messages.length) continue;
+    const section = el("section", "ifield");
+    const head = el("div", "ifh");
+    head.append(el("h3", null, heading), el("span", "dim num", count(messages.length)));
+    section.append(head);
+    for (const message of messages) section.append(messageBlock(top.key, message, my));
+    body.append(section);
+  }
+}
+
+function messageBlock(key, m, my) {
+  const box = el("div", "msg");
+  const facts = [`message ${m.pos}`, m.role];
+  if (m.name) facts.push(m.name);
+  if (m.tool_call_id) facts.push(m.tool_call_id);
+  facts.push(plural(m.chars, "character", "characters"));
+  box.append(el("div", "lbl num", facts.join(" · ")));
+  if (m.status === "shown_differently" && m.first_text != null) {
+    box.append(el("div", "lbl", "First observed as"), el("pre", null, m.first_text));
+    box.append(el("div", "lbl", "Shown in this request as"));
+  }
+  const pre = el("pre", null, m.text);
+  box.append(pre);
+  if (m.chars > (m.text || "").length) {
+    const full = button("btn small", `Full text · ${plural(m.chars, "character", "characters")}`, () => {
+      const block = fieldBlock(`Message ${m.pos}`, key, `input:${m.pos}`, my);
+      pre.replaceWith(block);
+      full.remove();
+      block.querySelector("h3").focus({ preventScroll: true });
+    });
+    box.append(full);
+  }
+  return box;
+}
+
+function renderRequest(top, d, my) {
+  const tools = (d.request && d.request.tools) || [];
+  const messages = d.request ? d.request.messages : null;
+  const facts = [];
+  if (messages != null) facts.push(plural(messages, "message", "messages"));
+  facts.push(plural(tools.length, "registered tool", "registered tools"));
+  body.append(sub(facts.join(" · "), "dim"));
+  body.append(fieldBlock("Request as sent", top.key, "request", my));
+}
+
+function usageText(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const parts = [];
+  for (const [name, label] of [["prompt_tokens", "prompt"], ["completion_tokens", "completion"], ["total_tokens", "total"]]) {
+    if (typeof usage[name] === "number") parts.push(`${label} ${count(usage[name])}`);
+  }
+  return parts.length ? `${parts.join(" · ")} tokens` : null;
+}
+
+function renderDetails(top, d) {
+  const facts = el("dl", "facts num");
+  const fact = (name, value) => {
+    if (value == null || value === "") return;
+    facts.append(el("dt", null, name), el("dd", null, value));
+  };
+  fact("Entry key", d.key);
+  fact("Recorded", d.timestamp || "time not recorded");
+  fact("Segment", `${d.segment} · line ${count(d.line)}`);
+  fact("Kind", ROW_TAGS[d.kind] || d.kind);
+  fact("Stream", d.stream);
+  fact("Model", d.model);
+  fact("Outcome", d.outcome);
+  fact("HTTP status", d.status == null ? null : String(d.status));
+  fact("Error", d.error == null ? null : clip(d.error, 2000));
+  fact("Usage", usageText(d.usage));
+  if (d.request && d.request.messages != null) fact("Request", plural(d.request.messages, "message", "messages"));
+  body.append(facts);
+
+  const tools = (d.request && d.request.tools) || [];
+  const section = el("section", "ifield");
+  const head = el("div", "ifh");
+  head.append(el("h3", null, "Registered tools"), el("span", "dim num", count(tools.length)));
+  section.append(head);
+  if (tools.length) section.append(el("p", "mono", tools.join(", ")));
+  const change = d.tools_change;
+  if (change) {
+    if (!change.added.length && !change.removed.length) {
+      section.append(el("p", "dim", "No change since the previous loop request of this life"));
+    }
+    for (const [names, verb] of [[change.added, "Added"], [change.removed, "Removed"]]) {
+      if (names.length) section.append(el("p", null, `${verb} since the previous loop request: ${names.join(", ")}`));
+    }
+  }
+  body.append(section);
+
+  if (d.actions && d.actions.length) {
+    const calls = el("section", "ifield");
+    const callsHead = el("div", "ifh");
+    callsHead.append(el("h3", null, "Tool calls"), el("span", "dim num", count(d.actions.length)));
+    calls.append(callsHead);
+    const list = el("div", "row2");
+    for (const action of d.actions) {
+      const id = action.id;
+      const text = `${action.pos} ${action.name}${action.arg ? ` · ${action.arg}` : ""}`;
+      const link = button("btn small", text, () => pin(id, link, null));
+      list.append(link);
+    }
+    calls.append(list);
+    body.append(calls);
+  }
+}
+
+function renderRaw(top, d, my) {
+  body.append(fieldBlock("Raw JSON", top.key, "raw", my));
+}

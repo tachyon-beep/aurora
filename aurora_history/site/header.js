@@ -13,6 +13,7 @@ import {
   rowTitle,
 } from "./stream.js";
 import { LIFE_PAGE } from "./navigator.js";
+import { overviewCrumb } from "./overview.js";
 // ---------------------------------------------------------------- loading state
 export function setLoading(text) {
   const node = $("loadstate");
@@ -61,6 +62,10 @@ export function renderCrumb() {
   const crumb = $("crumb");
   crumb.replaceChildren();
   if (S.host == null) return;
+  if (S.view === "overview") {
+    overviewCrumb(crumb);
+    return;
+  }
   crumb.append(el("span", null, `Host ${S.host}`));
   const pos = S.pos;
   if (!pos) return;

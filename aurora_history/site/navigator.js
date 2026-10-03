@@ -17,6 +17,7 @@ import {
 import { aborted, api, query, S } from "./app.js";
 import { goTo, ordinalOf, pinEntry, rememberLife } from "./stream.js";
 import { updateHeader } from "./header.js";
+import { selectLife, showView } from "./overview.js";
 // ---------------------------------------------------------------- constants
 export const LIFE_PAGE = 50;
 export const TURN_ROWS = 200;
@@ -441,6 +442,11 @@ export function activateNavItem(item) {
     loadTurns(item.dataset.life, false);
     return;
   }
+  if (item.classList.contains("lifeitem") && item.dataset.life && S.view === "overview") {
+    selectLife(item.dataset.life);
+    return;
+  }
+  if (S.view === "overview") showView("turns", { reposition: false });
   if (item.dataset.unplaced) {
     goTo({ unplaced: true }, {});
     return;
@@ -457,25 +463,25 @@ export function activateNavItem(item) {
   else goTo({ entry: key }, { pinEntry: pinned });
 }
 
-export function resumeLife(identity) {
+export function resumeLife(identity, opts) {
   const memory = S.lifeMemory.get(identity);
   if (!memory) {
-    goTo({ life: identity }, {});
+    goTo({ life: identity }, { ...opts });
     return;
   }
-  const offset = memory.offset;
+  const options = { ...opts, offset: memory.offset };
   switch (memory.type) {
     case "life_end":
-      goTo({ life: identity, at: "end" }, { offset });
+      goTo({ life: identity, at: "end" }, options);
       break;
     case "turn":
-      goTo({ entry: memory.attempt || memory.key, attemptKey: memory.attempt || null }, { offset });
+      goTo({ entry: memory.attempt || memory.key, attemptKey: memory.attempt || null }, options);
       break;
     case "entry":
-      goTo({ entry: memory.key }, { offset });
+      goTo({ entry: memory.key }, options);
       break;
     default:
-      goTo({ life: identity }, { offset });
+      goTo({ life: identity }, options);
   }
 }
 

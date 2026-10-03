@@ -49,22 +49,32 @@
         <div class="rh-1">
           <h2 class="crumb" id="crumb" tabindex="-1"></h2>
           <span class="loadstate" id="loadstate" role="status" aria-live="polite" hidden></span>
+          <div class="tabs" id="tabs" role="tablist" aria-label="Reader view">
+            <button class="tab" type="button" role="tab" id="tab-turns" aria-selected="true" aria-controls="stream">Turns</button>
+            <button class="tab" type="button" role="tab" id="tab-ov" aria-selected="false" aria-controls="overview" tabindex="-1">Overview</button>
+          </div>
         </div>
         <div class="rh-2">
-          <button class="btn" type="button" id="prev" disabled>Previous turn</button>
-          <button class="btn" type="button" id="next" disabled>Next turn</button>
-          <button class="btn quiet" type="button" id="prevlife" disabled>Previous life</button>
-          <button class="btn quiet" type="button" id="nextlife" disabled>Next life</button>
-          <span class="pos num" id="pos"></span>
+          <button class="btn tnav" type="button" id="prev" disabled>Previous turn</button>
+          <button class="btn tnav" type="button" id="next" disabled>Next turn</button>
+          <button class="btn quiet tnav" type="button" id="prevlife" disabled>Previous life</button>
+          <button class="btn quiet tnav" type="button" id="nextlife" disabled>Next life</button>
+          <span class="pos num tnav" id="pos"></span>
+          <button class="btn onav" type="button" id="ov-locate">Locate current life</button>
+          <button class="btn onav" type="button" id="ov-read">Read current turn</button>
           <span class="right"><span class="copied" id="copied" role="status" aria-live="polite"></span><button class="btn" type="button" id="copylink" disabled>Copy link</button></span>
         </div>
       </div>
-      <div class="stream" id="stream" tabindex="-1" aria-label="Reading stream"></div>
+      <div class="panes">
+        <div class="stream" id="stream" tabindex="-1" role="tabpanel" aria-labelledby="tab-turns"></div>
+        <div class="overview" id="overview" role="tabpanel" aria-labelledby="tab-ov" hidden></div>
+      </div>
     </section>
 
     <aside class="insp" id="insp" aria-label="Inspector" hidden>
       <div class="insp-h"><h2 id="insp-title" tabindex="-1">Inspector</h2><button class="btn quiet" type="button" id="insp-close">Close</button></div>
       <div class="insp-b" id="insp-body"></div>
+      <div class="insp-s" id="insp-status" role="status" aria-live="polite"></div>
     </aside>
   </div>
 </div>
@@ -72,16 +82,23 @@
 <div class="help" id="help" role="dialog" aria-modal="false" aria-labelledby="help-title" hidden>
   <div class="help-h"><h2 id="help-title" tabindex="-1">Keyboard help</h2><button class="btn quiet" type="button" id="help-close">Close</button></div>
   <dl class="keys">
-    <dt><kbd>Alt</kbd> + <kbd>↓</kbd> / <kbd>Alt</kbd> + <kbd>↑</kbd></dt><dd>Next turn / previous turn, crossing into the next or previous life at a boundary</dd>
-    <dt><kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>↓</kbd> / <kbd>↑</kbd></dt><dd>Next life / previous life (its start block)</dd>
+    <dt><kbd>Alt</kbd> + <kbd>↓</kbd> / <kbd>Alt</kbd> + <kbd>↑</kbd></dt><dd>Next turn / previous turn, crossing into the next or previous life at a boundary (Turns)</dd>
+    <dt><kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>↓</kbd> / <kbd>↑</kbd></dt><dd>Next life / previous life (its start block) (Turns)</dd>
     <dt><kbd>Page Up</kbd> <kbd>Page Down</kbd> <kbd>Space</kbd></dt><dd>Read; the position follows the reading line</dd>
-    <dt><kbd>↑</kbd> <kbd>↓</kbd> in the navigator</dt><dd>Move between visible rows</dd>
+    <dt><kbd>Tab</kbd> / <kbd>Shift</kbd> + <kbd>Tab</kbd></dt><dd>Move through citations, action rows and footer links in reading order; a focused action row, attempt line or between-turn row shows its preview</dd>
+    <dt><kbd>Enter</kbd> on an action row or evidence link</dt><dd>Pin it in the inspector</dd>
+    <dt><kbd>Enter</kbd> on an attempt line or between-turn row</dt><dd>Bring it to the reading line and pin its record details</dd>
+    <dt><kbd>↑</kbd> <kbd>↓</kbd> in the navigator</dt><dd>Move between visible rows; a focused row shows its preview</dd>
     <dt><kbd>→</kbd> <kbd>←</kbd> in the navigator</dt><dd>Expand or collapse a life; move to its first turn or back to the life</dd>
     <dt><kbd>Home</kbd> <kbd>End</kbd> in the navigator</dt><dd>First or last visible row</dd>
-    <dt><kbd>Enter</kbd> in the navigator</dt><dd>Bring the row to the reading line</dd>
-    <dt><kbd>Escape</kbd></dt><dd>Close this help or the inspector</dd>
+    <dt><kbd>Enter</kbd> in the navigator</dt><dd>Bring the row to the reading line (in Overview, a life row locates its summary)</dd>
+    <dt><kbd>←</kbd> <kbd>→</kbd> <kbd>Home</kbd> <kbd>End</kbd> on the Turns and Overview tabs</dt><dd>Move between the tabs</dd>
+    <dt><kbd>Enter</kbd> / <kbd>Space</kbd> on a tab</dt><dd>Show that view</dd>
+    <dt><kbd>Escape</kbd></dt><dd>Close an open preview first, then this help, then the inspector when focus is inside it; focus returns to the control that opened it</dd>
   </dl>
   <p class="dim">No single-key shortcuts are used. <kbd>Alt</kbd> + <kbd>←</kbd> and <kbd>→</kbd> keep their browser meaning.</p>
 </div>
+
+<div class="pv" id="pv" role="tooltip" hidden></div>
 </body>
 </html>

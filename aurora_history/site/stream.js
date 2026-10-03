@@ -27,8 +27,6 @@ import {
   hostRow,
   noticeRevisionReplaced,
   noTokenText,
-  pin,
-  pinOpener,
   pushUrl,
   query,
   renderSnapshot,
@@ -38,6 +36,7 @@ import {
   switchHost,
 } from "./app.js";
 import { crumbText, flash, setLoading, statusTimer, updateHeader } from "./header.js";
+import { currentPin, pin, pinOpener } from "./inspector.js";
 import { followMarker, markNav, onReadingLifeChange, updateFollow } from "./navigator.js";
 // ---------------------------------------------------------------- constants
 export const STREAM_PAGE = 40;
@@ -269,6 +268,7 @@ export function renderCite(cite, life) {
     a.href = entryHref(cite.key);
     a.dataset.go = "entry";
     a.dataset.key = cite.key;
+    if (cite.partial) a.dataset.partial = "1";
     return a;
   }
   if (cite.type === "tombstone") {
@@ -285,6 +285,15 @@ export function renderCite(cite, life) {
   const b = button("cite linkish", "Ledger");
   b.dataset.go = "ledger";
   return b;
+}
+
+/* Entry citations rendered before their turns were learned are relabelled once they are
+   known: a life start block is rendered before the turns that follow it. */
+export function relabelCites(root) {
+  for (const a of root.querySelectorAll("a.cite[data-key]")) {
+    if (!S.turnOf.has(a.dataset.key)) continue;
+    a.textContent = citeLabel(a.dataset.key) + (a.dataset.partial ? " · partly read" : "");
+  }
 }
 
 export function ledgerTurn(entry, life) {
@@ -512,6 +521,8 @@ export function renderActions(item) {
     row.append(hd);
     row.append(action.self_edit ? el("span", "mk", "Self-edit") : el("span"));
     row.append(resultLine(action, item.life_ordinal));
+    const open = currentPin();
+    if (open && open.id === action.id) row.classList.add("pinned");
     row.addEventListener("click", () => {
       pin(action.id, row, `${lifeName(item.life_ordinal)} · Turn ${item.turn} · ${action.name} · call ${action.pos} of ${n}`);
     });
@@ -602,6 +613,7 @@ export function buildItems(items) {
     const block = renderItem(item);
     if (block) nodes.append(block);
   }
+  relabelCites(nodes);
   return nodes;
 }
 

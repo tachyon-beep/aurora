@@ -23,7 +23,7 @@ from aurora_history.server import STATIC, HostRuntime
 from aurora_history.sources import DirectorySource
 from aurora_history.store import Store
 from stage.data import parse_epoch
-from tests.test_history_api import Host, request, serving
+from tests.test_history_api import Host, get, request, serving
 
 SITE = Path(__file__).resolve().parent.parent / "aurora_history" / "site"
 CHROME = Path("/usr/bin/google-chrome")
@@ -41,7 +41,17 @@ def _read(name: str) -> str:
 
 def test_site_is_split_into_modules():
     names = {path.name for path in SCRIPTS}
-    assert {"app.js", "dom.js", "stream.js", "header.js", "navigator.js", "keyboard.js"} <= names
+    assert {
+        "app.js",
+        "dom.js",
+        "stream.js",
+        "header.js",
+        "navigator.js",
+        "keyboard.js",
+        "preview.js",
+        "inspector.js",
+        "overview.js",
+    } <= names
 
 
 def test_site_has_no_html_injection_sinks():
@@ -193,6 +203,83 @@ def test_headless_entry_link_opens_its_neighbourhood(served, tmp_path):
     dom = _dump_dom(f"http://127.0.0.1:{port}/history?host=1&entry={key}", tmp_path)
     assert f'data-key="{key}"' in dom
     assert re.search(r'id="crumb"[^>]*>(?:(?!</h2>).)*Turn 8', dom, re.DOTALL)
+
+
+def _two_call_turn(host, server) -> str:
+    """The fixture's turn with two tool calls (Life 2, Turn 7: write_file, validate)."""
+    key = host.key(16)
+    names = [action["name"] for action in get(server, f"/api/entry?host=1&key={key}")["actions"]]
+    assert names == ["write_file", "validate"]
+    return key
+
+
+def _region(dom: str, start: str, end: str) -> str:
+    """The serialised DOM from one marker to the next, so an assertion reads one region."""
+    at = dom.index(start)
+    return dom[at : dom.index(end, at)]
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_headless_pin_link_opens_inspector(served, tmp_path):
+    host, server = served
+    port = server.server_address[1]
+    key = _two_call_turn(host, server)
+    url = f"http://127.0.0.1:{port}/history?host=1&entry={key}&pin={key}:call:1"
+    dom = _dump_dom(url, tmp_path, "2560,1440")
+    aside = re.search(r'<aside class="insp"[^>]*>', dom).group(0)
+    assert " hidden" not in aside
+    inspector = _region(dom, '<aside class="insp"', "</aside>")
+    title = _region(inspector, 'id="insp-title"', "</h2>")
+    assert "write_file" in title
+    assert "call 1 of 2" in title
+    assert "Life 2 · Turn 7" in title
+    assert "Bring to reading line" in inspector
+    assert "Arguments" in inspector
+    assert "line_number" in inspector
+    assert "Result first recorded in Turn 8" in inspector
+    assert "Changed line 427" in inspector
+    for link in ("Input received", "Request as sent", "Record details", "Raw JSON"):
+        assert link in inspector, link
+    assert re.search(r'class="arow[^"]*\bpinned\b[^"]*"[^>]*data-call="' + key + ':call:1"', dom)
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_headless_overview_renders_cards(served, tmp_path):
+    _, server = served
+    port = server.server_address[1]
+    dom = _dump_dom(f"http://127.0.0.1:{port}/history?host=1&view=overview", tmp_path)
+    assert re.search(
+        r'id="tab-ov"[^>]*aria-selected="true"|aria-selected="true"[^>]*id="tab-ov"', dom
+    )
+    panel = re.search(r'<div class="overview"[^>]*id="overview"[^>]*>', dom).group(0)
+    assert " hidden" not in panel
+    overview = dom[dom.index('id="overview"') :]
+    assert "3 of 3 ended lives have summaries" in overview
+    assert "0 partial" in overview
+    assert "1 life with no indexed entries" in overview
+    assert "AI summary" in overview
+    assert "Summary details" in overview
+    assert "Read turns" in overview
+    assert "No indexed entries for this life" in overview
+    assert "Locate current life" in dom
+    assert "Read current turn" in dom
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_headless_overview_with_summaries_off(tmp_path):
+    """The worker is off and nothing was summarised: the state matrix's copy, no counts."""
+    host = Host(tmp_path / "off", enabled=False)
+    host.index()
+    with serving({1: host.runtime()}, worker_enabled=False) as server:
+        url = f"http://127.0.0.1:{server.server_address[1]}/history?host=1&view=overview"
+        dom = _dump_dom(url, tmp_path)
+    overview = dom[dom.index('id="overview"') :]
+    coverage = _region(overview, 'id="ov-cov"', "</div>")
+    assert "Summaries are off; recorded turns are available." in coverage
+    assert "ended lives have summaries" not in coverage
+    assert "No summary written" in overview
+    assert "No indexed entries for this life" in overview
+    assert "AI summary" not in overview
 
 
 # A long history, read end to end in a driven browser.
@@ -358,3 +445,173 @@ def test_reading_the_whole_stream_keeps_the_mounted_turns_bounded(tmp_path):
     assert report["seen"] == LONG_LIVES * LONG_TURNS
     assert report["most"] <= 60
     assert report["top"] == "Start of indexed history"
+
+
+# Previews and the inspector, driven by real key events.
+
+UNTIL = """
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const until = async (check) => {
+  for (let i = 0; i < 200; i += 1) {
+    const value = check();
+    if (value) return value;
+    await wait(50);
+  }
+  return null;
+};
+"""
+KEYS = {
+    "Enter": {"code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r"},
+    "Escape": {"code": "Escape", "windowsVirtualKeyCode": 27},
+}
+
+
+class _Page:
+    """One page in a driven browser: evaluate scripts and press keys."""
+
+    def __init__(self, browser: _Browser, url: str, width: int = 1920, height: int = 1080):
+        self._browser = browser
+        target = browser.call(
+            "Target.createTarget",
+            {"url": "about:blank", "newWindow": True, "width": width, "height": height},
+        )
+        self._session = browser.call(
+            "Target.attachToTarget", {"targetId": target["targetId"], "flatten": True}
+        )["sessionId"]
+        # A background target gets no focus events unless focus is emulated.
+        browser.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, self._session)
+        browser.call("Page.navigate", {"url": url}, self._session)
+
+    def run(self, body: str):
+        """Run an async function body (with wait and until in scope); return its value."""
+        expression = f"(async () => {{ {UNTIL} {body} }})()"
+        result = self._browser.call(
+            "Runtime.evaluate",
+            {"expression": expression, "awaitPromise": True, "returnByValue": True},
+            self._session,
+        )
+        assert "exceptionDetails" not in result, result
+        return result["result"].get("value")
+
+    def press(self, key: str):
+        spec = KEYS[key]
+        down = {"type": "keyDown", "key": key, **spec}
+        up = {"type": "keyUp", "key": key, "code": spec["code"]}
+        up["windowsVirtualKeyCode"] = spec["windowsVirtualKeyCode"]
+        self._browser.call("Input.dispatchKeyEvent", down, self._session)
+        self._browser.call("Input.dispatchKeyEvent", up, self._session)
+
+
+@pytest.fixture
+def page(served, tmp_path):
+    host, server = served
+    key = _two_call_turn(host, server)
+    url = f"http://127.0.0.1:{server.server_address[1]}/history?host=1&entry={key}"
+    browser = _Browser(tmp_path)
+    try:
+        yield _Page(browser, url), key
+    finally:
+        browser.close()
+
+
+FOCUS_ROW = """
+const row = await until(() => document.querySelector('.arow[data-call="KEY:call:1"]'));
+if (!row) return "no row";
+row.focus();
+const pv = document.getElementById("pv");
+await until(() => !pv.hidden && pv.textContent.includes("Click or press Enter to pin"));
+return JSON.stringify({
+  focused: document.activeElement === row,
+  hidden: pv.hidden,
+  role: pv.getAttribute("role"),
+  describedby: row.getAttribute("aria-describedby"),
+  pvId: pv.id,
+  text: pv.textContent,
+  focusable: pv.querySelectorAll("a, button, input, select, textarea, [tabindex]").length,
+  visibility: getComputedStyle(pv).visibility,
+});
+"""
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_preview_opens_on_focus(page):
+    driven, key = page
+    report = json.loads(driven.run(FOCUS_ROW.replace("KEY", key)))
+    assert report["focused"]
+    assert not report["hidden"]
+    assert report["role"] == "tooltip"
+    assert report["describedby"] == report["pvId"]
+    assert report["visibility"] == "visible"
+    assert report["focusable"] == 0
+    assert "write_file" in report["text"]
+    assert "Result · first recorded in Turn 8" in report["text"]
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_escape_dismisses_a_preview_without_moving_focus(page):
+    driven, key = page
+    assert json.loads(driven.run(FOCUS_ROW.replace("KEY", key)))["hidden"] is False
+    driven.press("Escape")
+    after = json.loads(
+        driven.run(
+            f"""
+            const row = document.querySelector('.arow[data-call="{key}:call:1"]');
+            const pv = document.getElementById("pv");
+            await until(() => pv.hidden);
+            await wait(400);
+            return JSON.stringify({{
+              hidden: pv.hidden,
+              focused: document.activeElement === row,
+              describedby: row.getAttribute("aria-describedby"),
+            }});
+            """
+        )
+    )
+    assert after == {"hidden": True, "focused": True, "describedby": None}
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_inspector_returns_focus_to_its_opener(page):
+    driven, key = page
+    driven.run(FOCUS_ROW.replace("KEY", key))
+    driven.press("Enter")
+    opened = json.loads(
+        driven.run(
+            """
+            const insp = document.getElementById("insp");
+            await until(() => !insp.hidden && insp.textContent.includes("Changed line 427"));
+            return JSON.stringify({
+              hidden: insp.hidden,
+              active: document.activeElement.id,
+              title: document.getElementById("insp-title").textContent,
+              bring: insp.textContent.includes("Bring to reading line"),
+              preview: document.getElementById("pv").hidden,
+              link: decodeURIComponent(location.search),
+            });
+            """
+        )
+    )
+    assert opened["hidden"] is False
+    assert opened["active"] == "insp-title"
+    assert opened["title"] == "Life 2 · Turn 7 · write_file · call 1 of 2"
+    assert opened["bring"]
+    assert opened["preview"] is True
+    assert f"pin={key}:call:1" in opened["link"]
+    driven.press("Escape")
+    closed = json.loads(
+        driven.run(
+            f"""
+            const insp = document.getElementById("insp");
+            await until(() => insp.hidden);
+            const row = document.querySelector('.arow[data-call="{key}:call:1"]');
+            return JSON.stringify({{
+              hidden: insp.hidden,
+              focused: document.activeElement === row,
+              link: location.search,
+            }});
+            """
+        )
+    )
+    assert closed["hidden"] is True
+    assert closed["focused"] is True
+    assert "pin=" not in closed["link"]

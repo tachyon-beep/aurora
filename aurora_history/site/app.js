@@ -1,13 +1,12 @@
 /* The history page's entry module: the state object S, api(), the address and its
-   history entries, hosts and the snapshot, the inspector's pins, workspaces and boot. */
-import { $, button, count, el, esc, lifeName, main, plural, stream, tree } from "./dom.js";
+   history entries, hosts and the snapshot, workspaces and boot. */
+import { $, button, count, el, main, plural, stream, tree } from "./dom.js";
 import {
   BLOCKS,
   checkEdges,
   clearStream,
   focusHeading,
   goTo,
-  ITEM,
   preserveAnchor,
   showHostUnavailable,
 } from "./stream.js";
@@ -22,6 +21,9 @@ import {
   updateFollow,
 } from "./navigator.js";
 import { toggleHelp } from "./keyboard.js";
+import { closeInspector, currentPin, restorePin } from "./inspector.js";
+import { resetOverview, showView } from "./overview.js";
+import { closePreview } from "./preview.js";
 // ---------------------------------------------------------------- constants
 export const NAV_MIN = 220;
 export const STREAM_MIN = 680;
@@ -99,6 +101,8 @@ export const S = {
   lifeMemory: new Map(), // life identity -> last position read inside it
   following: true, // the navigator keeps the reading marker in view
   pins: [], // inspector pin history; the open pin is the last
+  view: "turns", // the reader's mode tab: "turns" or "overview"
+  ov: null, // Overview's loaded pages and coverage (overview.js)
   gen: 0, // workspace generation; answers for an older one are dropped
   explicit: null, // an explicitly selected attempt or standalone entry: {el, key}
   lives: new Map(), // identity -> LifeRow
@@ -140,6 +144,7 @@ export function readUrl() {
     return v && /^\d+$/.test(v) ? Number(v) : null;
   };
   const target = { host: int("host"), rev: int("rev"), pin: p.get("pin") || null };
+  if (p.get("view") === "overview") target.view = "overview";
   if (p.get("entry")) target.entry = p.get("entry");
   else if (p.get("life")) {
     target.life = p.get("life");
@@ -172,6 +177,7 @@ export function pageUrl(opts) {
   const params = { host: S.host, ...posParams(S.pos) };
   const pin = currentPin();
   if (pin) params.pin = pin.id;
+  if (S.view === "overview") params.view = "overview";
   if (withRev && S.rev != null) params.rev = S.rev;
   return query("/history", params);
 }
@@ -187,6 +193,7 @@ export function targetUrl(target) {
   } else if (target.latest) params.latest = 1;
   else if (target.unplaced) params.unplaced = 1;
   if (target.pin) params.pin = target.pin;
+  if (target.view === "overview" || S.view === "overview") params.view = "overview";
   if (S.rev != null) params.rev = S.rev;
   return query("/history", params);
 }
@@ -430,83 +437,6 @@ export function targetFromPos() {
   return target;
 }
 
-// ---------------------------------------------------------------- inspector
-export function currentPin() {
-  return S.pins.length ? S.pins[S.pins.length - 1] : null;
-}
-
-export function pinOpener() {
-  const pin = currentPin();
-  return pin && pin.opener && pin.opener.isConnected ? pin.opener : null;
-}
-
-export function pinKey(id) {
-  return String(id).split(":")[0];
-}
-
-/* Pin one item in the inspector. The pin keeps its own identity, independent of the
-   reading position, and appears in Copy link while the inspector is open. */
-export function pin(id, opener, origin) {
-  const top = currentPin();
-  if (!top || top.id !== id) S.pins.push({ id, opener, origin });
-  else top.opener = opener;
-  for (const node of stream.querySelectorAll(".arow.pinned")) node.classList.remove("pinned");
-  if (opener && opener.classList.contains("arow")) opener.classList.add("pinned");
-  renderInspector();
-  $("insp").hidden = false;
-  fitLayout();
-  replaceUrl();
-  $("insp-title").focus({ preventScroll: true });
-}
-
-export function renderInspector() {
-  const pin = currentPin();
-  const body = $("insp-body");
-  body.replaceChildren();
-  if (!pin) return;
-  $("insp-title").textContent = pin.origin || "Pinned record";
-  const bringBack = button("btn", "Bring to reading line", () => {
-    goTo({ entry: pinKey(pin.id) }, {});
-  });
-  const row = el("div", "row2");
-  row.append(bringBack);
-  body.append(row);
-}
-
-export function closeInspector(opts) {
-  if ($("insp").hidden) return;
-  const opener = pinOpener();
-  S.pins = [];
-  for (const node of stream.querySelectorAll(".arow.pinned")) node.classList.remove("pinned");
-  $("insp").hidden = true;
-  $("insp-body").replaceChildren();
-  fitLayout();
-  if (opts && opts.silent) return;
-  replaceUrl();
-  if (opener) opener.focus({ preventScroll: true });
-}
-
-export function restorePin(id) {
-  if (!id) return;
-  const node = stream.querySelector(`[data-call="${esc(id)}"], [data-pin="${esc(id)}"]`);
-  if (node) {
-    const block = node.closest(".tb");
-    const item = block ? ITEM.get(block) : null;
-    let origin = "Pinned record";
-    if (item && node.dataset.call) {
-      const action = item.actions.find((a) => a.id === id);
-      if (action) {
-        origin = `${lifeName(item.life_ordinal)} · Turn ${item.turn} · ${action.name} · call ${action.pos} of ${item.actions.length}`;
-      }
-    } else if (item) {
-      origin = `${lifeName(item.life_ordinal)} · Turn ${item.turn} · ${node.textContent}`;
-    }
-    pin(id, node, origin);
-  } else {
-    pin(id, null, "Pinned record");
-  }
-}
-
 // ---------------------------------------------------------------- workspaces
 export function saveWorkspace() {
   if (S.host == null) return;
@@ -539,6 +469,8 @@ export function resetWorkspace() {
     pending: false, // an expansion change waits for the pointer or focus to leave
   };
   closeInspector({ silent: true });
+  closePreview();
+  resetOverview();
   clearStream();
   tree.replaceChildren();
   $("nav-count").textContent = "";
@@ -585,7 +517,9 @@ export async function openWorkspace(host, target, opts) {
   const life = S.pos && S.pos.life;
   await loadLives(life ? { around: life } : { start: 1 }, "replace");
   if (gen !== S.gen) return;
-  if (target.pin) restorePin(target.pin);
+  if (target.pin) restorePin(target.pin, { focus: !!options.focus });
+  // An address that did not open keeps the one the reader asked for (keepAddress above).
+  if (target.view === "overview" || S.view === "overview") showView("overview", { url: opened });
   checkEdges();
 }
 
@@ -648,6 +582,11 @@ export function wire() {
   });
   $("skip").addEventListener("click", (event) => {
     event.preventDefault();
+    if (S.view === "overview") {
+      const heading = $("ov-title");
+      (heading || $("overview")).focus();
+      return;
+    }
     const node = S.pos && S.pos.el && S.pos.el.isConnected ? S.pos.el : stream.querySelector(BLOCKS);
     if (node) focusHeading(node);
     else stream.focus();
@@ -674,10 +613,13 @@ export function onPopState() {
     openWorkspace(host, url, { push: false, focus: true, lifeMemory: saved ? saved.lifeMemory : S.lifeMemory });
     return;
   }
-  goTo(url, { push: false, focus: true, attempt: null }).then(() => {
+  goTo(url, { push: false, focus: true, attempt: null }).then((opened) => {
     const open = currentPin();
     if (pinId && (!open || open.id !== pinId)) restorePin(pinId);
     else if (!pinId && open) closeInspector({ silent: true });
+    showView(url.view === "overview" ? "overview" : "turns", { url: false, reposition: false });
+    // The stream rewrote the address before the view was restored; state it once more.
+    if (opened) replaceUrl();
   });
 }
 
