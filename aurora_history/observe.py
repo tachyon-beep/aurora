@@ -94,11 +94,26 @@ def _results_by_id(messages: list[dict], window: list[int]) -> dict[str, list[in
     return found
 
 
+def _reasoning_content(raw: bytes) -> str | None:
+    """The reply's reasoning_content field alone; Record.reasoning also falls back to reasoning."""
+    try:
+        entry = json.loads(raw.decode("utf-8", errors="replace"))
+    except (ValueError, RecursionError):
+        return None
+    response = entry.get("response") if isinstance(entry, dict) else None
+    choices = response.get("choices") if isinstance(response, dict) else None
+    choice = choices[0] if isinstance(choices, list) and choices else None
+    message = choice.get("message") if isinstance(choice, dict) else None
+    value = message.get("reasoning_content") if isinstance(message, dict) else None
+    return value if isinstance(value, str) else None
+
+
 def _anchor(prev: Record, messages: list[dict], window: list[int]) -> int | None:
     """The previous reply's position, which can only be the last assistant message.
 
     A reply without calls is matched by the content the chassis stores for it in the
-    history: the response text, else the reasoning, else the empty string.
+    history: the response text, else its reasoning_content, else the empty string. The
+    chassis reads no other reasoning field, so the text alone is accepted too.
     """
     last = next((i for i in reversed(window) if _role(messages[i]) == "assistant"), None)
     if last is None:
@@ -106,10 +121,10 @@ def _anchor(prev: Record, messages: list[dict], window: list[int]) -> int | None
     ids = _call_ids(messages[last])
     if prev.calls:
         return last if ids == {call.call_id for call in prev.calls} else None
-    stored = prev.output or prev.reasoning or ""
-    if not ids and message_text(messages[last]) == stored:
-        return last
-    return None
+    if ids:
+        return None
+    stored = {prev.output or _reasoning_content(prev.raw) or "", prev.output or ""}
+    return last if message_text(messages[last]) in stored else None
 
 
 def observe(prev: Record | None, cur: Record) -> Observation:
@@ -184,7 +199,11 @@ def observe(prev: Record | None, cur: Record) -> Observation:
             elif result_id is not None and unmatched_results[result_id]:
                 x = unmatched_results[result_id].popleft()
                 prev_matched[x] = True
-                differently(i, prev_rest[x])
+                j = prev_rest[x]
+                if message_text(prev_msgs[j]) != message_text(cur_msgs[i]):
+                    differently(i, j)
+                else:
+                    status[i] = CARRIED
             else:
                 status[i] = NEW
         # An occurrence shown differently was still sent; only input occurrences count.

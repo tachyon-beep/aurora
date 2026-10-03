@@ -40,7 +40,15 @@ def _result(call_id, content, name="list_dir"):
     return {"role": "tool", "tool_call_id": call_id, "name": name, "content": content}
 
 
-def _record(messages, *call_ids, content=None, reasoning=None, refused=False, name="list_dir"):
+def _record(
+    messages,
+    *call_ids,
+    content=None,
+    reasoning=None,
+    reasoning_key="reasoning_content",
+    refused=False,
+    name="list_dir",
+):
     """A loop entry sending messages; its reply makes the given calls, or it is refused."""
     request = {"model": "m", "messages": messages, "tools": [_tool("list_dir")]}
     if refused:
@@ -48,7 +56,7 @@ def _record(messages, *call_ids, content=None, reasoning=None, refused=False, na
     else:
         reply = {"role": "assistant", "content": content}
         if reasoning is not None:
-            reply["reasoning_content"] = reasoning
+            reply[reasoning_key] = reasoning
         if call_ids:
             reply["tool_calls"] = _calls(call_ids, name)
         response = {"choices": [{"index": 0, "message": reply}]}
@@ -112,6 +120,19 @@ def test_reply_with_only_reasoning_anchors_by_stored_reasoning():
     assert (obs.new, obs.ambiguous, obs.not_sent_again) == (1, 0, 0)
 
 
+def test_reply_with_only_a_reasoning_field_anchors_on_empty_content():
+    """The chassis keeps reasoning_content only, so a reasoning field leaves the content empty."""
+    window = [SYSTEM, USER, _assistant("c1"), _result("c1", LISTING)]
+    prev = _record(window, content="", reasoning="Nothing further.", reasoning_key="reasoning")
+    assert prev.reasoning == "Nothing further."
+    cur = _record(window + [_assistant(content=""), NOTICE])
+
+    obs = observe(prev, cur)
+
+    assert _statuses(obs)[-2:] == ["response", "new"]
+    assert (obs.new, obs.ambiguous, obs.not_sent_again) == (1, 0, 0)
+
+
 def test_reply_with_no_text_anchors_on_empty_content():
     window = [SYSTEM, USER, _assistant("c1"), _result("c1", LISTING)]
     prev = _record(window, content=None)
@@ -149,6 +170,69 @@ def test_repaired_retry_is_shown_differently():
     assert stored["status"] == "shown_differently"
     assert stored["text"] == "result unavailable"
     assert stored["first_text"] == "[file] agent.py"
+
+
+def test_refused_retry_result_with_same_text_is_carried():
+    """A result whose message changed shape but not text is the same occurrence, unchanged."""
+    parts = {
+        "role": "tool",
+        "tool_call_id": "c1",
+        "name": "list_dir",
+        "content": [{"type": "text", "text": "[file] agent.py"}],
+    }
+    prev = _record([SYSTEM, USER, _assistant("c1"), parts], refused=True)
+    cur = _record([SYSTEM, USER, _assistant("c1"), _result("c1", "[file] agent.py")], "c2")
+
+    obs = observe(prev, cur)
+
+    assert _statuses(obs) == ["carried", "carried", "response", "carried"]
+    assert obs.messages[3].first_text is None
+    assert (obs.new, obs.shown_differently, obs.not_sent_again, obs.identical) == (0, 0, 0, False)
+    assert obs.stored() == []
+
+
+def test_refused_retry_counts_messages_lost_from_the_front():
+    prev = _record(
+        [
+            SYSTEM,
+            USER,
+            _assistant("c1"),
+            _result("c1", LISTING),
+            _assistant("c2"),
+            _result("c2", "(empty directory)"),
+        ],
+        refused=True,
+    )
+    cur = _record([SYSTEM, USER, _assistant("c2"), _result("c2", "(empty directory)")], "c3")
+
+    obs = observe(prev, cur)
+
+    assert _statuses(obs) == ["carried", "carried", "response", "carried"]
+    assert (obs.sent, obs.prev_sent, obs.new, obs.not_sent_again) == (4, 6, 0, 1)
+
+
+def test_changed_first_user_message_is_shown_differently():
+    window = [SYSTEM, USER, _assistant("c1"), _result("c1", LISTING)]
+    prev = _record(window, "c2")
+    resumed = {"role": "user", "content": "Begin again."}
+    cur = _record(
+        [SYSTEM, resumed, _assistant("c1"), _result("c1", LISTING)]
+        + [_assistant("c2"), _result("c2", VALID)]
+    )
+
+    obs = observe(prev, cur)
+
+    assert _statuses(obs) == [
+        "carried",
+        "shown_differently",
+        "response",
+        "carried",
+        "response",
+        "new",
+    ]
+    assert obs.messages[1].text == "Begin again."
+    assert obs.messages[1].first_text == USER["content"]
+    assert (obs.new, obs.shown_differently, obs.not_sent_again) == (1, 1, 0)
 
 
 def test_note_added_to_refused_retry_is_new():
