@@ -89,7 +89,8 @@ ENTRY_META = (
     " FROM entries e LEFT JOIN calls c ON c.seq = e.seq GROUP BY e.seq ORDER BY e.seq"
 )
 PRESENT_TOMBSTONES = (
-    "SELECT label, epoch, sha256 AS sha, ending_kind FROM tombstones WHERE present = 1"
+    "SELECT label, epoch, COALESCE(sha256, '') AS sha, ending_kind FROM tombstones"
+    " WHERE present = 1"
 )
 SEGMENT_MANIFEST = "SELECT name, size, sha256, present FROM segments ORDER BY name"
 TOMBSTONE_MANIFEST = "SELECT label, epoch, sha256, present FROM tombstones ORDER BY label"
@@ -314,7 +315,12 @@ class Indexer:
     # Step 1: tombstones.
 
     def _tombstones(self, conn) -> None:
-        """Bring the stored tombstones up to the listing; a failure changes no row.
+        """Bring the stored tombstones up to the listing; a failed listing changes no row.
+
+        A note that is listed but cannot be read still ends its life: it is stored with
+        its listed time and size, no text or digest and an unknown ending, and read
+        again every cycle until it reads. The notes sit in a tree the agent writes, so
+        one unreadable note must not hold back the others or the boundary it marks.
 
         A missing folder while tombstones are known is taken as unchanged once, since
         the mirror can remove it for a moment, and as every tombstone removed when it
@@ -323,7 +329,7 @@ class Indexer:
         listed = self.source.list_tombstones()
         known = {
             row["label"]: row
-            for row in conn.execute("SELECT label, size, mtime, present FROM tombstones")
+            for row in conn.execute("SELECT label, size, mtime, sha256, present FROM tombstones")
         }
         missing = self.store.get_meta(conn, "tombstones_missing", 0)
         if listed is None:
@@ -345,20 +351,19 @@ class Indexer:
         changed = []
         for info in listed:
             row = known.get(info.label)
-            if row is not None and (row["size"], row["mtime"]) == (info.size, info.mtime):
+            unchanged = row is not None and (row["size"], row["mtime"]) == (info.size, info.mtime)
+            if unchanged and row["sha256"] is not None:
                 continue
-            data = self.source.read_tombstone(info.label)
+            epoch = tombstone_epoch(info.label, info.mtime, now)
+            try:
+                data = self.source.read_tombstone(info.label)
+            except SourceUnavailable as exc:
+                self._note(exc.reason, exc.detail)
+                changed.append((info.label, info.mtime, epoch, info.size, None, None, "unknown"))
+                continue
             text = data[:TOMBSTONE_MAX_BYTES].decode("utf-8", errors="replace")
             changed.append(
-                (
-                    info.label,
-                    info.mtime,
-                    tombstone_epoch(info.label, info.mtime, now),
-                    info.size,
-                    _sha(data),
-                    text,
-                    _ending_kind(text),
-                )
+                (info.label, info.mtime, epoch, info.size, _sha(data), text, _ending_kind(text))
             )
         labels = {info.label for info in listed}
         with _write(conn):
@@ -448,10 +453,11 @@ class Indexer:
     def _ingest_archive(self, conn, info: ArchiveInfo) -> None:
         """Index one in-order archive, moving into it the live generation it holds.
 
-        The recorder archives each generation before the next, so an in-order archive
-        that does not hold the live generation means that generation's own archive can
-        no longer arrive in order. The generation is then retired with its entries kept
-        and marked, rather than leaving the live file waiting for it indefinitely.
+        Archives are processed in name order and the recorder archives each generation
+        before the next, so an in-order archive that does not hold the live generation
+        can only mean that generation's own archive was lost or could not be read. The
+        generation is then retired with its entries kept and marked, rather than leaving
+        the live file waiting for an archive that cannot arrive in order.
         """
         fetched = self._fetch_archive(conn, info)
         if fetched is None:

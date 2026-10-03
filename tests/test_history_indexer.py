@@ -714,7 +714,55 @@ def test_unreadable_tombstone_does_not_stop_transcript_indexing(host):
     assert result["new_entries"] == 1
     assert result["live_complete"] is True
     assert _sha(_extra(1)) in _keys(host.store)
-    assert _tombstone_rows(host.store) == before
+    rows = _tombstone_rows(host.store)
+    assert [row for row in rows if row["label"] != bad.name] == before
+    (stored,) = [row for row in rows if row["label"] == bad.name]
+    assert (stored["text"], stored["sha256"], stored["ending_kind"]) == (None, None, "unknown")
+    assert stored["present"] == 1
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a mode 000 file")
+def test_unreadable_tombstone_still_ends_its_life_and_is_read_once_readable(tmp_path):
+    host = _host(tmp_path)
+    labels = sorted(path.name for path in host.tombstones.iterdir())
+    bad = host.tombstones / labels[1]
+    mtime = bad.stat().st_mtime
+    bad.chmod(0)
+    indexer = host.indexer()
+    try:
+        result = indexer.cycle()
+    finally:
+        bad.chmod(0o644)
+
+    assert result["error"] == {"reason": "bad_response", "detail": f"permission denied: {bad.name}"}
+    assert result["new_entries"] == 28
+    lives = _lives(host.store, result["revision"])
+    assert [life["identity"] for life in lives] == ["first"] + [f"after:{x}" for x in labels]
+    assert lives[1]["end_label"] == bad.name
+    assert lives[1]["ended"] == mtime
+    assert lives[1]["ending_kind"] == "unknown"
+    rows = {row["label"]: row for row in _tombstone_rows(host.store)}
+    assert (rows[bad.name]["text"], rows[bad.name]["sha256"]) == (None, None)
+    assert (rows[bad.name]["mtime"], rows[bad.name]["size"]) == (mtime, bad.stat().st_size)
+    for label in labels:
+        if label != bad.name:
+            assert rows[label]["text"] == (host.tombstones / label).read_text()
+            assert rows[label]["sha256"] == _sha((host.tombstones / label).read_bytes())
+
+    again = indexer.cycle()
+
+    assert again["error"] is None
+    assert again["changed"] is True
+    (row,) = _rows(host.store, "SELECT * FROM tombstones WHERE label = ?", bad.name)
+    assert row["text"] == bad.read_text()
+    assert row["sha256"] == _sha(bad.read_bytes())
+    assert row["ending_kind"] == "declared"
+    relived = _lives(host.store, again["revision"])
+    assert [life["identity"] for life in relived] == [life["identity"] for life in lives]
+    assert relived[1]["ending_kind"] == "declared"
+    assert relived[1]["digest"] != lives[1]["digest"]
+    assert relived[0]["digest"] == lives[0]["digest"]
+    assert indexer.cycle()["changed"] is False
 
 
 def test_tombstone_folder_replaced_by_a_link_does_not_stop_indexing(host, tmp_path):
