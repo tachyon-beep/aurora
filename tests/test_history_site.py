@@ -1850,15 +1850,20 @@ def test_closing_brings_an_opener_scrolled_away_back_into_view(page):
     assert report == {"away": True, "same": True, "inView": True, "clear": True}
 
 
-@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
-def test_load_more_hands_focus_to_the_appended_page(tmp_path):
+def _long_result(root: Path) -> HostRuntime:
+    """One life whose first call has a result of three field pages."""
     rec = fixtures._Recorder(parse_epoch(fixtures.FIXTURE_BASE))
     rec.begin_life()
     text = "".join(f"line {n}: text of the file\n" for n in range(1, 1701))
     rec.turn_entry("Read the file.", "", [("read_file", {}, text)])
     rec.turn_entry("Done.", "", [("list_dir", {"path": "."}, fixtures.LISTING)])
     rec.end_life("Read the file.")
-    runtime = _indexed(tmp_path / "long-result", rec)
+    return _indexed(root, rec)
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_load_more_hands_focus_to_the_appended_page(tmp_path):
+    runtime = _long_result(tmp_path / "long-result")
     with serving({1: runtime}, worker_enabled=False) as server:
         key = _turn_keys(server)[0]
         pages = get(server, f"/api/field?host=1&key={key}&field=result:1&page=1")["pages"]
@@ -1972,3 +1977,89 @@ def test_choosing_a_life_in_overview_moves_the_position_and_its_link(served, pag
     assert "Life 1" in shown["crumb"] and "Turn 2" in shown["crumb"]
     assert f"entry={target['key']}" in shown["url"] and "view=" not in shown["url"]
     assert shown["length"] == chosen["length"]
+
+
+RESULT_STATE = """
+const insp = document.getElementById("insp");
+const result = [...insp.querySelectorAll(".ifield")].find((f) => f.querySelector("h3").textContent === "Result");
+return result && JSON.stringify({
+  meta: result.querySelector(".ifh .dim").textContent,
+  more: !result.querySelector("button.btn.small:not(.tools button)").hidden,
+  chars: result.querySelector("pre").textContent.length,
+  scroll: document.getElementById("insp-body").scrollTop,
+});
+"""
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_back_and_pin_links_keep_a_fields_loaded_pages(tmp_path):
+    runtime = _long_result(tmp_path / "long-result")
+    with serving({1: runtime}, worker_enabled=False) as server:
+        key = _turn_keys(server)[0]
+        browser = _Browser(tmp_path)
+        try:
+            driven = _open(browser, server, f"&entry={key}&pin={key}:call:1")
+            read = json.loads(
+                driven.run(
+                    """
+                    const insp = document.getElementById("insp");
+                    const more = () => [...insp.querySelectorAll("button")]
+                      .find((b) => b.textContent.startsWith("Load more") && !b.hidden);
+                    for (let i = 0; i < 2; i += 1) {
+                      const button = await until(more);
+                      const pages = insp.querySelectorAll(".pagemark").length;
+                      button.click();
+                      await until(() => insp.querySelectorAll(".pagemark").length > pages);
+                    }
+                    await wait(200);
+                    const body = document.getElementById("insp-body");
+                    body.scrollTop = 1500;
+                    await wait(100);
+                    const app = await import("/static/app.js");
+                    return JSON.stringify({
+                      scroll: body.scrollTop,
+                      link: decodeURIComponent(app.pageUrl({ rev: false })),
+                      address: decodeURIComponent(location.search),
+                    });
+                    """
+                )
+            )
+            driven.run(
+                """
+                const insp = document.getElementById("insp");
+                [...insp.querySelectorAll(".ilinks button")].find((b) => b.textContent === "Raw JSON").click();
+                await until(() => document.getElementById("insp-title").textContent.includes("Raw JSON"));
+                await until(() => [...insp.querySelectorAll("button")].find((b) => b.textContent.startsWith("Back")));
+                await wait(300);
+                [...insp.querySelectorAll("button")].find((b) => b.textContent.startsWith("Back")).click();
+                return 1;
+                """
+            )
+            back = json.loads(
+                driven.run(
+                    f"""
+                    const state = () => {{ {RESULT_STATE} }};
+                    await until(() => {{ const s = state(); return s && JSON.parse(s).meta.includes("pages 1–3"); }});
+                    await until(() => document.getElementById("insp-body").scrollTop > 0);
+                    await wait(200);
+                    return state();
+                    """
+                )
+            )
+            linked = _open(browser, server, read["link"].split("?", 1)[1].replace("host=1", "", 1))
+            opened = json.loads(
+                linked.run(
+                    f"""
+                    const state = () => {{ {RESULT_STATE} }};
+                    await until(() => {{ const s = state(); return s && JSON.parse(s).meta.includes("pages 1–3"); }});
+                    return state();
+                    """
+                )
+            )
+        finally:
+            browser.close()
+    assert "pinpage=3" in read["link"] and "pinpage=3" in read["address"]
+    assert back["meta"].endswith("pages 1–3 of 3") and back["more"] is False
+    assert abs(back["scroll"] - read["scroll"]) <= 2, (back, read)
+    assert opened["meta"] == back["meta"] and opened["more"] is False
+    assert opened["chars"] == back["chars"]

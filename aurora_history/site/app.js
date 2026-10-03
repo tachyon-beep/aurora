@@ -23,7 +23,7 @@ import {
   updateFollow,
 } from "./navigator.js";
 import { toggleHelp } from "./keyboard.js";
-import { closeInspector, currentPin, restorePin } from "./inspector.js";
+import { closeInspector, currentPin, pinPages, restorePin } from "./inspector.js";
 import { followPosition, resetOverview, showView } from "./overview.js";
 import { closePreview } from "./preview.js";
 // ---------------------------------------------------------------- constants
@@ -150,6 +150,7 @@ export function readUrl() {
     return v && /^\d+$/.test(v) ? Number(v) : null;
   };
   const target = { host: int("host"), rev: int("rev"), pin: p.get("pin") || null };
+  if (target.pin && int("pinpage") > 1) target.pinpage = int("pinpage");
   if (p.get("view") === "overview") target.view = "overview";
   if (p.get("entry")) target.entry = p.get("entry");
   else if (p.get("life")) {
@@ -183,6 +184,7 @@ export function pageUrl(opts) {
   const params = { host: S.host, ...posParams(S.pos) };
   const pin = currentPin();
   if (pin) params.pin = pin.id;
+  if (pin && pinPages(pin) > 1) params.pinpage = pinPages(pin);
   if (S.view === "overview") params.view = "overview";
   if (withRev && S.rev != null) params.rev = S.rev;
   return query("/history", params);
@@ -199,6 +201,7 @@ export function targetUrl(target) {
   } else if (target.latest) params.latest = 1;
   else if (target.unplaced) params.unplaced = 1;
   if (target.pin) params.pin = target.pin;
+  if (target.pin && target.pinpage > 1) params.pinpage = target.pinpage;
   if (target.view === "overview" || S.view === "overview") params.view = "overview";
   if (S.rev != null) params.rev = S.rev;
   return query("/history", params);
@@ -542,7 +545,7 @@ export async function openWorkspace(host, target, opts) {
   const life = S.pos && S.pos.life;
   await loadLives(life ? { around: life } : { start: 1 }, "replace");
   if (gen !== S.gen) return;
-  if (target.pin) restorePin(target.pin, { focus: !!options.focus });
+  if (target.pin) restorePin(target.pin, { focus: !!options.focus, pages: target.pinpage });
   // An address that did not open keeps the one the reader asked for (keepAddress above).
   if (target.view === "overview" || S.view === "overview") showView("overview", { url: opened });
   checkEdges();
@@ -636,7 +639,7 @@ export function onPopState() {
   }
   goTo(url, { push: false, focus: true, attempt: null }).then((opened) => {
     const open = currentPin();
-    if (pinId && (!open || open.id !== pinId)) restorePin(pinId);
+    if (pinId && (!open || open.id !== pinId)) restorePin(pinId, { pages: url.pinpage });
     else if (!pinId && open) closeInspector({ silent: true });
     showView(url.view === "overview" ? "overview" : "turns", { url: false, reposition: false });
     if (opened) followPosition();

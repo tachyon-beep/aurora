@@ -32,6 +32,7 @@ const title = $("insp-title");
 const body = $("insp-body");
 const status = $("insp-status");
 let token = 0;
+let loads = []; // the initial page loads of the fields being rendered
 let wrap = true;
 let detailsGen = -1;
 const detailsCache = new Map();
@@ -46,6 +47,13 @@ export function parsePin(id) {
 
 export function currentPin() {
   return S.pins.length ? S.pins[S.pins.length - 1] : null;
+}
+
+/* The pages loaded in the open pin's fields, for a pinpage link: the most loaded in any
+   one field, or what a pinpage link asked for while it is still loading. */
+export function pinPages(top) {
+  if (!top) return 1;
+  return Math.max(top.want || 1, ...Object.values(top.pages || {}), 1);
 }
 
 export function pinOpener() {
@@ -64,8 +72,21 @@ export function pin(id, opener, origin, opts) {
     if (opener) top.opener = opener;
     if (origin) top.origin = origin;
   } else {
+    // The pin being left keeps its place, so Back returns to it as it was read.
+    if (top && !insp.hidden) top.scroll = body.scrollTop;
     const life = opener && opener.closest("[data-life]") ? opener.closest("[data-life]").dataset.life : null;
-    S.pins.push({ id, opener: opener || null, origin: origin || null, name: pinName(id, parsed), life, ...parsed });
+    const want = opts && opts.pages > 1 ? opts.pages : null;
+    S.pins.push({
+      id,
+      opener: opener || null,
+      origin: origin || null,
+      name: pinName(id, parsed),
+      life,
+      pages: {}, // field -> pages loaded
+      want, // pages to load in each field, from a pinpage link
+      scroll: 0,
+      ...parsed,
+    });
   }
   insp.hidden = false;
   markPinned();
@@ -281,8 +302,16 @@ async function render() {
   if (d.life) top.life = d.life;
   loading.remove();
   const parts = { call: renderCall, input: renderInput, request: renderRequest, details: renderDetails, raw: renderRaw };
+  loads = [];
   parts[top.item](top, d, my);
   body.append(evidence(top));
+  // Once its fields hold the pages it had, the pin returns to where it was read.
+  const ready = loads;
+  loads = [];
+  await Promise.allSettled(ready);
+  if (stale(my)) return;
+  top.want = null;
+  if (top.scroll) body.scrollTop = top.scroll;
 }
 
 function controls(top) {
@@ -315,7 +344,7 @@ function evidence(top) {
 
 /* One recorded field, paged at 16,384 characters, with Load more, Copy full text (every
    page) and Download. */
-function fieldBlock(heading, key, name, my) {
+function fieldBlock(heading, key, name, my, top) {
   const section = el("section", "ifield");
   const head = el("div", "ifh");
   const h = el("h3", null, heading);
@@ -334,17 +363,24 @@ function fieldBlock(heading, key, name, my) {
   const note = el("span", "fault");
   section.append(head, tools, pre, more, note);
   let page = 0;
+  let total = 1;
   let busy = false;
   // A busy flag rather than disabled: disabling the focused button would drop focus.
   const load = async () => {
-    if (busy) return;
+    if (busy) return false;
     busy = true;
     more.setAttribute("aria-disabled", "true");
     note.textContent = "";
     try {
       const res = await field(key, name, page + 1);
-      if (stale(my)) return;
+      if (stale(my)) return false;
       page = res.page;
+      total = res.pages;
+      if (top) {
+        const before = pinPages(top);
+        top.pages[name] = page;
+        if (top === currentPin() && pinPages(top) !== before) replaceUrl();
+      }
       // Each later page starts at a marker; Load more hands focus to it, at the text
       // that was just appended rather than the field's distant heading.
       let mark = null;
@@ -361,24 +397,31 @@ function fieldBlock(heading, key, name, my) {
       if (mark && more.contains(document.activeElement)) mark.focus();
       more.hidden = done;
       more.textContent = `Load more · page ${page + 1} of ${res.pages}`;
+      return true;
     } catch (err) {
-      if (stale(my)) return;
+      if (stale(my)) return false;
       if (page === 0 && err.status === 404) {
         meta.textContent = "No text recorded for this field";
         tools.hidden = true;
         pre.hidden = true;
-        return;
+        return false;
       }
       note.textContent = page === 0 ? "Couldn't load this field" : `Couldn't load page ${page + 1}`;
       more.textContent = "Retry";
       more.hidden = false;
+      return false;
     } finally {
       busy = false;
       more.removeAttribute("aria-disabled");
     }
   };
   more.addEventListener("click", load);
-  load();
+  // A pin read before, or opened from a pinpage link, loads the pages it had.
+  const want = top ? Math.max(top.pages[name] || 0, top.want || 0, 1) : 1;
+  loads.push((async () => {
+    let ok = await load();
+    while (ok && page < want && page < total) ok = await load();
+  })());
   return section;
 }
 
@@ -425,9 +468,9 @@ function renderCall(top, d, my) {
     body.append(sub(`Result first recorded in ${where}`));
   }
   if (action.edit) body.append(editBlock(top, action, my));
-  body.append(fieldBlock("Arguments", top.key, `args:${top.call}`, my));
+  body.append(fieldBlock("Arguments", top.key, `args:${top.call}`, my, top));
   if (result.state === "paired") {
-    body.append(fieldBlock("Result", top.key, `result:${top.call}`, my));
+    body.append(fieldBlock("Result", top.key, `result:${top.call}`, my, top));
   } else {
     const section = el("section", "ifield");
     const head = el("div", "ifh");
@@ -566,12 +609,13 @@ function renderInput(top, d, my) {
     const head = el("div", "ifh");
     head.append(el("h3", null, heading), el("span", "dim num", count(messages.length)));
     section.append(head);
-    for (const message of messages) section.append(messageBlock(top.key, message, my));
+    for (const message of messages) section.append(messageBlock(top, message, my));
     body.append(section);
   }
 }
 
-function messageBlock(key, m, my) {
+function messageBlock(top, m, my) {
+  const key = top.key;
   const box = el("div", "msg");
   const facts = [`message ${m.pos}`, m.role];
   if (m.name) facts.push(m.name);
@@ -585,8 +629,15 @@ function messageBlock(key, m, my) {
   const pre = el("pre", null, m.text);
   box.append(pre);
   if (m.chars > [...(m.text || "")].length) {
+    const name = `input:${m.pos}`;
+    // A message whose full text was opened before opens again with the pages it had.
+    if (top.pages[name]) {
+      box.append(fieldBlock(`Message ${m.pos}`, key, name, my, top));
+      pre.remove();
+      return box;
+    }
     const full = button("btn small", `Full text · ${plural(m.chars, "character", "characters")}`, () => {
-      const block = fieldBlock(`Message ${m.pos}`, key, `input:${m.pos}`, my);
+      const block = fieldBlock(`Message ${m.pos}`, key, name, my, top);
       pre.replaceWith(block);
       full.remove();
       block.querySelector("h3").focus({ preventScroll: true });
@@ -603,7 +654,7 @@ function renderRequest(top, d, my) {
   if (messages != null) facts.push(plural(messages, "message", "messages"));
   facts.push(plural(tools.length, "registered tool", "registered tools"));
   body.append(sub(facts.join(" · "), "dim"));
-  body.append(fieldBlock("Request as sent", top.key, "request", my));
+  body.append(fieldBlock("Request as sent", top.key, "request", my, top));
 }
 
 function usageText(usage) {
@@ -666,5 +717,5 @@ function renderDetails(top, d) {
 }
 
 function renderRaw(top, d, my) {
-  body.append(fieldBlock("Raw JSON", top.key, "raw", my));
+  body.append(fieldBlock("Raw JSON", top.key, "raw", my, top));
 }
