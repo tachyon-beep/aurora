@@ -4,7 +4,7 @@ Each host's stage renders that host alone. With several hosts an operator wants
 them side by side: what each is saying and doing, and what the whole container
 is up to. This page carries one tab per host, each a plain reading of that
 host's turns - its reasoning and its replies, with tool calls named rather than
-transcribed - and a last tab where a model watches all four and commentates.
+transcribed - and a last tab where a model watches every host and commentates.
 
 This runs on the host rather than in a container, and reads nothing but the
 loopback APIs each stage already serves. It mounts no volume the agent can
@@ -51,6 +51,8 @@ TRANSCRIPT_TURNS = 60
 COMMENTARY_TURNS = 22
 COMMENTARY_INTERVAL = 180.0
 COMMENTARY_MAX_TOKENS = 4000
+FORCE_REFRESH_INTERVAL = 60.0
+monotonic = time.monotonic
 
 
 def _env(name, default=""):
@@ -248,8 +250,10 @@ def summary_endpoint():
     pump's upstream. Never the agent's: this runs on the host and writes
     nowhere the agent can read.
     """
-    base = _env("STAGE_SUMMARY_BASE_URL") or _env("LLM_BASE_URL")
-    key = _env("STAGE_SUMMARY_API_KEY") or _env("LLM_API_KEY")
+    if _env("STAGE_SUMMARY_BASE_URL"):
+        base, key = _env("STAGE_SUMMARY_BASE_URL"), _env("STAGE_SUMMARY_API_KEY")
+    else:
+        base, key = _env("LLM_BASE_URL"), _env("LLM_API_KEY")
     model = _env("STAGE_SUMMARY_MODEL") or _env("LLM_MODEL")
     if not base or not model:
         return None
@@ -295,7 +299,7 @@ def _digest(count):
 
 PROMPT = """You are commentating on a live experiment, for an operator watching it run.
 
-Four autonomous agents run inside ONE shared container. Each has its own working tree, its own
+{subject} inside ONE shared container. Each has its own working tree, its own
 model connection and its own life cycle, but they share /state, /diode, /pump and each other's
 files, and they can see one another. They were given no task. Everything they are doing, they
 chose.
@@ -326,12 +330,39 @@ idle or stuck, say so plainly.
 """
 
 
+def build_prompt(count):
+    """The commentator's system prompt, naming the actual host count."""
+    if count == 1:
+        subject = "1 autonomous agent runs"
+    else:
+        subject = f"{count} autonomous agents run"
+    return PROMPT.format(subject=subject)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect handler that refuses every redirect.
+
+    urllib's default handler re-sends the request to the new location with the
+    Authorization header intact, which would hand the summariser credential to
+    any host the configured endpoint chose to name.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def open_model_request(request, timeout):
+    """Open a model request without following redirects; the seam tests replace."""
+    return urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout)
+
+
 class Commentator:
     """Generates commentary on a timer, and serves the last one it produced."""
 
     def __init__(self, count):
         self.count = count
         self.lock = threading.Lock()
+        self.last_forced = None
         self.state = {"text": "", "generated_at": None, "model": None, "error": None, "busy": False}
 
     def snapshot(self):
@@ -339,14 +370,27 @@ class Commentator:
             return dict(self.state)
 
     def maybe_refresh(self, force=False):
+        """Start a generation when due; return whether one was started."""
         with self.lock:
             if self.state["busy"]:
-                return
+                return False
             age = time.time() - (self.state["generated_at"] or 0)
             if not force and self.state["text"] and age < COMMENTARY_INTERVAL:
-                return
+                return False
             self.state["busy"] = True
         threading.Thread(target=self._generate, daemon=True).start()
+        return True
+
+    def try_forced_refresh(self):
+        """Force a generation unless one ran within FORCE_REFRESH_INTERVAL seconds."""
+        with self.lock:
+            now = monotonic()
+            last = self.last_forced
+            if last is not None and now - last < FORCE_REFRESH_INTERVAL:
+                return False
+            self.last_forced = now
+        self.maybe_refresh(force=True)
+        return True
 
     def _generate(self):
         endpoint = summary_endpoint()
@@ -359,7 +403,7 @@ class Commentator:
             body = {
                 "model": model,
                 "messages": [
-                    {"role": "system", "content": PROMPT},
+                    {"role": "system", "content": build_prompt(self.count)},
                     {"role": "user", "content": _digest(self.count)},
                 ],
                 "max_tokens": COMMENTARY_MAX_TOKENS,
@@ -370,7 +414,7 @@ class Commentator:
             req = urllib.request.Request(
                 url, data=json.dumps(body).encode("utf-8"), headers=headers
             )
-            with urllib.request.urlopen(req, timeout=240) as response:
+            with open_model_request(req, 240) as response:
                 data = json.loads(response.read().decode("utf-8"))
             text = (data["choices"][0]["message"].get("content") or "").strip()
             if not text:
@@ -610,7 +654,7 @@ async function renderCommentary(){
     + '<div class="commentary" id="cbody"><span class="muted">...</span></div>';
   document.getElementById("regen").onclick = async (e) => {
     e.target.disabled = true; e.target.textContent = "thinking...";
-    await fetch("/api/commentary?force=1", {cache:"no-store"});
+    await fetch("/api/commentary/refresh", {method:"POST", cache:"no-store"});
     setTimeout(() => { if(active==="c") renderCommentary(); }, 2000);
   };
   try{
@@ -682,7 +726,44 @@ class Handler(BaseHTTPRequestHandler):
     hosts = 1
     commentator = None
 
+    def _allowed_origins(self):
+        port = self.server.server_address[1]
+        return {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+
+    def _check_host(self):
+        """Refuse a request whose Host is not this loopback server; True when accepted."""
+        port = self.server.server_address[1]
+        host = self.headers.get("Host")
+        if host not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            return self._reject(421, "host", host)
+        if self.headers.get("Origin") == "null":
+            return self._reject(403, "origin", "null")
+        return True
+
+    def _reject(self, status, what, value):
+        print(f"overview: rejected request, {what} {value!r}", file=sys.stderr, flush=True)
+        self._send(status, "text/plain", b"misdirected request" if status == 421 else b"forbidden")
+        return False
+
+    def do_POST(self):
+        if not self._check_host():
+            return
+        route = urllib.parse.urlparse(self.path).path
+        if route != "/api/commentary/refresh":
+            self._send(404, "text/plain", b"not found")
+            return
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in self._allowed_origins():
+            self._reject(403, "origin", origin)
+            return
+        if not self.commentator.try_forced_refresh():
+            self._send(429, "text/plain", b"refresh limited to one per minute")
+            return
+        self._json(self.commentator.snapshot())
+
     def do_GET(self):
+        if not self._check_host():
+            return
         parsed = urllib.parse.urlparse(self.path)
         route, query = parsed.path, urllib.parse.parse_qs(parsed.query)
         if route == "/":
@@ -696,7 +777,6 @@ class Handler(BaseHTTPRequestHandler):
                 n = 1
             self._json(fetch_transcript(min(max(1, n), self.hosts)))
         elif route == "/api/commentary":
-            self.commentator.maybe_refresh(force=bool(query.get("force")))
             self._json(self.commentator.snapshot())
         elif route == "/favicon.ico":
             self._send(204, "image/x-icon", b"")
@@ -719,6 +799,13 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def _refresh_loop(commentator):
+    """Keep the cached commentary current; GET requests only ever read it."""
+    while True:
+        commentator.maybe_refresh()
+        time.sleep(COMMENTARY_INTERVAL / 6)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="One page showing every Aurora host.")
     parser.add_argument(
@@ -734,7 +821,7 @@ def main(argv=None):
     print(f"aurora overview: {Handler.hosts} host(s)")
     print(f"  commentator: {endpoint[2] if endpoint else 'not configured'}")
     print(f"  http://127.0.0.1:{args.port}/")
-    Handler.commentator.maybe_refresh()
+    threading.Thread(target=_refresh_loop, args=(Handler.commentator,), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
