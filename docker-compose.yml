@@ -2,7 +2,7 @@ services:
   recorder:
     image: aurora-harness
     build: .
-    entrypoint: ["python", "/opt/agent/proxy.py"]
+    entrypoint: ["python", "/usr/local/lib/aurora/proxy.py"]
     environment:
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-}
@@ -321,9 +321,9 @@ services:
     restart: unless-stopped
 
   cloudflared:
-    # Set CLOUDFLARED_IMAGE to a digest-pinned reference in .env; the default
-    # tag moves with every upstream release.
-    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
+    # The default is pinned to a digest (pulled 2026-10-03); set
+    # CLOUDFLARED_IMAGE in .env to run another reference.
+    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared@sha256:072c067d25ccbe61d46e18f0d0723255f2bb5304f7317caa95b27031520ff92c}
     profiles: ["stream"]
     command: tunnel --no-autoupdate run --token ${TUNNEL_TOKEN:-}
     networks: [stream]

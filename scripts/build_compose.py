@@ -71,7 +71,7 @@ def port_var(n: int, name: str, default: int) -> str:
 def _recorder(n: int) -> str:
     return f"""  recorder_{n}:
     image: aurora-harness
-    entrypoint: ["python", "/opt/agent/proxy.py"]
+    entrypoint: ["python", "/usr/local/lib/aurora/proxy.py"]
     environment:
       OPENROUTER_API_KEY: {fallback(n, "OPENROUTER_API_KEY")}
       LLM_BASE_URL: ${{LLM_BASE_URL:-}}

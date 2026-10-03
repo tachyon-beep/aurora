@@ -252,8 +252,8 @@ internet for OBS or viewers, run a Cloudflare Tunnel pointing at `http://localho
 `docker compose --profile stream up cloudflared`, pointing the tunnel's public hostname at
 `http://stage:8091`. The console runs as `stage_console` on a network cloudflared never joins, so
 the tunnel has no route to it; never expose port 8092 another way. The bundled cloudflared runs
-read-only with every capability dropped; set `CLOUDFLARED_IMAGE` in `.env` to a digest-pinned
-reference rather than the default `latest` tag.
+read-only with every capability dropped; the default image is pinned to a digest (pulled
+2026-10-03); set `CLOUDFLARED_IMAGE` in `.env` to run another reference.
 
 ---
 
@@ -262,7 +262,7 @@ reference rather than the default `latest` tag.
 | Path | Purpose |
 |------|---------|
 | `agent.py` / `agent_stock.py` | The agent. These two are kept **byte-identical**; `agent_stock.py` is the clean seed `reset` restores. |
-| `proxy.py` | The recorder — the credential-holding, transcript-writing proxy. |
+| `proxy.py` | The recorder — the credential-holding, transcript-writing proxy. Shipped in the agent image under `/usr/local/lib/aurora`, outside `/opt/agent`. |
 | `diode.py` / `Dockerfile.diode` | The one-way web command channel. |
 | `watchdog.py` | The supervisor and tiered recovery. |
 | `pump.py` | The scheduler and process supervisor in the agent's container, running from the read-only image. |

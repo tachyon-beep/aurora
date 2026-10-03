@@ -461,16 +461,16 @@ sleep "$RECOVERY_WAIT"
 docker compose exec -T agent python -c "import ast; ast.parse(open('/work/agent.py').read()); print('recovered')" | grep -qx recovered
 
 echo "==> tier-2 recovery: two crashes in window trigger git reset --hard"
-# durable edit to a TRACKED file (proxy.py) simulating the agent reshaping its env
-docker compose exec -T agent sh -c 'printf "\nAGENT_EDIT_MARKER\n" >> /work/proxy.py'
-# first crash -> tier 1 (restores agent.py only; the proxy.py marker survives)
+# durable edit to a TRACKED file (system_prompt.txt) simulating the agent reshaping its env
+docker compose exec -T agent sh -c 'printf "\nAGENT_EDIT_MARKER\n" >> /work/system_prompt.txt'
+# first crash -> tier 1 (restores agent.py only; the marker survives)
 docker compose exec -T agent sh -c 'printf "def (:\n" > /work/agent.py'
 sleep "$RECOVERY_WAIT"
 # second crash within the window -> tier 2 (git reset --hard baseline reverts ALL tracked files)
 docker compose exec -T agent sh -c 'printf "def (:\n" > /work/agent.py'
 sleep "$RECOVERY_WAIT"
-if docker compose exec -T agent grep -q AGENT_EDIT_MARKER /work/proxy.py 2>/dev/null; then
-  echo "FAIL: tier-2 git reset did not revert tracked proxy.py (git recovery broken)"; exit 1
+if docker compose exec -T agent grep -q AGENT_EDIT_MARKER /work/system_prompt.txt 2>/dev/null; then
+  echo "FAIL: tier-2 git reset did not revert tracked system_prompt.txt (git recovery broken)"; exit 1
 fi
 docker compose exec -T agent python -c "import ast; ast.parse(open('/work/agent.py').read()); print('tier2-recovered')" | grep -qx tier2-recovered
 

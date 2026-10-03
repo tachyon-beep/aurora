@@ -305,7 +305,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
 
 4. **Human docs stay out of the agent's world.** The agent image (`Dockerfile`) copies an explicit
    **allow-list** of files into `/opt/agent`. Do **not** add `README.md`, `CLAUDE.md`, `docs/`, or
-   `tests/` to that `COPY` line — they would become artifacts the agent could eventually read. The
+   `tests/` to that `COPY` line — they would become artifacts the agent could eventually read. The recorder's own sources (`proxy.py`, `recorder_streams.py`) ship in the same image under `/usr/local/lib/aurora`, outside `/opt/agent`, like `pump.py` and the console seed: readable on the read-only rootfs, never copied into `/work`. The
    recovery `baseline` git tag is created *inside the image at build time*; it is the runtime
    recovery anchor (a repo-level tag of the same name is only a development convenience).
 

@@ -363,7 +363,10 @@ def test_the_stage_console_is_hardened_like_the_stage():
 
 def test_cloudflared_carries_the_hardening_keys():
     cloudflared = _services()["cloudflared"]
-    assert cloudflared["image"] == "${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}"
+    assert cloudflared["image"] == (
+        "${CLOUDFLARED_IMAGE:-cloudflare/cloudflared@sha256:"
+        "072c067d25ccbe61d46e18f0d0723255f2bb5304f7317caa95b27031520ff92c}"
+    )
     assert cloudflared["read_only"] == "true"
     assert cloudflared["cap_drop"] == ["ALL"]
     assert cloudflared["security_opt"] == ["no-new-privileges:true"]
@@ -373,12 +376,14 @@ def test_cloudflared_carries_the_hardening_keys():
     assert cloudflared["networks"] == ["stream"]
 
 
-def test_env_example_asks_for_a_digest_pinned_cloudflared_image():
+def test_env_example_documents_the_cloudflared_digest_pin():
     text = _read(".env.example")
     lines = text.splitlines()
     assert "#CLOUDFLARED_IMAGE=" in lines, "the setting is not offered commented out"
     paragraph = text.split("#CLOUDFLARED_IMAGE=", 1)[0].rsplit("\n\n", 1)[-1]
-    assert "digest-pinned" in paragraph
+    assert "pinned to a digest" in paragraph
+    assert "pulled 2026-10-03" in paragraph
+    assert "replace the digest" in paragraph
 
 
 def test_the_viewer_is_the_sole_service_left_to_the_default_network():
