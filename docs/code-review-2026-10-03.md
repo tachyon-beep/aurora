@@ -788,11 +788,11 @@ If it is not, those issues should be reopened. Three issues do not match the cod
 | Q4 | 401 and 403 handling | 401 pauses like 402 (transient, exit 44); 403 unchanged (Task 3). |
 | Q5 | blog publication | A stage-side `STAGE_PUBLISH_BLOG` switch, default on (Task 4). |
 | Q6 | invariant 2 | Restated as "true, complete, unassigned", with the voiced surfaces enumerated (prompts, `.weft`, `blind_eternities.txt`); there is no generic falsified-claim test, but the garden figures are derived instead (Task 6). |
-| Q7 | the polls spec | To be revised now (the draft is a separate document for operator review). |
+| Q7 | the polls spec | To be revised now (the draft is a separate document for operator review, `docs/superpowers/specs/2026-10-03-audience-presence-and-polls-revision.md`). |
 | cloudflared | image pin | Pinned to `cloudflare/cloudflared@sha256:072c067d25ccbe61d46e18f0d0723255f2bb5304f7317caa95b27031520ff92c` (pulled 2026-10-03; image created 2026-09-24; runs as uid 65532) (Task 2). |
 | garden figures | derivation | The cpu, memory, process and working-tree figures are derived from compose and the generator (Task 6). |
 | docstrings | `compact` and `done` | The `compact` docstring is fixed; `done` stays as it is (Task 3). |
 | `reasoning_effort: minimal` | chassis levels | Added to the chassis levels (Task 3). |
-| D1 | agent history page | Plan now, build after a deploy window; transcripts are kept forever and bounded by quota only (the plan is a separate document). |
+| D1 | volume quotas | Plan now, build after a deploy window; transcripts are kept forever and bounded by quota only (the plan is a separate document, `docs/superpowers/plans/2026-10-03-volume-quotas-and-uid.md`). |
 | R17 | further-host resources | Further hosts get a 4g working tree and the agent `mem_limit` gains 4g per further host; recorders warn when a further host's core key is the shared global (Task 5). |
 | follow-ups | tracker | `aurora-5bf0b06904` (`/diode/output` as a file) and `aurora-b1b9d5d218` (watchdog git return codes) filed; `aurora-6e074f0210` closed as an accepted residual. |

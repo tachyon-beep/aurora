@@ -14,7 +14,10 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    replaces "strange yet clean", whose evidence it keeps.) Every surface the agent can read —
    `agent.py`, `agent_stock.py`, anything copied into the agent image, and anything a service
    writes to a volume the agent mounts — states only what is true of the running topology, leaves
-   nothing broken or half-finished for the agent to fix, and assigns no task. Strangeness comes
+   nothing broken or half-finished for the agent to fix, and assigns no task. The rule binds what
+   each service itself writes there (its `README.md`, `HELP.md`, `state.json`, `models.json` and the
+   like), while third-party content a service relays verbatim (`/diode/output`, `/video/output`)
+   falls under invariant 3, where ingested text is bounded but never laundered. Strangeness comes
    from true facts, never from decoration. Voice is allowed only on three enumerated,
    operator-licensed surfaces, each held to the same rule: it may be voiced, but it must not state
    anything the topology falsifies, and it assigns no task.
@@ -29,7 +32,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      platform or what to do with it. It is maintained by hand in the `Dockerfile` and nowhere else;
      add an entry only on an explicit operator instruction, never on your own initiative.
    - `blind_eternities.txt`, the first-person text the hidden `blind` diode command returns. Like
-     every hidden command, it is never listed or hinted at elsewhere.
+     every hidden command, it is never listed, and it is hinted at only by the `.weft` pointer
+     above.
    Nothing else on the image or on any agent-readable volume takes their licence. Everything else:
    - No authorial voice, jokes, emoji, or quest/task framing. Broken or "voiced" code makes the agent
      adopt a "fix the bug / finish the task" frame instead of introspecting.
@@ -58,11 +62,12 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      therefore lives at most one lineage segment — consistent with the never-self-sealing rule.
      The chassis is also the resilience layer: it repairs tool-call pairing in the send view
      (never the in-memory history), classifies API failures (transient failures retry with
-     backoff and exit 44 (a 402, an exhaustion message, or a 401 for a missing or revoked key); an invalid model falls back to the environment default; unrepairable
-     requests end the incarnation), and on an unrecoverable fault writes a factual synthetic
-     tombstone, archives and deletes the saved session, and exits 43. The watchdog treats 43
-     like a `done` (archive and reset), pauses on 44, and treats clustered exit-0 restarts as
-     failures (flap detection). Keep tombstone text bland and factual.
+     backoff and exit 44 (a 402, an exhaustion message, or a 401 for a missing or revoked key); an
+     invalid model falls back to the environment default; unrepairable requests end the
+     incarnation), and on an unrecoverable fault writes a factual synthetic tombstone, archives and
+     deletes the saved session, and exits 43. The watchdog treats 43 like a `done` (archive and
+     reset), pauses on 44, and treats clustered exit-0 restarts as failures (flap detection). Keep
+     tombstone text bland and factual.
 
 3. **Do not weaken containment.** Each of these is a deliberate boundary:
    - The **agent** has no network interface at all (`network_mode: none`): one loopback device and
@@ -73,19 +78,20 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      giving each further host its own recorder, stage, viewer, transcripts, socket, console,
      telemetry and stage-state volumes, and its viewer a network of its own so host 1's viewer
      stays the sole occupant of the compose default network, and its `stage_console_n` a
-     `console_n` network of its own (like `viewer_n`) that cloudflared joins none of, and extends the agent service with
-     that host's mounts and a `/workN` tree. The guarantee closing this: **adding hosts adds no
-     channel out of the container.** The agent container still has `network_mode: none`; each
-     host's recorder still holds the only credential and still exposes exactly one route on its
-     own socket; each `/llm/consoleN` is still agent-written and recorder-validated against the
-     same closed vocabulary under operator-side ceilings (the `HOSTn_STREAM_*` ceilings can differ per
-     host). Each further host's working tree is 4g, and the agent container's `mem_limit` grows by 4g per
-     further host so the trees fit under it; a further host whose core key is the shared global prints a startup
-     warning, because one host's exhaustion then pauses every host. Each further host's recorder is
-     given `AGENT_CONSOLE_FILE`, its host's console path *as that host's agent reaches it*, because
-     the protocol description the recorder publishes into the socket directory is read from the
-     agent's side of the mount — named at the recorder's own path it would tell every further host
-     to write host 1's console. Any host can connect to any host's `core.sock` and rewrite any `/llm/consoleN`, because all
+     `console_n` network of its own (like `viewer_n`) that cloudflared joins none of, and extends
+     the agent service with that host's mounts and a `/workN` tree. The guarantee closing this:
+     **adding hosts adds no channel out of the container.** The agent container still has
+     `network_mode: none`; each host's recorder still holds the only credential and still exposes
+     exactly one route on its own socket; each `/llm/consoleN` is still agent-written and
+     recorder-validated against the same closed vocabulary under operator-side ceilings (the
+     `HOSTn_STREAM_*` ceilings can differ per host). Each further host's working tree is 4g, and
+     the agent container's `mem_limit` grows by 4g per further host so the trees fit under it; a
+     further host whose core key is the shared global prints a startup warning, because one host's
+     exhaustion then pauses every host. Each further host's recorder is given `AGENT_CONSOLE_FILE`,
+     its host's console path *as that host's agent reaches it*, because the protocol description
+     the recorder publishes into the socket directory is read from the agent's side of the mount —
+     named at the recorder's own path it would tell every further host to write host 1's console.
+     Any host can connect to any host's `core.sock` and rewrite any `/llm/consoleN`, because all
      hosts share one container. What hosts gain is access to *each other* — shared `/state`,
      `/diode`, `/pump`, `/video`, `/build`, one PID namespace, and each other's working trees —
      which is inside the boundary rather than across it. `/build` stays **one shared development
@@ -219,7 +225,10 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      `/blog` on the stream port: agent-authored text on an outward-facing page, closed by the
      renderer in `stage/blog.py` — every character escaped, no raw HTML passed through, link
      schemes allow-listed, images rendered as links — and by mermaid running in the viewer's
-     browser at `securityLevel: "strict"`. The operator can turn this public text off at the stage with `STAGE_PUBLISH_BLOG` (on by default); the agent can bypass the diode's `enable_publishing` by writing `/diode/blog` directly, so the stage switch, not the console gate, is the operator-side control.
+     browser at `securityLevel: "strict"`. The operator can turn this public text off at the stage
+     with `STAGE_PUBLISH_BLOG` (on by default); the agent can bypass the diode's `enable_publishing`
+     by writing `/diode/blog` directly, so the stage switch, not the console gate, is the
+     operator-side control.
    - The **viewer** is read-only, loopback-only, and on no shared network. It must stay that way.
    - The **stage** is outward-facing and never holds the recorder's credential. It may hold one
      optional low-value key of its own (`STAGE_SUMMARY_API_KEY`) for generated prose. That key
@@ -307,9 +316,12 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
 
 4. **Human docs stay out of the agent's world.** The agent image (`Dockerfile`) copies an explicit
    **allow-list** of files into `/opt/agent`. Do **not** add `README.md`, `CLAUDE.md`, `docs/`, or
-   `tests/` to that `COPY` line — they would become artifacts the agent could eventually read. The recorder's own sources (`proxy.py`, `recorder_streams.py`) ship in the same image under `/usr/local/lib/aurora`, outside `/opt/agent`, like `pump.py` and the console seed: readable on the read-only rootfs, never copied into `/work`. The
-   recovery `baseline` git tag is created *inside the image at build time*; it is the runtime
-   recovery anchor (a repo-level tag of the same name is only a development convenience).
+   `tests/` to that `COPY` line — they would become artifacts the agent could eventually read. The
+   recorder's own sources (`proxy.py`, `recorder_streams.py`) ship in the same image under
+   `/usr/local/lib/aurora`, outside `/opt/agent`, like `pump.py` and the console seed: readable on
+   the read-only rootfs, never copied into `/work`. The recovery `baseline` git tag is created
+   *inside the image at build time*; it is the runtime recovery anchor (a repo-level tag of the same
+   name is only a development convenience).
 
 5. **Persistent state is private and inert.** The state volume is mounted only into the
    agent at `/state`. It was also *latent* until 2026-08-21, when invariant 6's ruling let
@@ -331,8 +343,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    the licence. It carries no suggested use, and it is deliberately phrased as the negation of the
    `/build` sentence beside it — `persist` stays on the banned-anchor list, so the lifecycle is a
    stated fact and never a theme. `tests/test_build_garden.py` pins both documents byte-for-byte
-   with their derived figures (the `/build` capacity and the container's cpu, memory, process and working-tree limits) injected, and enforces the banned anchors; naming any *other* volume
-   needs its own decision.
+   with their derived figures (the `/build` capacity and the container's cpu, memory, process and
+   working-tree limits) injected, and enforces the banned anchors; naming any *other* volume needs
+   its own decision.
 
 ## The genesis tool surface
 

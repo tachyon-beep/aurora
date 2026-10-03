@@ -44,6 +44,8 @@ vendor/wheels/
 # Claude worktrees and local captures
 .claude/worktrees/
 *.png
+# Subagent-driven development scratch: briefs, reports and review diffs
+.superpowers/
 
 books/*
 !books/.gitkeep

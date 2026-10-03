@@ -38,7 +38,7 @@ These bind every task.
   
   Deploying them rebuilds the image and recreates the agent container, which ends the running lineage. Deploy at a lineage boundary you choose, in the same window as the 2026-10-03 review fixes if they are not yet deployed.
 - **Stage and compose.** Task 4 changes the stage image. Task 2's cloudflared pin changes compose only.
-- **Sequence.** `sh scripts/prepare_host.sh`, then `docker compose build`, then `docker compose up -d --remove-orphans`. `prepare_host.sh` regenerates the override (Task 5) and the garden (Task 6).
+- **Sequence.** `sh scripts/prepare_host.sh`, then `docker compose build`, then `docker compose up -d --remove-orphans`. `prepare_host.sh` regenerates the override (Task 5) and the garden (Task 6). Building before bringing the stack up is required, not just advisable: the new compose points every recorder at `/usr/local/lib/aurora/proxy.py`, which an image built before this branch does not contain, so `docker compose up` against a stale image fails to start every recorder.
 - **Live lineage.** A running lineage does not see the new prompt until a fresh incarnation reads it from a rebuilt image; see the live-container note in the operator's memory.
 
 ---
