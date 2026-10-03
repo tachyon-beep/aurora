@@ -128,6 +128,15 @@ the agent container, which ends the running lineage. Group A and group B each ca
 change; deploy each at a lineage boundary the operator chooses. Stage (Tasks 5, 11, 12, 14),
 diode (Task 2) and video (Task 4) rebuilds are not lineage events.
 
+Task 13 is a *conditional* harness-image change. `Dockerfile:44` is
+`COPY garden_export/ /garden/`, and `prepare_host.sh` regenerates the garden at every deploy,
+now with the `/build` capacity read from the deployed `volumes/build.img` (or
+`AURORA_BUILD_IMG`). If that figure differs from the one in the current
+`garden_export/runtime.md`, the regenerated garden changes the `aurora-harness` image ID, and
+`docker compose up -d` recreates the agent container. That ends the running lineage, even in
+a group otherwise described here as not a lineage event (group C). The garden render-and-diff
+check below says in advance whether it will.
+
 **Sequence, both directions (apply and roll back).** `sh scripts/prepare_host.sh` (the override
 is gitignored and must be regenerated, or `stage_n` keeps publishing the console port with no
 `stage_console_n` beside it) -> `docker compose build` -> `docker compose up -d --remove-orphans`
@@ -145,13 +154,31 @@ releases 8092 before `stage_console` binds it.
   pair and spends the global key.
 - `grep -E '^HOST[0-9]+_(LLM|STREAM)_BASE_URL=' .env` and confirm each has its
   `HOSTn_*_API_KEY` set (or is deliberately a no-auth server). After Task 7 a host URL without
-  its key sends no key; a 401 is `invalid_request`, which repairs, tombstones and walks the tier
-  ladder on every incarnation. The recorder also warns at startup (Task 7).
+  its key sends no real key (the agent's dummy `Authorization` header still forwards, so a
+  no-auth server sees `Bearer sk-dummy`); a 401 is `invalid_request`, which repairs, tombstones
+  and walks the tier ladder on every incarnation. The recorder warns at startup in both
+  directions: a host URL without its key, and a host key without its URL (Task 7 and the final
+  fix wave).
+- Render the garden's runtime document as `prepare_host.sh` will and diff it against the
+  current export:
+  `.venv/bin/python -c "import sys; sys.path.insert(0, 'scripts'); import build_garden; print(build_garden.render_runtime(), end='')" | diff - garden_export/runtime.md`.
+  Run it from the repository root in the shell that will run `prepare_host.sh`, with the same
+  environment: like that script, `build_capacity_gib` reads `AURORA_BUILD_IMG` and
+  `AURORA_BUILD_SIZE` from the process environment only, never from `.env`, and without them
+  falls back to `volumes/build.img`. Any difference means the deploy regenerates the garden,
+  changes the `aurora-harness` image, and recreates the agent container (Task 13, above).
 - Smoke-test cloudflared under `read_only`, `cap_drop: [ALL]` and `tmpfs /tmp` (Task 11) on a
   scratch project name before the live stack.
 
 **Rollback.** Every task reverts by `git revert`; Tasks 7, 9 and 11 additionally need the
-sequence above to take effect.
+sequence above to take effect. The garden condition applies on rollback too: reverting Task 13
+restores the hard-coded `10 gib` sentence, so if the deployed garden states another figure the
+rollback's `prepare_host.sh` changes the `aurora-harness` image and recreates the agent
+container, ending the lineage. Run the same render-and-diff (against the reverted tree) first.
+
+**Where upstream error bodies go.** Since Task 9 the raw upstream error body goes to the
+recorder's stderr (`docker logs`, capped at 4 KiB per body), not to the transcript or the
+viewer; the agent and the transcript receive only the reduced error object.
 
 **Open before deploying.** Facts the review could not establish from the tree; each is answered
 by the operator, not by a task.

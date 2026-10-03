@@ -21,9 +21,11 @@ services:
       # so a declared cap bounds the response rather than being consumed by
       # reasoning. Empty keeps the default; 0 disables the addition.
       STREAM_REASONING_ALLOWANCE: ${STREAM_REASONING_ALLOWANCE:-}
-      # Comma-separated OpenRouter model identifiers a declared stream may
-      # set, split by modality; the union is the permitted set, published to
-      # the agent as /llm/sock/models.json with a per-entry image_input flag.
+      # Comma-separated model identifiers a declared stream may set, in the
+      # stream upstream's own naming (OpenRouter slugs when OpenRouter is the
+      # stream upstream), split by modality; the union is the permitted set,
+      # published to the agent as /llm/sock/models.json with a per-entry
+      # image_input flag.
       # Both empty permits none: a declaration that names a model is
       # rejected, and requests keep the model they were sent with.
       STREAM_MODEL_ALLOW_TEXT: ${STREAM_MODEL_ALLOW_TEXT:-}

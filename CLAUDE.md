@@ -247,8 +247,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      closed-vocabulary `status.json`, and the short-lived temporaries each is atomically renamed
      from are the only contents, and all are agent-readable surfaces that stay within invariant 2.
      The sense service shares a network with no other service (`sense_egress` is its alone), so
-     the viewer remains the sole occupant of the compose default network. It hands its resolved manifest to `ffmpeg` under the same
-     protocol allow-list, without host validation, because its feed ids are operator-set.
+     the viewer remains the sole occupant of the compose default network. It hands its resolved manifest to `ffmpeg` under the
+     protocol allow-list the video service also uses, without host validation, because its feed ids are operator-set.
    - The **video service** (`video.py`) answers a closed command vocabulary the agent writes
      to the shared `/video` volume. The agent supplies an **11-character video id** or a
      length- and charset-bounded search query, **never a URL**: no agent-authored string
@@ -321,7 +321,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    the licence. It carries no suggested use, and it is deliberately phrased as the negation of the
    `/build` sentence beside it — `persist` stays on the banned-anchor list, so the lifecycle is a
    stated fact and never a theme. `tests/test_build_garden.py` pins both documents byte-for-byte
-   and enforces the banned anchors; naming any *other* volume needs its own decision.
+   with the `/build` figure injected, and enforces the banned anchors; naming any *other* volume
+   needs its own decision.
 
 ## The genesis tool surface
 
