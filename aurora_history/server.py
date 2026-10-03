@@ -22,7 +22,7 @@ from pathlib import Path
 from aurora_history import views
 from aurora_history.indexer import Indexer
 from aurora_history.store import Store
-from aurora_history.views_common import WORKER_ENABLED, int_param
+from aurora_history.views_common import WORKER_ENABLED
 from aurora_history.worker import Worker
 
 BIND = "127.0.0.1"
@@ -65,6 +65,7 @@ STEPS = ("tombstones", "archives", "live")
 DETAIL_CHARS = 300
 _URL = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
 _QUERY = re.compile(r"[A-Za-z0-9._~%&=+:-]*")
+_HOST_NUMBER = re.compile(r"-?[0-9]{1,12}")
 
 
 @dataclass
@@ -134,8 +135,15 @@ def run_cycle(runtime: HostRuntime, ok_status: str = "ok") -> None:
 
 
 def _poll(runtime: HostRuntime, poll_seconds: float, stop: threading.Event, ok: str) -> None:
+    """Poll until stopped; no failure in one poll, reporting it included, ends the thread."""
     while not stop.is_set():
-        run_cycle(runtime, ok)
+        try:
+            run_cycle(runtime, ok)
+        except Exception as exc:
+            try:
+                _log(f"host {runtime.n}: poll: {_clean(type(exc).__name__)}")
+            except Exception:
+                pass
         stop.wait(poll_seconds)
 
 
@@ -166,6 +174,15 @@ def start_background(
 
 
 # HTTP.
+
+
+def _host_number(raw: str | None) -> int:
+    """The host a request names; any whole number is a host, configured or not."""
+    if raw is None or raw == "":
+        raise views.BadRequest("host is required")
+    if not _HOST_NUMBER.fullmatch(raw):
+        raise views.BadRequest("host must be a whole number")
+    return int(raw)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -288,7 +305,7 @@ class _Handler(BaseHTTPRequestHandler):
     def _api(self, route: str, query: str):
         try:
             params = self._params(query)
-            n = int_param(params, "host", minimum=1, required=True)
+            n = _host_number(params.get("host"))
         except views.BadRequest as exc:
             self._json(400, {"error": "bad_request", "detail": str(exc)})
             return
@@ -300,7 +317,7 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             conn.execute("BEGIN")
             if route == DOWNLOAD:
-                text = views.download_field(runtime, conn, params.get("key"), params.get("field"))
+                data = views.download_field(runtime, conn, params.get("key"), params.get("field"))
             else:
                 body = {"host": n} | VIEWS[route](runtime, conn, params)
         except views.BadRequest as exc:
@@ -322,7 +339,7 @@ class _Handler(BaseHTTPRequestHandler):
             name = f"{params['key'][:16]}-{params['field'].replace(':', '-')}.txt"
             self._send(
                 200,
-                text.encode("utf-8", errors="replace"),
+                data,
                 "text/plain; charset=utf-8",
                 {
                     "Cache-Control": "no-store",

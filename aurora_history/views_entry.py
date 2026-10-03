@@ -15,7 +15,6 @@ from aurora_history.indexer import _arguments, _source_argument
 from aurora_history.records import bounded, message_text, page, parse_line, split_key
 from aurora_history.views_common import (
     ERROR_CHARS,
-    FIELD_PAGE_CHARS,
     BadRequest,
     NotFound,
     Snapshot,
@@ -34,6 +33,9 @@ from aurora_history.views_common import (
 )
 
 ARG_LINES, ARG_CHARS = 12, 1_200
+ARG_VALUE_CHARS = 60
+ARG_SUMMARY_CHARS = 200
+INPUT_TEXT_CHARS = 2_000
 RESULT_LINES, RESULT_CHARS = 8, 800
 FIELD = re.compile(r"(reasoning|output|request|raw)|(args|result|input):([0-9]{1,6})")
 
@@ -119,9 +121,9 @@ def _input(snap: Snapshot, row, place, obs: dict | None) -> dict | None:
                 "status": message.get("status"),
                 "name": message.get("name"),
                 "tool_call_id": message.get("tool_call_id"),
-                "text": text[:FIELD_PAGE_CHARS],
+                "text": text[:INPUT_TEXT_CHARS],
                 "chars": len(text),
-                "first_text": None if earlier is None else earlier[:FIELD_PAGE_CHARS],
+                "first_text": None if earlier is None else earlier[:INPUT_TEXT_CHARS],
             }
         )
     return {
@@ -175,10 +177,28 @@ def _shown(text: str | None, lines: int, chars: int) -> dict | None:
     return None if text is None else bounded(text, lines, chars)
 
 
-def _display_arguments(arguments: str) -> str:
-    """Object arguments one key per line; anything else exactly as recorded."""
-    args = _arguments(arguments)
-    return arguments if args is None else json.dumps(args, indent=2, ensure_ascii=False)
+def _value(value) -> str:
+    text = " ".join(value.split()) if isinstance(value, str) else json.dumps(value)
+    return clip(text, ARG_VALUE_CHARS)
+
+
+def _preview_arguments(call) -> dict:
+    """The head of a call's arguments: the recorded text, or for a whole-source write
+    the source's own lines, under one line naming the call's other arguments.
+
+    Lines shown and total count the recorded text's lines, or the source's; chars is
+    always the recorded text's length, which is what the args field pages over.
+    """
+    recorded = call["arguments"]
+    args = _arguments(recorded) if call["edit_kind"] == "source" else None
+    name = _source_argument(args) if args is not None else None
+    if name is None:
+        return bounded(recorded, ARG_LINES, ARG_CHARS) | {"chars": len(recorded)}
+    shown = bounded(args[name], ARG_LINES, ARG_CHARS)
+    others = ", ".join(f"{key}: {_value(value)}" for key, value in args.items() if key != name)
+    if others:
+        shown["text"] = f"{clip(others, ARG_SUMMARY_CHARS)}\n{shown['text']}"
+    return shown | {"chars": len(recorded)}
 
 
 def preview_view(ctx, conn, params: dict) -> dict:
@@ -204,8 +224,7 @@ def preview_view(ctx, conn, params: dict) -> dict:
     return {
         "revision": snap.rev,
         "name": call["name"],
-        "args": bounded(_display_arguments(call["arguments"]), ARG_LINES, ARG_CHARS)
-        | {"chars": len(call["arguments"])},
+        "args": _preview_arguments(call),
         "edit": None if edit is None else edit | {"against": _against(snap, call)},
         "result": {
             "state": result["state"],
@@ -275,13 +294,20 @@ def field_view(ctx, conn, params: dict) -> dict:
     return {"revision": snap.rev, "field": params["field"], **page(text, number)}
 
 
-def download_field(ctx, conn, key, field) -> str:
-    """A field's whole text at the newest revision, for a deliberate download."""
+def download_field(ctx, conn, key, field) -> bytes:
+    """A field's whole content at the newest revision, for a deliberate download.
+
+    The raw line is its recorded bytes exactly, so a download hashes to its key even
+    when the line is not valid UTF-8; every other field is its text in UTF-8.
+    """
     try:
         split_key(key)
     except ValueError:
         raise BadRequest("key must be an entry key") from None
-    return field_text(ctx, conn, Snapshot.load(ctx, conn, {}), key, field)
+    snap = Snapshot.load(ctx, conn, {})
+    if field == "raw":
+        return raw_line(ctx, conn, snap.entry(key)["seq"])
+    return field_text(ctx, conn, snap, key, field).encode("utf-8", errors="replace")
 
 
 def compare_view(ctx, conn, params: dict) -> dict:

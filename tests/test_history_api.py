@@ -12,11 +12,12 @@ from contextlib import closing, contextmanager
 import pytest
 
 from aurora_history import config
-from aurora_history.fixtures import NOTES, build_fixture
+from aurora_history import server as history_server
+from aurora_history.fixtures import ARCHIVE_NAME, NOTES, build_fixture
 from aurora_history.indexer import Indexer
 from aurora_history.records import FIELD_PAGE_CHARS
 from aurora_history.server import HostRuntime, host_status, make_server, start_background
-from aurora_history.sources import ConsoleSource, DirectorySource
+from aurora_history.sources import ConsoleSource, DirectorySource, SourceUnavailable
 from aurora_history.store import Store
 from aurora_history.summaries import DemoWriter, HttpWriter
 from aurora_history.worker import Worker
@@ -128,12 +129,18 @@ def _stamp(epoch: float) -> str:
 
 
 def _loop_line(
-    epoch: float, n: int, reasoning: str = "", calls=(), messages=None, tools=("read_file",)
+    epoch: float,
+    n: int,
+    reasoning: str = "",
+    calls=(),
+    messages=None,
+    tools=("read_file",),
+    ids=None,
 ) -> bytes:
     """A loop turn timed after the fixture's last entry, so it lands in the open life."""
     tool_calls = [
         {
-            "id": f"call_extra_{n}_{pos}",
+            "id": ids[pos - 1] if ids else f"call_extra_{n}_{pos}",
             "type": "function",
             "function": {"name": name, "arguments": json.dumps(args)},
         }
@@ -678,18 +685,21 @@ def test_preview_bounds_arguments_and_result(site):
 
     preview = get(server, query("/api/preview", host=1, key=host.key(4), call=1))
 
-    assert preview["name"] == "write_file"
-    assert preview["args"]["lines_total"] == 6 and preview["args"]["lines_shown"] == 6
-    assert preview["args"]["chars"] == len(
-        json.dumps(
-            {
-                "mode": "replace",
-                "line_number": 425,
-                "text": "def count_words(text: str) -> str:",
-                "indent_spaces": 0,
-            }
-        )
+    recorded = json.dumps(
+        {
+            "mode": "replace",
+            "line_number": 425,
+            "text": "def count_words(text: str) -> str:",
+            "indent_spaces": 0,
+        }
     )
+    assert preview["name"] == "write_file"
+    assert preview["args"] == {
+        "text": recorded,
+        "lines_shown": 1,
+        "lines_total": 1,
+        "chars": len(recorded),
+    }
     assert preview["edit"] == {"kind": "line", "added": 1, "removed": 1, "against": None}
     assert preview["result"]["state"] == "paired" and preview["result"]["turn"] == 5
     assert preview["result"]["text"].startswith("Changed line 425:")
@@ -726,8 +736,24 @@ def test_large_arguments_preview_is_bounded(tmp_path):
     host.index()
     with serving({1: host.runtime()}) as server:
         preview = get(server, query("/api/preview", host=1, key=_sha(second), call=1))
-        assert preview["args"]["lines_shown"] <= 12
-        assert len(preview["args"]["text"]) <= 1200
+        lines = preview["args"]["text"].split("\n")
+        assert lines[0] == "path: agent.py"
+        assert lines[1:] == [
+            "line 0",
+            "line 1",
+            "line 2",
+            "line 3",
+            "line 4",
+            "line 5",
+            "line 6",
+            "line seven",
+            "line 8",
+            "line 9",
+            "line 10",
+            "line 11",
+        ]
+        assert preview["args"]["lines_shown"] == 12 and preview["args"]["lines_total"] == 401
+        assert preview["args"]["chars"] == len(json.dumps({"path": "agent.py", "content": changed}))
         assert preview["edit"]["kind"] == "source"
         assert (preview["edit"]["added"], preview["edit"]["removed"]) == (2, 1)
         assert preview["edit"]["against"] == {"key": _sha(first), "life_ordinal": 5, "turn": 4}
@@ -826,6 +852,12 @@ def test_http_errors_methods_and_static_allow_list(site):
 
     assert get(server, query("/api/lives", host=7), 404) == {"error": "host_unavailable"}
     assert get(server, query("/api/lives", host="x"), 400)["error"] == "bad_request"
+    for number in (0, -1, 2, 99):
+        assert get(server, query("/api/lives", host=number), 404) == {"error": "host_unavailable"}
+        download = query("/api/download", host=number, key="0" * 64, field="raw")
+        assert request(server, download)[0] == 404
+    get(server, query("/api/lives", host=""), 400)
+    get(server, query("/api/lives", host="1.5"), 400)
     get(server, "/api/lives", 400)
     get(server, query("/api/stream", host=1, after="1.x.3"), 400)
     get(server, query("/api/stream", host=1, limit=0), 400)
@@ -1061,3 +1093,256 @@ def test_stream_epochs_are_parsed_times(site):
     turn = _turn(items, 1, 1)
     assert turn["epoch"] == parse_epoch("2026-09-28T12:00:00Z")
     assert turn["timestamp"] == "2026-09-28T12:00:00Z"
+
+
+# Fix round 1: revision-bounded ambiguity, exact raw bytes, ruling paths.
+
+SYSTEM = {"role": "system", "content": "s"}
+USER = {"role": "user", "content": "u"}
+
+
+def _asked(call_id: str, name: str = "list_dir", args: dict | None = None) -> dict:
+    """The assistant message that made a call, as a later window carries it."""
+    function = {"name": name, "arguments": json.dumps(args or {"path": "."})}
+    return {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{"id": call_id, "type": "function", "function": function}],
+    }
+
+
+def _answer(call_id: str, text: str) -> dict:
+    return {"role": "tool", "tool_call_id": call_id, "content": text}
+
+
+def test_ambiguous_result_is_bounded_by_revision(tmp_path):
+    host = Host(tmp_path)
+    host.index()
+    epoch = host.fixture.base_epoch + 7200
+    first, second = (
+        _loop_line(
+            epoch + 20 * n,
+            n,
+            calls=[("list_dir", {"path": "."})],
+            messages=[SYSTEM, USER],
+            tools=("list_dir",),
+            ids=["call_shared"],
+        )
+        for n in (1, 2)
+    )
+    answered = _loop_line(
+        epoch + 40,
+        3,
+        messages=[SYSTEM, USER, _asked("call_shared"), _answer("call_shared", "agent.py")],
+        tools=("list_dir",),
+    )
+    host.append(first, second)
+    before = host.index()
+    host.append(answered)
+    with closing(host.store.connect()) as conn:
+        host.indexer._live(conn)
+        states = conn.execute(
+            "SELECT result_state, result_seq FROM calls WHERE call_id = 'call_shared'"
+        ).fetchall()
+    assert [tuple(row) for row in states] == [("ambiguous", None), ("ambiguous", None)]
+
+    with serving({1: host.runtime()}) as server:
+        for key in (_sha(first), _sha(second)):
+            details = get(server, query("/api/entry", host=1, key=key))
+            assert details["revision"] == before
+            assert details["actions"][0]["result"]["state"] == "none"
+        after = host.index()
+        assert after == before + 1
+        for key in (_sha(first), _sha(second)):
+            now = get(server, query("/api/entry", host=1, key=key))
+            assert now["actions"][0]["result"]["state"] == "ambiguous"
+            old = get(server, query("/api/entry", host=1, key=key, rev=before))
+            assert old["actions"][0]["result"]["state"] == "none"
+            preview = get(server, query("/api/preview", host=1, key=key, call=1, rev=before))
+            assert preview["result"]["state"] == "none"
+
+
+def test_raw_download_is_the_recorded_bytes(tmp_path):
+    host = Host(tmp_path)
+    host.index()
+    line = _loop_line(host.fixture.base_epoch + 7200, 1, reasoning="bad BYTES here")
+    line = line.replace(b"BYTES", b"\xff\xfe\xc3")
+    host.append(line)
+    host.index()
+    key = _sha(line)
+    with serving({1: host.runtime()}) as server:
+        status, headers, body = request(
+            server, query("/api/download", host=1, key=key, field="raw")
+        )
+        assert status == 200 and body == line and _sha(body) == key
+        assert headers["Content-Disposition"].startswith("attachment;")
+        page = get(server, query("/api/field", host=1, key=key, field="raw"))
+        assert page["text"] == line.decode("utf-8", errors="replace")
+        status, _, body = request(
+            server, query("/api/download", host=1, key=key, field="reasoning")
+        )
+        assert body.decode("utf-8") == "bad ��� here"
+
+
+def test_background_thread_survives_any_failure(tmp_path, monkeypatch):
+    host = Host(tmp_path)
+    runtime = host.runtime()
+    seen = []
+
+    def failing_status(result, ok_status="ok"):
+        seen.append(result)
+        raise RuntimeError("status failed")
+
+    def failing_log(text):
+        raise RuntimeError("log failed")
+
+    monkeypatch.setattr(history_server, "host_status", failing_status)
+    monkeypatch.setattr(history_server, "_log", failing_log)
+    stop = threading.Event()
+    (thread,) = start_background({1: runtime}, 0.01, stop=stop)
+    try:
+        for _ in range(1000):
+            if len(seen) >= 3:
+                break
+            stop.wait(0.01)
+        assert len(seen) >= 3 and thread.is_alive()
+    finally:
+        stop.set()
+        thread.join(timeout=10)
+
+
+def test_record_gone_from_its_segment_reads_unavailable(tmp_path):
+    host = Host(tmp_path)
+    host.index()
+    host.indexer.cache_path(ARCHIVE_NAME).unlink()
+    with serving({1: host.runtime()}) as server:
+        for field in ("raw", "request"):
+            refused = get(server, query("/api/field", host=1, key=host.key(4), field=field), 404)
+            assert refused == {"error": "record_unavailable"}
+        status, _, body = request(
+            server, query("/api/download", host=1, key=host.key(4), field="raw")
+        )
+        assert status == 404 and json.loads(body) == {"error": "record_unavailable"}
+        details = get(server, query("/api/entry", host=1, key=host.key(7)))
+        assert details["input"]["new"] is None and details["input"]["sent"] == 2
+        page = get(server, query("/api/stream", host=1, start=1))
+        assert _turn(page["items"], 2, 1)["input"]["new"] is None
+        assert _turn(page["items"], 1, 1)["input"]["new"] == 2
+
+
+def test_source_that_cannot_be_read_now_answers_503(tmp_path, monkeypatch):
+    host = Host(tmp_path)
+    host.index()
+
+    def refuse(offset, max_bytes):
+        raise SourceUnavailable("unreachable", "console 127.0.0.1:1: Connection refused")
+
+    monkeypatch.setattr(host.indexer.source, "read_live", refuse)
+    live, archived = host.key(26), host.key(4)
+    with serving({1: host.runtime()}) as server:
+        refused = get(server, query("/api/field", host=1, key=live, field="raw"), 503)
+        assert refused == {"error": "source_unavailable"}
+        status, _, _ = request(server, query("/api/download", host=1, key=live, field="raw"))
+        assert status == 503
+        assert get(server, query("/api/entry", host=1, key=live))["input"]["new"] is None
+        assert get(server, query("/api/field", host=1, key=archived, field="raw"))["text"]
+    detached = HostRuntime(1, host.store, None, None, {"status": "no_token", "detail": None})
+    with serving({1: detached}) as server:
+        refused = get(server, query("/api/field", host=1, key=archived, field="raw"), 503)
+        assert refused == {"error": "source_unavailable"}
+        assert get(server, query("/api/field", host=1, key=archived, field="reasoning"))["text"]
+
+
+def test_shown_differently_first_text_is_from_the_first_observing_entry(tmp_path):
+    host = Host(tmp_path)
+    host.index()
+    epoch = host.fixture.base_epoch + 7200
+
+    def asked(n):
+        return _asked(f"call_extra_{n}_1", args={"path": f"d{n}"})
+
+    def answer(n, text):
+        return _answer(f"call_extra_{n}_1", text)
+
+    lines = [
+        _loop_line(epoch, 1, calls=[("list_dir", {"path": "d1"})], messages=[SYSTEM, USER]),
+        _loop_line(
+            epoch + 10,
+            2,
+            calls=[("list_dir", {"path": "d2"})],
+            messages=[SYSTEM, USER, asked(1), answer(1, "full result one")],
+        ),
+        _loop_line(
+            epoch + 20,
+            3,
+            calls=[("list_dir", {"path": "d3"})],
+            messages=[SYSTEM, USER, asked(1), answer(1, "condensed A"), asked(2), answer(2, "r2")],
+        ),
+        _loop_line(
+            epoch + 30,
+            4,
+            messages=[
+                *(SYSTEM, USER, asked(1), answer(1, "condensed B")),
+                *(asked(2), answer(2, "r2"), asked(3), answer(3, "r3")),
+            ],
+        ),
+    ]
+    host.append(*lines)
+    host.index()
+    with closing(host.store.connect()) as conn:
+        stored = conn.execute(
+            "SELECT input FROM entries WHERE key = ?", (_sha(lines[3]),)
+        ).fetchone()[0]
+    (recorded,) = [m for m in json.loads(stored) if m["status"] == "shown_differently"]
+    assert recorded["first_text"] == "condensed A"
+    with serving({1: host.runtime()}) as server:
+        details = get(server, query("/api/entry", host=1, key=_sha(lines[3])))
+        (shown,) = [m for m in details["input"]["messages"] if m["status"] == "shown_differently"]
+        assert shown["text"] == "condensed B" and shown["first_text"] == "full result one"
+
+
+def test_tombstone_note_changed_since_revision_reads_null(tmp_path):
+    host = Host(tmp_path)
+    first = host.index()
+    tombstones = host.fixture.telemetry / "work" / "tombstones"
+    path = sorted(tombstones.iterdir())[0]
+    epoch = path.stat().st_mtime
+    rewritten = "Rewritten later, with a note longer than the one first recorded."
+    path.write_text(rewritten, encoding="utf-8")
+    os.utime(path, (epoch, epoch))
+    second = host.index()
+    assert second == first + 1
+    with serving({1: host.runtime()}) as server:
+
+        def ending(rev):
+            page = get(server, query("/api/stream", host=1, life="first", at="end", rev=rev))
+            (end,) = [item for item in page["items"] if item["cursor"] == page["target"]]
+            return end["tombstone"]
+
+        old = ending(first)
+        assert old["note"] is None and old["text"] is None
+        assert old["digest"] == hashlib.sha256(NOTES[1].encode("utf-8")).hexdigest()
+        new = ending(second)
+        assert new["text"] == rewritten and new["note"] == rewritten
+        assert new["digest"] == hashlib.sha256(rewritten.encode("utf-8")).hexdigest()
+
+
+def test_entry_details_cap_message_text(tmp_path):
+    host = Host(tmp_path)
+    host.index()
+    epoch = host.fixture.base_epoch + 7200
+    long = "word " * 1000
+    asked, answer = _asked("call_extra_1_1"), _answer("call_extra_1_1", long)
+    lines = [
+        _loop_line(epoch, 1, calls=[("list_dir", {"path": "."})], messages=[SYSTEM, USER]),
+        _loop_line(epoch + 10, 2, messages=[SYSTEM, USER, asked, answer]),
+    ]
+    host.append(*lines)
+    host.index()
+    with serving({1: host.runtime()}) as server:
+        details = get(server, query("/api/entry", host=1, key=_sha(lines[1])))
+        (message,) = details["input"]["messages"]
+        assert message["pos"] == 3 and message["chars"] == len(long)
+        assert message["text"] == long[:2000]
+        whole = get(server, query("/api/field", host=1, key=_sha(lines[1]), field="input:3"))
+        assert whole["text"] == long and whole["chars"] == len(long)

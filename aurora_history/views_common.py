@@ -391,16 +391,45 @@ def first_text(snap: Snapshot, row, place, message: dict) -> str | None:
 # Actions.
 
 
+def _answered_within(snap: Snapshot, call) -> bool:
+    """Whether a result naming the call's id was first observed by the revision's bound.
+
+    The index marks a call ambiguous when such a result arrives with more than one
+    unanswered call to match, and the call then never pairs; the result itself is
+    stored as a new tool message of the entry that observed it. So an ambiguous call
+    was already ambiguous at this revision exactly when one such entry lies within it.
+    """
+    call_id = call["call_id"]
+    if not call_id:
+        return False
+    rows = snap.conn.execute(
+        "SELECT input FROM entries WHERE seq > ? AND seq <= ? AND input IS NOT NULL"
+        " AND instr(input, ?) > 0 ORDER BY seq",
+        (call["seq"], snap.max_seq, '"tool_call_id": ' + json.dumps(call_id)),
+    )
+    return any(
+        message.get("status") == "new"
+        and message.get("role") == "tool"
+        and message.get("tool_call_id") == call_id
+        for row in rows
+        for message in json.loads(row["input"])
+    )
+
+
 def call_result(snap: Snapshot, call, life_ix: int | None) -> tuple[dict, str | None]:
     """A call's result as this revision shows it, and the first-observed result text.
 
     A pair recorded by the index is shown only when its result is within the revision
-    and in the call's own life; one that crosses a life boundary is unmatched.
+    and in the call's own life; one that crosses a life boundary is unmatched. A call
+    the index has since marked ambiguous is ambiguous only from the revision holding
+    the result that made it so.
     """
     result = {"state": "none", "turn": None, "life_ordinal": None, "key": None, "line": None}
     state = call["result_state"]
     if state == "ambiguous":
-        return result | {"state": "ambiguous"}, None
+        if _answered_within(snap, call):
+            return result | {"state": "ambiguous"}, None
+        return result, None
     result_seq = call["result_seq"]
     if state != "paired" or result_seq is None or result_seq > snap.max_seq:
         return result, None
