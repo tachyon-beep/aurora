@@ -28,11 +28,13 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
+from aurora_history import sources
 from aurora_history.observe import AMBIGUOUS, NEW, observe
 from aurora_history.placement import EntryMeta, Tomb, place
 from aurora_history.records import Call, Record, entry_key, message_text, parse_line
 from aurora_history.sources import (
     ARCHIVE_PATTERN,
+    NOT_REGULAR,
     TOMBSTONE_MAX_BYTES,
     TOMBSTONE_PATTERN,
     ArchiveInfo,
@@ -53,6 +55,7 @@ SELF_EDIT_TOOLS = ("write_file", "migrate")
 LINE_EDITS = {"replace": (1, 1), "insert": (1, 0), "delete": (0, 1)}
 SOURCE_NEWLINES = 2
 MISSING_FOLDER_CYCLES = 2
+STEPS = ("tombstones", "archives", "live")
 ARCHIVE_NOT_FOUND = "archive not found; entries retained"
 CORRUPT_TEXT = "archive could not be decompressed"
 CORRUPT_ARCHIVE = (gzip.BadGzipFile, EOFError, zlib.error)
@@ -180,6 +183,11 @@ def _write(conn):
         yield
 
 
+def _copy_state(state: dict) -> dict:
+    """A cycle result a caller can keep or change without touching the indexer's own."""
+    return {**state, "errors": dict(state["errors"])}
+
+
 class Indexer:
     """Reads one host's source into its store, one bounded cycle at a time."""
 
@@ -201,6 +209,8 @@ class Indexer:
         self._state: dict | None = None
         self._new = 0
         self._error: dict | None = None
+        self._errors: dict[str, dict | None] = dict.fromkeys(STEPS)
+        self._current: str | None = None
         self._forget()
 
     def _forget(self) -> None:
@@ -218,7 +228,7 @@ class Indexer:
         Until this process has read the live file it does not claim it is complete.
         """
         if self._state is not None:
-            return dict(self._state)
+            return _copy_state(self._state)
         conn = self.store.connect()
         try:
             return {
@@ -230,6 +240,7 @@ class Indexer:
                 ),
                 "live_complete": False,
                 "error": None,
+                "errors": dict.fromkeys(STEPS),
             }
         finally:
             conn.close()
@@ -241,16 +252,20 @@ class Indexer:
         failure in one never stops the others: the tombstones sit in a tree the agent
         can write, so a note it makes unreadable must not halt the transcript index. A
         source that cannot be read, or any other failure while reading it, is reported
-        in ``error`` as ``{"reason", "detail"}`` (the first one of the cycle) rather than
-        raised; what was committed stays indexed and is covered by this cycle's revision.
+        rather than raised, as ``{"reason", "detail"}``: ``errors`` holds the first one
+        of each step, keyed tombstones, archives and live, and ``error`` the first one
+        of the cycle. What was committed stays indexed and is covered by this cycle's
+        revision. A single note that cannot be read is a boundary, not an error (see
+        _tombstones), so it fills neither.
         """
         conn = self.store.connect()
         try:
             self._new = 0
             self._error = None
-            self._step(self._tombstones, conn)
-            self._step(self._archives, conn)
-            waiting, complete = self._step(self._live, conn) or (None, False)
+            self._errors = dict.fromkeys(STEPS)
+            self._step("tombstones", self._tombstones, conn)
+            self._step("archives", self._archives, conn)
+            waiting, complete = self._step("live", self._live, conn) or (None, False)
             if waiting is None:
                 waiting = bool(self.store.get_meta(conn, "waiting_for_archive", False))
             with _write(conn):
@@ -264,13 +279,15 @@ class Indexer:
                 "waiting_for_archive": waiting,
                 "live_complete": complete,
                 "error": self._error,
+                "errors": self._errors,
             }
-            return dict(self._state)
+            return _copy_state(self._state)
         finally:
             conn.close()
 
-    def _step(self, step, conn):
-        """Run one read step, recording its failure instead of raising it."""
+    def _step(self, name: str, step, conn):
+        """Run one read step, recording its failure under its name instead of raising it."""
+        self._current = name
         try:
             return step(conn)
         except SourceUnavailable as exc:
@@ -279,12 +296,18 @@ class Indexer:
         except Exception as exc:
             self._forget()
             self._note("index_error", f"{type(exc).__name__}: {exc}")
+        finally:
+            self._current = None
         return None
 
     def _note(self, reason: str, detail: str) -> None:
-        """Keep the cycle's first error; later ones are what the next cycle will meet."""
+        """Keep the cycle's first error and each step's first; later ones are what the
+        next cycle will meet."""
+        error = {"reason": reason, "detail": detail[:ERROR_DETAIL_CHARS]}
         if self._error is None:
-            self._error = {"reason": reason, "detail": detail[:ERROR_DETAIL_CHARS]}
+            self._error = error
+        if self._current is not None and self._errors[self._current] is None:
+            self._errors[self._current] = dict(error)
 
     def raw_line(self, conn, seq: int) -> bytes:
         """An entry's exact line, read from where the index says it now is.
@@ -320,7 +343,13 @@ class Indexer:
         A note that is listed but cannot be read still ends its life: it is stored with
         its listed time and size, no text or digest and an unknown ending, and read
         again every cycle until it reads. The notes sit in a tree the agent writes, so
-        one unreadable note must not hold back the others or the boundary it marks.
+        one unreadable note must not hold back the others or the boundary it marks; it
+        is a boundary rather than an error, so it is not reported as one.
+
+        A name the source reports as not_regular, such as a link planted under a
+        tombstone's name, is no note at all: it gets no row and marks no boundary, and
+        any row it had is removed, as if it had never been listed. A directory source
+        never lists such a name, and a console source cannot tell until it reads it.
 
         A missing folder while tombstones are known is taken as unchanged once, since
         the mirror can remove it for a moment, and as every tombstone removed when it
@@ -349,6 +378,7 @@ class Indexer:
         listed = [info for info in listed if info.label not in refused]
         now = self.clock()
         changed = []
+        skipped = set()
         for info in listed:
             row = known.get(info.label)
             unchanged = row is not None and (row["size"], row["mtime"]) == (info.size, info.mtime)
@@ -358,14 +388,18 @@ class Indexer:
             try:
                 data = self.source.read_tombstone(info.label)
             except SourceUnavailable as exc:
-                self._note(exc.reason, exc.detail)
-                changed.append((info.label, info.mtime, epoch, info.size, None, None, "unknown"))
+                if exc.reason == NOT_REGULAR:
+                    skipped.add(info.label)
+                else:
+                    changed.append(
+                        (info.label, info.mtime, epoch, info.size, None, None, "unknown")
+                    )
                 continue
             text = data[:TOMBSTONE_MAX_BYTES].decode("utf-8", errors="replace")
             changed.append(
                 (info.label, info.mtime, epoch, info.size, _sha(data), text, _ending_kind(text))
             )
-        labels = {info.label for info in listed}
+        labels = {info.label for info in listed} - skipped
         with _write(conn):
             self.store.set_meta(conn, "tombstones_missing", missing)
             conn.executemany(
@@ -374,7 +408,13 @@ class Indexer:
                 " VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
                 changed,
             )
+            conn.executemany(
+                "DELETE FROM tombstones WHERE label = ?",
+                [(label,) for label in skipped if label in known],
+            )
             for label, row in known.items():
+                if label in skipped:
+                    continue
                 present = 1 if label in labels else 0
                 if row["present"] != present:
                     conn.execute(
@@ -525,7 +565,12 @@ class Indexer:
     # Step 3: the live file.
 
     def _live(self, conn) -> tuple[bool, bool]:
-        """Read the live file's new complete lines; returns (waiting, complete)."""
+        """Read the live file's new complete lines; returns (waiting, complete).
+
+        No head with at least MAX_LINE_BYTES in the file means the first line is longer
+        than any line can be, since a source hashes no further; that is reported rather
+        than waited on as a line still being written.
+        """
         live_head = self.store.get_meta(conn, "live_head")
         live_offset = self.store.get_meta(conn, "live_offset", 0)
         live_line = self.store.get_meta(conn, "live_line", 0)
@@ -533,6 +578,8 @@ class Indexer:
         chunk = self.source.read_live(live_offset, self.live_chunk_bytes)
         head = chunk.head
         if head is None:
+            if chunk.size >= sources.MAX_LINE_BYTES:
+                raise SourceUnavailable("bad_response", "line too long")
             return False, live_offset == chunk.size
         if head in archived:
             return False, False

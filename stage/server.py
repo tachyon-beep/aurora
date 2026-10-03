@@ -387,13 +387,16 @@ def _non_negative_int(value):
 def _live_head(handle, size):
     """The SHA-256 hex of the first complete line, without its newline, or None.
 
-    Hashed a chunk at a time, so a long first line is never held in memory.
+    Hashed a chunk at a time, so a long first line is never held in memory, and only
+    over the first HISTORY_LINE_MAX_BYTES: a first line that needs more, newline
+    included, can never be served, and gives None as a line not yet ended does.
     """
     handle.seek(0)
     digest = hashlib.sha256()
     read = 0
-    while read < size:
-        block = handle.read(min(HISTORY_READ_CHUNK, size - read))
+    end = min(size, HISTORY_LINE_MAX_BYTES)
+    while read < end:
+        block = handle.read(min(HISTORY_READ_CHUNK, end - read))
         if not block:
             return None
         cut = block.find(b"\n")

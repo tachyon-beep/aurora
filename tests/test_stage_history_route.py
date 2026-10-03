@@ -164,6 +164,21 @@ def test_live_route_refuses_a_line_over_the_limit(console, dirs, monkeypatch):
     assert json.loads(body) == {"error": "line too long", "offset": 8195}
 
 
+def test_live_route_head_stops_at_the_line_limit(console, dirs, monkeypatch):
+    monkeypatch.setattr(server, "HISTORY_LINE_MAX_BYTES", 4096)
+
+    _live(dirs, b"x" * 4095 + b"\nshort\n")
+    status, headers, _ = _get(console, "/api/history/live?offset=4096")
+    assert status == 200
+    assert headers["x-live-head"] == _sha(b"x" * 4095)
+
+    _live(dirs, b"x" * 4096 + b"\nshort\n")
+    status, headers, body = _get(console, "/api/history/live?offset=4097")
+    assert status == 200
+    assert body == b"short\n"
+    assert headers["x-live-head"] == "none"
+
+
 def test_live_route_rejects_bad_offset(console, dirs):
     _live(dirs, b"a\n")
 

@@ -1,4 +1,5 @@
 import socket
+import traceback
 from contextlib import closing
 
 import pytest
@@ -258,3 +259,105 @@ def test_console_source_reports_a_console_without_the_live_route(fixture, consol
 
 def _not_found(handler, query):
     handler._send(404, '{"error": "not found"}')
+
+
+def _all_text(exc: BaseException) -> str:
+    return "".join(traceback.format_exception(exc)) + repr(exc) + getattr(exc, "detail", "")
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["SEKRIT\r\nX-Other: 1", "SEKRIT☃", "SEKRIT with space", "SEKRIT\ttab", "SEKRIT\x00"],
+)
+def test_console_source_refuses_a_token_that_is_not_a_header_value(token):
+    with pytest.raises(SourceUnavailable) as raised:
+        ConsoleSource(8092, token)
+
+    assert raised.value.reason == "no_token"
+    assert raised.value.detail == "the configured console token is not a valid header value"
+    assert "SEKRIT" not in _all_text(raised.value)
+
+
+@pytest.mark.parametrize("token", ["SEKRIT\r\nX-Other: 1", "SEKRIT☃"])
+def test_console_source_request_errors_never_show_the_token(console, token):
+    remote = ConsoleSource(console, TOKEN)
+    remote._token = token
+
+    with pytest.raises(SourceUnavailable) as raised:
+        remote.list_archives()
+
+    assert raised.value.reason == "bad_response"
+    assert "SEKRIT" not in _all_text(raised.value)
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__
+
+
+PLANTED = ("incarnation-29990101_000000_000000-1.txt", "incarnation-29990101_000000_000000-2.txt")
+
+
+def _plant_links(fixture):
+    folder = _tombstones(fixture)
+    (folder / PLANTED[0]).symlink_to("/nonexistent")
+    (folder / PLANTED[1]).symlink_to("/etc")
+
+
+def test_console_source_reports_planted_tombstone_links_as_not_regular(fixture, console):
+    _plant_links(fixture)
+    remote = ConsoleSource(console, TOKEN)
+
+    assert set(PLANTED) <= {info.label for info in remote.list_tombstones()}
+    for label in PLANTED:
+        with pytest.raises(SourceUnavailable) as raised:
+            remote.read_tombstone(label)
+        assert (raised.value.reason, raised.value.detail) == ("not_regular", label)
+
+
+def test_planted_tombstone_links_add_no_life_through_either_source(fixture, console, tmp_path):
+    _plant_links(fixture)
+    direct = DirectorySource(fixture.transcripts, fixture.telemetry)
+    remote = ConsoleSource(console, TOKEN)
+    d_store, d_indexer, d_result = _index(tmp_path, "direct", direct)
+    c_store, c_indexer, c_result = _index(tmp_path, "console", remote)
+
+    lives = "SELECT identity FROM lives WHERE rev = (SELECT MAX(id) FROM revisions) ORDER BY ix"
+    assert len(_rows(c_store, lives)) == 5
+    assert _rows(c_store, lives) == _rows(d_store, lives)
+    tombstones = "SELECT label, sha256 FROM tombstones ORDER BY label"
+    assert _rows(c_store, tombstones) == _rows(d_store, tombstones)
+    for result in (c_result, d_result, c_indexer.cycle(), d_indexer.cycle()):
+        assert result["error"] is None
+        assert result["errors"] == {"tombstones": None, "archives": None, "live": None}
+
+
+class _Counting(ConsoleSource):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.requests = 0
+
+    def _open(self, *args, **kwargs):
+        self.requests += 1
+        return super()._open(*args, **kwargs)
+
+
+def test_console_source_does_not_request_an_unchanged_link_again(fixture, console):
+    _plant_links(fixture)
+    remote = _Counting(console, TOKEN)
+
+    remote.list_tombstones()
+    for label in PLANTED:
+        with pytest.raises(SourceUnavailable):
+            remote.read_tombstone(label)
+    assert remote.requests == 1 + 2 + 1
+
+    remote.requests = 0
+    remote.list_tombstones()
+    for label in PLANTED:
+        with pytest.raises(SourceUnavailable) as raised:
+            remote.read_tombstone(label)
+        assert raised.value.reason == "not_regular"
+    assert remote.requests == 1
+
+    path = _tombstones(fixture) / PLANTED[0]
+    path.unlink()
+    path.write_text("ended deliberately.")
+    remote.list_tombstones()
+    assert remote.read_tombstone(PLANTED[0]) == b"ended deliberately."

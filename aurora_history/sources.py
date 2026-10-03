@@ -42,6 +42,8 @@ LISTING_MAX_BYTES = 16 * 2**20
 ERROR_BODY_BYTES = 4096
 LIVE_MISSING = "no live file"
 HEAD_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+NOT_REGULAR = "not_regular"
+BAD_TOKEN = "the configured console token is not a valid header value"
 
 
 @dataclass(frozen=True)
@@ -73,8 +75,12 @@ class LiveChunk:
 
 
 class SourceUnavailable(Exception):
-    """A source that cannot be read now; reason is unreachable, unauthorized, no_token
-    or bad_response, and detail never carries a token, key or endpoint URL."""
+    """A source that cannot be read now; reason is unreachable, unauthorized, no_token,
+    bad_response or not_regular, and detail never carries a token, key or endpoint URL.
+
+    not_regular means a listed name is not a regular file inside the source, such as
+    a link planted under a tombstone's name; its detail is the name alone.
+    """
 
     def __init__(self, reason: str, detail: str = ""):
         super().__init__(f"{reason}: {detail}" if detail else reason)
@@ -153,7 +159,9 @@ def _open_regular(root: Path, path: Path):
 
     The name is checked first, then open_contained checks the descriptor it opens, so
     a name replaced by a link in between is still refused when it leads outside root.
-    A refusal says why, without following a link to find out.
+    A refusal says why, without following a link to find out: a name that is not, or
+    is no longer, a regular file inside root is not_regular, as it would have been had
+    it been that way when the directory was listed.
     """
     name = path.name
     try:
@@ -163,7 +171,7 @@ def _open_regular(root: Path, path: Path):
     except OSError as exc:
         raise SourceUnavailable("bad_response", f"cannot read {name}: {exc.strerror}") from None
     if not stat.S_ISREG(mode):
-        raise SourceUnavailable("bad_response", f"not a regular file: {name}")
+        raise SourceUnavailable(NOT_REGULAR, name)
     handle = open_contained(root, path)
     if handle is not None:
         return handle
@@ -171,16 +179,21 @@ def _open_regular(root: Path, path: Path):
         raise _removed(name)
     if not os.access(path, os.R_OK, follow_symlinks=False):
         raise SourceUnavailable("bad_response", f"permission denied: {name}")
-    raise SourceUnavailable("bad_response", f"not a regular file inside the source: {name}")
+    raise SourceUnavailable(NOT_REGULAR, name)
 
 
 def first_line_sha(f, size: int) -> str | None:
-    """The digest of a file's first complete line, read in chunks from the start."""
+    """The digest of a file's first complete line, read in chunks from the start.
+
+    Only the first MAX_LINE_BYTES are read: a first line that needs more, newline
+    included, can never be indexed, and gives None as a line not yet ended does.
+    """
     f.seek(0)
     digest = hashlib.sha256()
     read = 0
-    while read < size:
-        block = f.read(min(READ_CHUNK, size - read))
+    end = min(size, MAX_LINE_BYTES)
+    while read < end:
+        block = f.read(min(READ_CHUNK, end - read))
         if not block:
             break
         cut = block.find(b"\n")
@@ -330,16 +343,29 @@ class ConsoleSource:
     The console is loopback-only and needs its token on every request. The token goes
     only in the X-Console-Token header, never in a URL, and no failure detail names it
     or a URL. Proxy settings in the environment are ignored and redirects are refused,
-    so the header is only ever sent to the console itself.
+    so the header is only ever sent to the console itself. A token that is not printable
+    ASCII without whitespace is refused here, because the HTTP client would otherwise
+    fail on it with an error that quotes it.
+
+    The console's browse listing cannot tell a link from a file, so a tombstone that
+    downloads as 404 is looked for in a fresh listing: still listed, it is not a regular
+    file inside the root and is reported not_regular, as a directory source would
+    never have listed it. That verdict is remembered while the listing shows the name
+    unchanged, so a planted link costs no request after the cycle it is found in.
     """
 
     def __init__(self, port: int, token: str, timeout: float = 20.0):
         if not token:
             raise SourceUnavailable("no_token", "no console token is set")
+        if not all("!" <= c <= "~" for c in token):
+            raise SourceUnavailable("no_token", BAD_TOKEN)
         self.port = int(port)
         self.timeout = timeout
         self._token = token
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+        self._listed: dict[str, TombstoneInfo] = {}
+        self._relisted: dict[str, TombstoneInfo] | None = None
+        self._not_regular: dict[str, TombstoneInfo] = {}
 
     def __repr__(self) -> str:
         return f"ConsoleSource(port={self.port})"
@@ -369,6 +395,10 @@ class ConsoleSource:
             ) from None
         except (OSError, http.client.HTTPException) as exc:
             raise self._unreachable(exc) from None
+        except ValueError:
+            raise SourceUnavailable(
+                "bad_response", f"{self._where()}: the request could not be sent"
+            ) from None
 
     def _read(self, response, size: int) -> bytes:
         try:
@@ -509,17 +539,46 @@ class ConsoleSource:
         return size, (None if head == "none" else head), start, end
 
     def list_tombstones(self) -> list[TombstoneInfo] | None:
-        """The notes in the tombstones folder, or None when the console finds no folder."""
+        """The notes in the tombstones folder, or None when the console finds no folder.
+
+        Each listing starts a new round: remembered not_regular verdicts are kept only
+        for names it still shows, and a fresh listing is taken again on the next 404.
+        """
+        listed = self._tombstone_listing()
+        self._listed = listed or {}
+        self._relisted = None
+        self._not_regular = {
+            label: info for label, info in self._not_regular.items() if label in self._listed
+        }
+        return None if listed is None else list(listed.values())
+
+    def _tombstone_listing(self) -> dict[str, TombstoneInfo] | None:
         listed = self._listing("work/tombstones", "telemetry", TOMBSTONE_PATTERN)
         if listed is None:
             return None
-        return [TombstoneInfo(label=name, mtime=mtime, size=size) for name, size, mtime in listed]
+        return {
+            name: TombstoneInfo(label=name, mtime=mtime, size=size) for name, size, mtime in listed
+        }
 
     def read_tombstone(self, label: str) -> bytes:
-        """The first TOMBSTONE_MAX_BYTES of a note, the cap a directory source applies."""
+        """The first TOMBSTONE_MAX_BYTES of a note, the cap a directory source applies.
+
+        A 404 is a note removed since it was listed, unless a fresh listing still shows
+        the name, which makes it not_regular. One fresh listing serves every 404 until
+        the next list_tombstones, so many planted links cost one listing, not one each.
+        """
         label = _plain_name(label, TOMBSTONE_PATTERN)
+        verdict = self._not_regular.get(label)
+        if verdict is not None and verdict == self._listed.get(label):
+            raise SourceUnavailable(NOT_REGULAR, label)
         params = {"root": "telemetry", "path": f"work/tombstones/{label}"}
         with self._open("/download", params, allow=(404,)) as response:
-            if response.status == 404:
-                raise _removed(label)
-            return self._body(response, TOMBSTONE_MAX_BYTES, truncate=True)
+            if response.status != 404:
+                return self._body(response, TOMBSTONE_MAX_BYTES, truncate=True)
+        if self._relisted is None:
+            self._relisted = self._tombstone_listing() or {}
+        info = self._relisted.get(label)
+        if info is None:
+            raise _removed(label)
+        self._not_regular[label] = info
+        raise SourceUnavailable(NOT_REGULAR, label)

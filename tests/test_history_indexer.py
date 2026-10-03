@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import proxy
+from aurora_history import sources
 from aurora_history.fixtures import ARCHIVE_NAME, LIVE_NAME, UNREADABLE_LINE, build_fixture
 from aurora_history.indexer import Indexer
 from aurora_history.records import entry_key
@@ -709,8 +710,8 @@ def test_unreadable_tombstone_does_not_stop_transcript_indexing(host):
     finally:
         bad.chmod(0o644)
 
-    assert result["error"]["reason"] == "bad_response"
-    assert "permission denied" in result["error"]["detail"]
+    assert result["error"] is None
+    assert result["errors"] == {"tombstones": None, "archives": None, "live": None}
     assert result["new_entries"] == 1
     assert result["live_complete"] is True
     assert _sha(_extra(1)) in _keys(host.store)
@@ -734,7 +735,8 @@ def test_unreadable_tombstone_still_ends_its_life_and_is_read_once_readable(tmp_
     finally:
         bad.chmod(0o644)
 
-    assert result["error"] == {"reason": "bad_response", "detail": f"permission denied: {bad.name}"}
+    assert result["error"] is None
+    assert result["errors"]["tombstones"] is None
     assert result["new_entries"] == 28
     lives = _lives(host.store, result["revision"])
     assert [life["identity"] for life in lives] == ["first"] + [f"after:{x}" for x in labels]
@@ -777,6 +779,8 @@ def test_tombstone_folder_replaced_by_a_link_does_not_stop_indexing(host, tmp_pa
     result = indexer.cycle()
 
     assert result["error"]["reason"] == "bad_response"
+    assert result["errors"]["tombstones"] == result["error"]
+    assert result["errors"]["archives"] is None and result["errors"]["live"] is None
     assert result["new_entries"] == 2
     assert result["live_complete"] is True
     assert _tombstone_rows(host.store) == before
@@ -1004,3 +1008,81 @@ def test_blank_lines_are_skipped_and_keep_physical_line_numbers(tmp_path):
     with closing(host.store.connect()) as conn:
         for row in rows:
             assert _sha(indexer.raw_line(conn, row["seq"]))
+
+
+CLEAN = {"tombstones": None, "archives": None, "live": None}
+
+
+def test_cycle_reports_the_first_error_of_each_step(host):
+    class Failing(_PassThrough):
+        def list_tombstones(self):
+            raise SourceUnavailable("unreachable", "tombstones unavailable")
+
+        def list_archives(self):
+            raise SourceUnavailable("bad_response", "archives unavailable")
+
+        def read_live(self, offset, max_bytes):
+            raise SourceUnavailable("unauthorized", "live file unavailable")
+
+    assert host.indexer().state()["errors"] == CLEAN
+    clean = host.indexer().cycle()
+    assert clean["error"] is None and clean["errors"] == CLEAN
+
+    indexer = Indexer(host.store, Failing(host.source), host.state / "segments")
+    result = indexer.cycle()
+
+    assert result["error"] == {"reason": "unreachable", "detail": "tombstones unavailable"}
+    assert result["errors"] == {
+        "tombstones": {"reason": "unreachable", "detail": "tombstones unavailable"},
+        "archives": {"reason": "bad_response", "detail": "archives unavailable"},
+        "live": {"reason": "unauthorized", "detail": "live file unavailable"},
+    }
+    assert indexer.state() == result
+
+
+def test_a_later_step_error_is_the_first_overall_when_earlier_steps_are_clean(host):
+    indexer = Indexer(host.store, _FailingLive(host.source), host.state / "segments")
+
+    result = indexer.cycle()
+
+    assert result["error"] == {"reason": "unreachable", "detail": "live file unavailable"}
+    assert result["errors"] == {**CLEAN, "live": result["error"]}
+
+
+def test_tombstone_that_is_not_a_regular_file_is_skipped(host):
+    indexer = host.indexer()
+    first = indexer.cycle()
+    labels = sorted(path.name for path in host.tombstones.iterdir())
+    planted = labels[1]
+
+    class NotRegular(_PassThrough):
+        def read_tombstone(self, label):
+            if label == planted:
+                raise SourceUnavailable("not_regular", label)
+            return self.inner.read_tombstone(label)
+
+    _append(host.tombstones / planted, b"changed")
+    indexer = Indexer(host.store, NotRegular(host.source), host.state / "segments")
+    result = indexer.cycle()
+
+    assert result["error"] is None and result["errors"] == CLEAN
+    assert result["changed"] is True
+    assert planted not in {row["label"] for row in _tombstone_rows(host.store)}
+    lives = _lives(host.store, result["revision"])
+    assert [life["identity"] for life in lives] == ["first"] + [
+        f"after:{label}" for label in labels if label != planted
+    ]
+    assert len(_lives(host.store, first["revision"])) == len(lives) + 1
+    again = indexer.cycle()
+    assert again["error"] is None and again["changed"] is False
+
+
+def test_first_line_over_the_limit_is_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr(sources, "MAX_LINE_BYTES", 4096)
+    host = _host(tmp_path)
+    host.live.write_bytes(b"x" * 4096 + b"\n" + _extra(1) + b"\n")
+
+    result = host.indexer().cycle()
+
+    assert result["errors"]["live"] == {"reason": "bad_response", "detail": "line too long"}
+    assert result["live_complete"] is False

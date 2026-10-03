@@ -1,3 +1,4 @@
+import hashlib
 import os
 from contextlib import closing
 
@@ -48,7 +49,7 @@ def test_linked_tombstone_is_never_read(fixture, tmp_path):
     with pytest.raises(SourceUnavailable) as raised:
         _source(fixture).read_tombstone(LINKED_TOMBSTONE)
 
-    assert raised.value.reason == "bad_response"
+    assert (raised.value.reason, raised.value.detail) == ("not_regular", LINKED_TOMBSTONE)
 
 
 def test_tombstones_folder_linked_outside_the_mirror_is_refused(fixture, tmp_path):
@@ -85,7 +86,28 @@ def test_linked_live_file_outside_the_directory_is_refused(fixture, tmp_path):
     with pytest.raises(SourceUnavailable) as raised:
         _source(fixture).read_live(0, 1024)
 
-    assert raised.value.reason == "bad_response"
+    assert (raised.value.reason, raised.value.detail) == ("not_regular", LIVE_NAME)
+
+
+def test_tombstone_swapped_after_its_check_is_not_regular(fixture, monkeypatch):
+    label = _source(fixture).list_tombstones()[0].label
+    monkeypatch.setattr(sources, "open_contained", lambda root, path: None)
+
+    with pytest.raises(SourceUnavailable) as raised:
+        _source(fixture).read_tombstone(label)
+
+    assert (raised.value.reason, raised.value.detail) == ("not_regular", label)
+
+
+def test_head_is_none_for_a_first_line_over_the_limit(fixture, monkeypatch):
+    monkeypatch.setattr(sources, "MAX_LINE_BYTES", 4096)
+    live = fixture.transcripts / LIVE_NAME
+    source = _source(fixture)
+
+    live.write_bytes(b"x" * 4095 + b"\nshort\n")
+    assert source.read_live(0, 8192).head == hashlib.sha256(b"x" * 4095).hexdigest()
+    live.write_bytes(b"x" * 4096 + b"\nshort\n")
+    assert source.read_live(0, 8192).head is None
 
 
 def test_indexer_ignores_a_linked_tombstone(fixture, tmp_path):
