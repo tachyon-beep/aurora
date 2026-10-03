@@ -26,6 +26,8 @@ def hostile_cases(directory, cap, build_valid):
 
     yield "deeply_nested", put("deeply_nested", b"[" * 60000)
     yield "infinity", put("infinity", json.dumps(build_valid(float("inf"))).encode())
+    marker = json.dumps(build_valid("__overflow__")).replace('"__overflow__"', "1e999")
+    yield "overflow_float", put("overflow_float", marker.encode())
     yield "nan", put("nan", json.dumps(build_valid(float("nan"))).encode())
     yield "huge_integer", put("huge_integer", json.dumps(build_valid(10**399)).encode())
     fifo = os.path.join(directory, FIFO_CASE)

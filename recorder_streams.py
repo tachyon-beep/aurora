@@ -81,6 +81,13 @@ def _reject_constant(name):
     raise ValueError(f"non-finite number: {name}")
 
 
+def _reject_float(text):
+    value = float(text)
+    if value != value or value in (float("inf"), float("-inf")):
+        raise ValueError(f"non-finite number: {text}")
+    return value
+
+
 def load_console(path=None):
     """Read the console file. Returns (declarations, enabled, error).
 
@@ -101,7 +108,9 @@ def load_console(path=None):
     if reason is not None:
         return None, False, "console is not readable"
     try:
-        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+        data = json.loads(
+            raw.decode("utf-8"), parse_constant=_reject_constant, parse_float=_reject_float
+        )
     except (ValueError, RecursionError, OverflowError):
         return None, False, "console is not valid json"
     if not isinstance(data, dict):

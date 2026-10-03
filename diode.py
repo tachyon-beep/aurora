@@ -139,14 +139,18 @@ def classify_url(url, resolver=_default_resolver):
 def check_rate_limit(history, now, limit, window):
     """Token-bucket-ish check. Returns (allowed, new_history).
 
-    history is a list of prior timestamps. Drops entries older than window;
-    allows if fewer than limit remain, appending now when allowed.
+    history is a list of prior timestamps, updated in place and returned. Drops
+    entries older than window; allows if fewer than limit remain, appending now
+    when allowed. Updating in place keeps a stamp recorded for an operation that
+    then fails, so a later exception cannot return the allowance.
     """
     recent = [t for t in history if now - t < window]
     if len(recent) >= limit:
-        return False, recent
+        history[:] = recent
+        return False, history
     recent.append(now)
-    return True, recent
+    history[:] = recent
+    return True, history
 
 
 def budget_status(history, now, window, limit=None):
@@ -212,6 +216,13 @@ def _read_agent_file(path, cap):
 
 def _reject_constant(name):
     raise ValueError(f"non-finite number: {name}")
+
+
+def _reject_float(text):
+    value = float(text)
+    if value != value or value in (float("inf"), float("-inf")):
+        raise ValueError(f"non-finite number: {text}")
+    return value
 
 
 def fetch_limit(variables):
@@ -290,7 +301,9 @@ def load_pending():
     if reason is not None:
         return []
     try:
-        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+        data = json.loads(
+            raw.decode("utf-8"), parse_constant=_reject_constant, parse_float=_reject_float
+        )
     except (ValueError, RecursionError, OverflowError):
         return []
     if not isinstance(data, list):
@@ -595,7 +608,9 @@ def consume_batch(problems=None):
     data = None
     if reason is None:
         try:
-            data = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+            data = json.loads(
+                raw.decode("utf-8"), parse_constant=_reject_constant, parse_float=_reject_float
+            )
         except (ValueError, RecursionError, OverflowError):
             reason = "not valid json"
         else:
@@ -1586,6 +1601,14 @@ def _startup_step(label, step):
         print(f"startup fault: {label}: {type(e).__name__}: {e!r}", file=sys.stderr, flush=True)
 
 
+def _guarded_write(label, write):
+    """Run one end-of-cycle writer; a failure is logged so the other writer still runs."""
+    try:
+        write()
+    except Exception as e:
+        print(f"cycle fault: {label}: {type(e).__name__}: {e!r}", file=sys.stderr, flush=True)
+
+
 def run_diode():
     _startup_step("output directory", lambda: os.makedirs(OUTPUT_DIR, exist_ok=True))
     _startup_step("readme", write_readme)
@@ -1625,18 +1648,21 @@ def run_diode():
                 write_output(
                     "console", "every command must be a string; none of this batch was run"
                 )
-            write_help(variables)
-            write_state(
-                variables,
-                [str(t) for t in fetch_history],
-                budget_status(
-                    fetch_history,
-                    time.time(),
-                    FETCH_WINDOW,
-                    limit=min(fetch_limit(variables), diode_limit_max()),
+            _guarded_write("write_help", lambda: write_help(variables))
+            _guarded_write(
+                "write_state",
+                lambda: write_state(
+                    variables,
+                    [str(t) for t in fetch_history],
+                    budget_status(
+                        fetch_history,
+                        time.time(),
+                        FETCH_WINDOW,
+                        limit=min(fetch_limit(variables), diode_limit_max()),
+                    ),
+                    len(load_pending()),
+                    console_error,
                 ),
-                len(load_pending()),
-                console_error,
             )
         except Exception as e:
             print(f"cycle fault: {type(e).__name__}: {e!r}", file=sys.stderr, flush=True)

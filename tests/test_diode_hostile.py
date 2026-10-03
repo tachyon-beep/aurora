@@ -46,10 +46,14 @@ def _guarded(fn, path, name):
 
 
 def _snapshot(path):
-    if os.path.islink(path) or not os.path.isfile(path):
-        return None
-    with open(path, "rb") as f:
-        return f.read()
+    """File type, link target and contents: enough to tell that nothing was rewritten."""
+    info = os.lstat(path)
+    target = os.readlink(path) if stat.S_ISLNK(info.st_mode) else None
+    data = None
+    if stat.S_ISREG(info.st_mode):
+        with open(path, "rb") as f:
+            data = f.read()
+    return stat.S_IFMT(info.st_mode), target, data
 
 
 def test_consume_batch_survives_every_hostile_console(tmp_path, monkeypatch):
@@ -358,3 +362,67 @@ def test_absent_console_is_recreated_and_an_unreadable_one_is_not(diode_dir):
         "variables": {},
     }
     assert problems == []
+
+
+def _run_cycles(diode_dir, monkeypatch, command, cycles=4):
+    """Rewrite console.json with command before each cycle and stop after cycles."""
+    calls = {"n": 0}
+
+    def write_console():
+        (diode_dir / "console.json").write_text(
+            json.dumps({"commands": [command], "variables": {"enable_speech": True}}),
+            encoding="utf-8",
+        )
+
+    def sleep(_seconds):
+        calls["n"] += 1
+        if calls["n"] >= cycles:
+            raise Stop()
+        write_console()
+
+    write_console()
+    monkeypatch.setattr(diode.time, "sleep", sleep)
+    with pytest.raises(Stop):
+        diode.run_diode()
+
+
+@pytest.mark.parametrize("broken", ["output", "spoken"])
+def test_a_spend_stamp_survives_a_failure_after_the_request(diode_dir, monkeypatch, broken):
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "k")
+    monkeypatch.setenv("ENABLE_SPEECH", "1")
+    monkeypatch.setenv("SPEECH_HOURLY_MAX", "1")
+    monkeypatch.setattr(diode, "SPOKEN_DIR", str(diode_dir / "spoken"))
+    paid = []
+    monkeypatch.setattr(diode, "_speak_request", lambda text: (paid.append(text) or True, b"audio"))
+    if broken == "output":
+        (diode_dir / "output").write_text("file", encoding="utf-8")
+    else:
+        (diode_dir / "spoken").write_text("file", encoding="utf-8")
+    _run_cycles(diode_dir, monkeypatch, "speak paid")
+    assert paid == ["paid"]
+
+
+def test_a_fetch_stamp_survives_a_failed_output_write(diode_dir, monkeypatch):
+    fetched = []
+    monkeypatch.setattr(diode, "_fetch", lambda url: (fetched.append(url) or True, "body"))
+    (diode_dir / "output").write_text("file", encoding="utf-8")
+    _run_cycles(diode_dir, monkeypatch, "fetchhttp http://example.com/")
+    assert fetched == ["http://example.com/"]
+
+
+def test_check_rate_limit_updates_the_callers_list_in_place():
+    history = [0.0, 5000.0]
+    allowed, returned = diode.check_rate_limit(history, 5001.0, 5, 3600)
+    assert allowed and returned is history
+    assert history == [5000.0, 5001.0]
+
+
+def test_a_directory_at_help_does_not_stop_state_from_updating(diode_dir, monkeypatch, capsys):
+    (diode_dir / "HELP.md").mkdir()
+    (diode_dir / "console.json").write_text("{not json", encoding="utf-8")
+    monkeypatch.setattr(diode.time, "sleep", lambda _seconds: (_ for _ in ()).throw(Stop()))
+    with pytest.raises(Stop):
+        diode.run_diode()
+    state = json.loads((diode_dir / "state.json").read_text(encoding="utf-8"))
+    assert state["console_error"] == "not valid json"
+    assert "cycle fault: write_help" in capsys.readouterr().err
