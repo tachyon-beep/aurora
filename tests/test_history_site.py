@@ -1456,3 +1456,178 @@ def test_the_turns_tab_adds_no_history_entry(served, page):
     )
     assert report["after"] == report["before"]
     assert "Life 4" in report["crumb"]
+
+
+# The final fix wave: the whole-change review's and the UX review's findings.
+
+
+def _many_rows(root: Path) -> HostRuntime:
+    """One life of 208 navigator rows: a turn, 205 sub-calls, then two more turns."""
+    rec = fixtures._Recorder(parse_epoch(fixtures.FIXTURE_BASE))
+    rec.begin_life()
+    rec.turn_entry("List the directory.", "", [("list_dir", {"path": "."}, fixtures.LISTING)])
+    for _ in range(205):
+        rec.single("core", fixtures._count_prompt("one two"), "2")
+    rec.turn_entry("List it again.", "", [("list_dir", {"path": "."}, fixtures.LISTING)])
+    rec.turn_entry("List it once more.", "", [("list_dir", {"path": "."}, fixtures.LISTING)])
+    rec.end_life("Listed the directory three times.")
+    return _indexed(root, rec)
+
+
+def _all_rows(server, life: str = "first") -> list[dict]:
+    """Every navigator row of a life, read a page after a page."""
+    rows: list[dict] = []
+    after = 0
+    while True:
+        page = get(server, f"/api/turns?host=1&life={life}&after={after}&limit=200")
+        rows += page["rows"]
+        if not page["has_later"]:
+            return rows
+        after = rows[-1]["seq"]
+
+
+DELAY_FETCH = """
+if (!window.__fetch) window.__fetch = window.fetch;
+window.__slow = ROUTE;
+window.fetch = (url, opts) => window.__slow && String(url).includes(window.__slow)
+  ? new Promise((resolve) => setTimeout(() => resolve(window.__fetch(url, opts)), 700))
+  : window.__fetch(url, opts);
+"""
+
+
+def _slow(route: str) -> str:
+    return DELAY_FETCH.replace("ROUTE", json.dumps(route))
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_replacing_the_pin_mid_copy_clears_the_copy_status(page):
+    driven, key = page
+    status = driven.run(
+        f"""
+        const row = await until(() => document.querySelector('.arow[data-call="{key}:call:1"]'));
+        row.click();
+        const insp = document.getElementById("insp");
+        const status = document.getElementById("insp-status");
+        await until(() => insp.textContent.includes("Changed line"));
+        {_slow("/api/field")}
+        [...insp.querySelectorAll("button")].find((b) => b.textContent === "Copy full text").click();
+        await until(() => status.textContent === "Copying the full text");
+        document.querySelector('.arow[data-call="{key}:call:2"]').click();
+        await wait(1600);
+        return status.textContent;
+        """
+    )
+    assert status == ""
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_keyboard_paging_keeps_focus_in_the_navigator(tmp_path):
+    runtime = _many_rows(tmp_path / "rows")
+    with serving({1: runtime}, worker_enabled=False) as server:
+        rows = _all_rows(server)
+        assert len(rows) == 208
+        browser = _Browser(tmp_path)
+        try:
+            driven = _open(browser, server, "")
+            driven.run(
+                f"""
+                const slot = await until(() => document.querySelector('#tree .tr[data-slot="later"]'));
+                await wait(300);
+                slot.focus();
+                {_failing("/api/turns")}
+                return 1;
+                """
+            )
+            driven.press("Enter")
+            failed = json.loads(
+                driven.run(
+                    """
+                    const slot = () => document.querySelector('#tree .tr[data-slot="later"]');
+                    await until(() => slot() && slot().textContent.includes("Retry"));
+                    return JSON.stringify({ text: slot().textContent, kept: document.activeElement === slot() });
+                    """
+                )
+            )
+            driven.run(f"window.__failing = null; {_slow('/api/turns')} return 1;")
+            driven.press("Enter")
+            loading = json.loads(
+                driven.run(
+                    """
+                    const slot = () => document.querySelector('#tree .tr[data-slot="later"]');
+                    await until(() => slot() && slot().textContent.startsWith("Loading"));
+                    return JSON.stringify({ text: slot().textContent, kept: document.activeElement === slot() });
+                    """
+                )
+            )
+            moved = json.loads(
+                driven.run(
+                    f"""
+                    const row = () => document.querySelector('#tree .tr[data-key="{rows[200]["key"]}"]');
+                    await until(() => row() && document.activeElement === row());
+                    const tree = document.getElementById("tree");
+                    return JSON.stringify({{
+                      focused: document.activeElement === row(),
+                      stops: tree.querySelectorAll('[tabindex="0"]').length,
+                      slot: !!tree.querySelector('.tr[data-slot="later"]'),
+                    }});
+                    """
+                )
+            )
+        finally:
+            browser.close()
+    assert failed == {"text": "Couldn't load later turns · Retry", "kept": True}
+    assert loading == {"text": "Loading later turns", "kept": True}
+    assert moved == {"focused": True, "stops": 1, "slot": False}
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_the_navigator_follows_a_reading_entry_beyond_its_first_rows(tmp_path):
+    runtime = _many_rows(tmp_path / "rows")
+    with serving({1: runtime}, worker_enabled=False) as server:
+        rows = _all_rows(server)
+        (turn2,) = [r for r in rows if r["turn"] == 2 and r["kind"] == "turn"]
+        assert rows.index(turn2) >= 200
+        browser = _Browser(tmp_path)
+        try:
+            driven = _open(browser, server, f"&entry={turn2['key']}")
+            report = json.loads(
+                driven.run(
+                    f"""
+                    const tree = document.getElementById("tree");
+                    const row = () => tree.querySelector('.tr[data-key="{turn2["key"]}"]');
+                    await until(() => row() && row().getAttribute("aria-current") === "location");
+                    await wait(300);
+                    const r = row().getBoundingClientRect();
+                    const t = tree.getBoundingClientRect();
+                    const keyed = tree.querySelectorAll(".tr[data-key]");
+                    return JSON.stringify({{
+                      reading: row().textContent.includes("Reading"),
+                      visible: r.top >= t.top && r.bottom <= t.bottom,
+                      earlier: !!tree.querySelector('.tr[data-slot="earlier"]'),
+                      first: keyed[0].dataset.key,
+                      follow: document.getElementById("follow-state").textContent,
+                    }});
+                    """
+                )
+            )
+            first = [r["key"] for r in rows].index(report["first"])
+            assert first > 0
+            driven.run(
+                """
+                document.querySelector('#tree .tr[data-slot="earlier"]').focus();
+                return 1;
+                """
+            )
+            driven.press("Enter")
+            earlier = driven.run(
+                f"""
+                const row = () => document.querySelector('#tree .tr[data-key="{rows[first - 1]["key"]}"]');
+                await until(() => row() && document.activeElement === row());
+                return document.activeElement.dataset.key;
+                """
+            )
+        finally:
+            browser.close()
+    assert report["reading"] and report["visible"] and report["earlier"]
+    assert report["follow"] == "Following reading position"
+    assert earlier == rows[first - 1]["key"]

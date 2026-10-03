@@ -23,13 +23,32 @@ export const LIFE_PAGE = 50;
 export const TURN_ROWS = 200;
 
 // ---------------------------------------------------------------- tree
+/* One life's loaded window of navigator rows. busy and failed name the request in
+   flight or the one that failed ("first", "around", "earlier" or "later"); tried is the
+   entry key last loaded around, so a key the window cannot hold is not asked for again. */
 export function navTurns(identity) {
   let entry = S.nav.turns.get(identity);
   if (!entry) {
-    entry = { rows: [], hasLater: false, loading: null, failed: false, loaded: false };
+    entry = {
+      rows: [],
+      hasEarlier: false,
+      hasLater: false,
+      loading: null,
+      busy: null,
+      failed: null,
+      loaded: false,
+      tried: null,
+    };
     S.nav.turns.set(identity, entry);
   }
   return entry;
+}
+
+/* The reading position's entry key when it lies in this life. */
+function readingKey(identity) {
+  const pos = S.pos;
+  if (!pos || pos.life !== identity || (pos.type !== "turn" && pos.type !== "entry")) return null;
+  return pos.attempt || pos.key || null;
 }
 
 /* The reader's own choice wins; otherwise only the reading life is expanded. */
@@ -89,29 +108,62 @@ export async function loadLives(params, how) {
   return true;
 }
 
-export async function loadTurns(identity, more) {
+/* Load a window of one life's navigator rows: its first rows, the rows around an entry,
+   or the page before or after the loaded window. Resolves true when rows were read. */
+export function loadTurns(identity, how, key) {
   const entry = navTurns(identity);
   if (entry.loading) return entry.loading;
   const gen = S.gen;
-  const after = more && entry.rows.length ? entry.rows[entry.rows.length - 1].seq : null;
+  const mode = how || "first";
+  const params = { host: S.host, rev: S.rev, life: identity, limit: TURN_ROWS };
+  if (mode === "later" && entry.rows.length) params.after = entry.rows[entry.rows.length - 1].seq;
+  if (mode === "earlier" && entry.rows.length) params.before = entry.rows[0].seq;
+  if (mode === "around") {
+    params.around = key;
+    entry.tried = key;
+  }
+  entry.busy = mode;
+  entry.failed = null;
+  let added = null;
+  let fallback = false;
   entry.loading = (async () => {
     try {
-      const res = await api(query("/api/turns", { host: S.host, rev: S.rev, life: identity, after, limit: TURN_ROWS }));
+      const res = await api(query("/api/turns", params));
       if (gen !== S.gen) return false;
-      entry.rows = more ? entry.rows.concat(res.rows) : res.rows;
-      entry.hasLater = res.has_later;
-      entry.failed = false;
+      const have = new Set(entry.rows.map((r) => r.seq));
+      const rows = (res.rows || []).filter((r) => mode === "first" || mode === "around" || !have.has(r.seq));
+      if (mode === "later") {
+        added = rows.length ? rows[0].key : null;
+        entry.rows = entry.rows.concat(rows);
+        entry.hasLater = !!res.has_later;
+      } else if (mode === "earlier") {
+        // The row beside the window it extends, so a keyboard reader continues from there.
+        added = rows.length ? rows[rows.length - 1].key : null;
+        entry.rows = rows.concat(entry.rows);
+        entry.hasEarlier = !!res.has_earlier;
+      } else {
+        entry.rows = rows;
+        entry.hasEarlier = !!res.has_earlier;
+        entry.hasLater = !!res.has_later;
+      }
       entry.loaded = true;
       return true;
     } catch (err) {
       if (gen !== S.gen) return false;
-      entry.failed = true;
+      // An entry this life does not hold is not retried; the life's first rows still load.
+      if (mode === "around" && err.status === 404) fallback = !entry.loaded;
+      else entry.failed = mode;
       return false;
     } finally {
       if (gen === S.gen) {
         entry.loading = null;
-        refreshGroup(identity);
-        followMarker();
+        entry.busy = null;
+        if (fallback) {
+          loadTurns(identity, "first");
+        } else {
+          refreshGroup(identity, added);
+          followMarker();
+        }
       }
     }
   })();
@@ -119,19 +171,62 @@ export async function loadTurns(identity, more) {
   return entry.loading;
 }
 
-/* Redraw one expanded life's rows in place, keeping focus on the same row. */
-export function refreshGroup(identity) {
+/* A life's first window: around the reading position when it lies in this life. */
+export function loadFirstTurns(identity) {
+  const key = readingKey(identity);
+  return key ? loadTurns(identity, "around", key) : loadTurns(identity, "first");
+}
+
+/* Repeat the request that failed, or page in the slot's direction. */
+function pageTurns(identity, slot) {
+  const entry = navTurns(identity);
+  if (entry.loading) return;
+  if (slot === "earlier") {
+    if (entry.hasEarlier || entry.failed === "earlier") loadTurns(identity, "earlier");
+    return;
+  }
+  if (entry.failed === "around") loadTurns(identity, "around", entry.tried);
+  else if (entry.failed === "first") loadFirstTurns(identity);
+  else if (entry.failed === "later" || entry.hasLater) loadTurns(identity, "later");
+}
+
+/* Redraw one expanded life's rows in place. Focus stays on the same row or paging
+   control; once a page has loaded, a focused paging control hands focus to the first
+   new row. Rows added above keep the rows below where they were. */
+export function refreshGroup(identity, added) {
   const item = tree.querySelector(`.lifeitem[data-life="${esc(identity)}"]`);
   const life = S.lives.get(identity);
   if (!item || !life || item.getAttribute("aria-expanded") !== "true") return;
   const group = item.querySelector(":scope > [role=group]");
   if (!group) return;
-  const focused = group.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+  const active = group.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = active ? active.dataset.key || null : null;
+  const focusSlot = active ? active.dataset.slot || null : null;
+  const ref = group.querySelector(".tr[data-key]");
+  const refKey = ref ? ref.dataset.key : null;
+  const refTop = ref ? ref.getBoundingClientRect().top : 0;
   group.replaceChildren();
   fillTurnRows(group, life);
-  if (focused) {
-    const again = group.querySelector(`.tr[data-key="${esc(focused)}"]`);
-    if (again) again.focus({ preventScroll: true });
+  const again = refKey ? group.querySelector(`.tr[data-key="${esc(refKey)}"]`) : null;
+  if (again) {
+    const delta = again.getBoundingClientRect().top - refTop;
+    if (Math.abs(delta) >= 1) {
+      S.nav.progUntil = Date.now() + 400;
+      tree.scrollTop += delta;
+    }
+  }
+  let target = null;
+  if (focusSlot && added) target = group.querySelector(`.tr[data-key="${esc(added)}"]`);
+  if (!target && focusSlot) target = group.querySelector(`.tr[data-slot="${focusSlot}"]`);
+  if (!target && focusKey) target = group.querySelector(`.tr[data-key="${esc(focusKey)}"]`);
+  // A paging control that is gone with nothing added leaves focus on the nearest row.
+  if (!target && focusSlot) {
+    const rows = group.querySelectorAll(".tr[data-key]");
+    target = rows.length ? rows[focusSlot === "earlier" ? 0 : rows.length - 1] : item;
+  }
+  if (target) {
+    S.nav.progUntil = Date.now() + 400;
+    focusItem(target, !(focusSlot && added));
   }
   markNav();
 }
@@ -192,26 +287,42 @@ export function navRowItem(cls) {
   return row;
 }
 
+/* A paging control at one end of a life's rows. Its slot ("earlier" or "later") is its
+   identity whether it offers a page, reports loading or offers Retry, so focus on it
+   survives every redraw. */
+function slotRow(life, slot, text, cls) {
+  const row = navRowItem(cls);
+  row.textContent = text;
+  row.dataset.slot = slot;
+  row.dataset.life = life.identity;
+  return row;
+}
+
 export function fillTurnRows(group, life) {
   const entry = navTurns(life.identity);
-  if (!entry.loaded && !entry.loading && !entry.failed) loadTurns(life.identity, false);
+  if (!entry.loaded && !entry.loading && !entry.failed) loadFirstTurns(life.identity);
+  const busy = entry.busy;
+  const failed = entry.failed;
+  if (busy === "earlier") {
+    const row = slotRow(life, "earlier", "Loading earlier turns", "note");
+    row.setAttribute("aria-disabled", "true");
+    group.append(row);
+  } else if (failed === "earlier") {
+    group.append(slotRow(life, "earlier", "Couldn't load earlier turns · Retry", "more err"));
+  } else if (entry.hasEarlier) {
+    group.append(slotRow(life, "earlier", "Earlier turns", "more"));
+  }
   for (const r of entry.rows) group.append(renderNavRow(r));
-  if (entry.loading) {
-    const note = navRowItem("note");
-    note.textContent = "Loading turns";
-    group.append(note);
-  } else if (entry.failed) {
-    const note = navRowItem("more err");
-    note.textContent = "Couldn't load turns · Retry";
-    note.dataset.action = "retry-turns";
-    note.dataset.life = life.identity;
-    group.append(note);
+  if (busy && busy !== "earlier") {
+    const text = busy === "later" ? "Loading later turns" : "Loading turns";
+    const row = slotRow(life, "later", text, "note");
+    row.setAttribute("aria-disabled", "true");
+    group.append(row);
+  } else if (failed && failed !== "earlier") {
+    const text = failed === "later" ? "Couldn't load later turns · Retry" : "Couldn't load turns · Retry";
+    group.append(slotRow(life, "later", text, "more err"));
   } else if (entry.hasLater) {
-    const more = navRowItem("more");
-    more.textContent = "Later turns";
-    more.dataset.action = "more-turns";
-    more.dataset.life = life.identity;
-    group.append(more);
+    group.append(slotRow(life, "later", "Later turns", "more"));
   }
 }
 
@@ -249,6 +360,7 @@ export function renderTree() {
   const nav = S.nav;
   const focused = tree.contains(document.activeElement) ? document.activeElement : null;
   const focusKey = focused ? focused.dataset.key || null : null;
+  const focusSlot = focused && !focusKey ? focused.dataset.slot || null : null;
   const focusLife = focused && !focusKey ? focused.dataset.life || null : null;
   nav.progUntil = Date.now() + 400;
   tree.replaceChildren();
@@ -287,7 +399,10 @@ export function renderTree() {
   $("later").disabled = !nav.hasLater;
   let refocus = null;
   if (focusKey) refocus = tree.querySelector(`.tr[data-key="${esc(focusKey)}"]`);
-  else if (focusLife) refocus = tree.querySelector(`.lifeitem[data-life="${esc(focusLife)}"]`);
+  else if (focusSlot) {
+    refocus = tree.querySelector(`.tr[data-slot="${focusSlot}"][data-life="${esc(focusLife)}"]`)
+      || tree.querySelector(`.lifeitem[data-life="${esc(focusLife)}"]`);
+  } else if (focusLife) refocus = tree.querySelector(`.lifeitem[data-life="${esc(focusLife)}"]`);
   if (refocus) refocus.focus({ preventScroll: true });
   markNav();
   ensureTabStop();
@@ -316,9 +431,34 @@ export function ensureLifeOpen(identity) {
   const life = S.lives.get(identity);
   if (life && isExpanded(life)) {
     const entry = navTurns(identity);
-    if (!entry.loaded && !entry.loading && !entry.failed) loadTurns(identity, false);
+    if (!entry.loaded && !entry.loading && !entry.failed) loadFirstTurns(identity);
   }
   syncExpansion();
+}
+
+/* Following needs the reading entry's own row: when the loaded window of its life does
+   not hold it, the window around that entry is loaded instead. */
+function ensureMarkerRow() {
+  const pos = S.pos;
+  const key = pos && pos.life ? readingKey(pos.life) : null;
+  if (!key) return;
+  const life = S.lives.get(pos.life);
+  if (!life || !isExpanded(life)) return;
+  const entry = navTurns(pos.life);
+  if (!entry.loaded || entry.loading || entry.failed || entry.tried === key) return;
+  if (entry.rows.some((r) => r.key === key)) return;
+  loadTurns(pos.life, "around", key);
+}
+
+/* Back to reading position: resume following, asking once more for the reading entry's
+   rows even where an earlier request could not place them. */
+export function followReading() {
+  S.following = true;
+  updateFollow();
+  const life = S.pos && S.pos.life;
+  if (life && S.nav.turns.has(life)) navTurns(life).tried = null;
+  if (life && !S.nav.rows.some((row) => row.identity === life)) loadLives({ around: life }, "replace");
+  else followMarker();
 }
 
 export function onReadingLifeChange(identity) {
@@ -408,6 +548,7 @@ export function ensureTabStop() {
 export function followMarker() {
   if (!S.following) return;
   if (treeBusy()) return;
+  ensureMarkerRow();
   let marker = markerRow();
   if (!marker) return;
   if (marker.classList.contains("lifeitem")) marker = marker.firstElementChild;
@@ -435,11 +576,11 @@ export function visibleItems() {
   return [...tree.querySelectorAll("[role=treeitem]")].filter((node) => !node.closest("[role=group][hidden]"));
 }
 
-export function focusItem(node) {
+export function focusItem(node, still) {
   if (!node) return;
   for (const other of tree.querySelectorAll('[tabindex="0"]')) other.tabIndex = -1;
   node.tabIndex = 0;
-  node.focus();
+  node.focus(still ? { preventScroll: true } : undefined);
 }
 
 export function setExpanded(item, open) {
@@ -452,13 +593,8 @@ export function setExpanded(item, open) {
 }
 
 export function activateNavItem(item) {
-  if (item.dataset.action === "more-turns") {
-    loadTurns(item.dataset.life, true);
-    return;
-  }
-  if (item.dataset.action === "retry-turns") {
-    navTurns(item.dataset.life).failed = false;
-    loadTurns(item.dataset.life, false);
+  if (item.dataset.slot) {
+    pageTurns(item.dataset.life, item.dataset.slot);
     return;
   }
   if (item.classList.contains("lifeitem") && item.dataset.life && S.view === "overview") {

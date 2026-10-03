@@ -230,6 +230,8 @@ async function render() {
   token += 1;
   const my = token;
   body.replaceChildren();
+  // A copy still running for the item this replaces never reports into the new one.
+  status.textContent = "";
   body.classList.toggle("nowrap", !wrap);
   title.textContent = top.origin || "Pinned record";
   body.append(controls(top));

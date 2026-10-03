@@ -16,7 +16,7 @@ import { copyLink, flash, setLoading, stepLife, stepTurn, updateHeader } from ".
 import {
   ensureTabStop,
   findLife,
-  followMarker,
+  followReading,
   goToTurn,
   loadLives,
   pauseFollowing,
@@ -575,13 +575,7 @@ export function wire() {
     pauseFollowing();
     if (S.nav.rows.length) loadLives({ after: S.nav.rows[S.nav.rows.length - 1].ix }, "append");
   });
-  $("backto").addEventListener("click", () => {
-    S.following = true;
-    updateFollow();
-    const life = S.pos && S.pos.life;
-    if (life && !S.nav.rows.some((row) => row.identity === life)) loadLives({ around: life }, "replace");
-    else followMarker();
-  });
+  $("backto").addEventListener("click", followReading);
   $("findlife").addEventListener("submit", (event) => {
     event.preventDefault();
     findLife($("findlife-q").value);
