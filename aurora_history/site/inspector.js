@@ -5,7 +5,7 @@
    reopen a closed inspector or replace a newer pin. */
 import { $, button, clip, count, el, esc, hm, lifeName, plural, stream } from "./dom.js";
 import { aborted, api, fitLayout, query, replaceUrl, S } from "./app.js";
-import { goTo, ROW_TAGS } from "./stream.js";
+import { goTo, readingLine, ROW_TAGS } from "./stream.js";
 import { closePreview } from "./preview.js";
 import { showView } from "./overview.js";
 // ---------------------------------------------------------------- constants
@@ -142,9 +142,31 @@ function fallbackFocus(top) {
   candidates.push($("crumb"));
   for (const node of candidates) {
     if (!focusable(node)) continue;
-    node.focus({ preventScroll: true });
+    reveal(node);
+    node.focus();
     if (document.activeElement === node) return;
   }
+}
+
+/* Closing is an explicit action, so a return target scrolled out of view is brought
+   back into it first: in the stream to the reading line, clear of its block's sticky
+   header; in Overview just below the sticky coverage line. */
+function reveal(node) {
+  const pane = node.closest("#stream, #overview");
+  if (!pane) return;
+  const box = pane.getBoundingClientRect();
+  const r = node.getBoundingClientRect();
+  let clear = 0;
+  if (pane === stream) {
+    const block = node.closest(".tb");
+    const head = block && !stream.classList.contains("unstick") ? block.querySelector(".tb-h") : null;
+    if (head && !head.contains(node)) clear = head.offsetHeight;
+  } else if ($("ov-cov")) {
+    clear = $("ov-cov").offsetHeight;
+  }
+  if (r.top >= box.top + clear && r.bottom <= box.bottom) return;
+  const want = pane === stream ? Math.max(readingLine(), clear + 8) : clear + 12;
+  pane.scrollTop += r.top - box.top - want;
 }
 
 export function closeInspector(opts) {
@@ -161,7 +183,10 @@ export function closeInspector(opts) {
   if (opts && opts.silent) return;
   replaceUrl();
   if (opts && opts.keepFocus) return;
-  if (target) target.focus({ preventScroll: true });
+  if (target) {
+    reveal(target);
+    target.focus();
+  }
   if (!target || document.activeElement !== target) fallbackFocus(top);
 }
 
@@ -320,12 +345,20 @@ function fieldBlock(heading, key, name, my) {
       const res = await field(key, name, page + 1);
       if (stale(my)) return;
       page = res.page;
+      // Each later page starts at a marker; Load more hands focus to it, at the text
+      // that was just appended rather than the field's distant heading.
+      let mark = null;
+      if (page > 1) {
+        mark = el("span", "pagemark num", `page ${page} of ${res.pages}`);
+        mark.tabIndex = -1;
+        pre.append(mark);
+      }
       pre.append(document.createTextNode(res.text));
       let text = plural(res.chars, "character", "characters");
       if (res.pages > 1) text += page === 1 ? ` · page 1 of ${res.pages}` : ` · pages 1–${page} of ${res.pages}`;
       meta.textContent = text;
       const done = page >= res.pages;
-      if (done && more.contains(document.activeElement)) h.focus({ preventScroll: true });
+      if (mark && more.contains(document.activeElement)) mark.focus();
       more.hidden = done;
       more.textContent = `Load more · page ${page + 1} of ${res.pages}`;
     } catch (err) {

@@ -1814,3 +1814,93 @@ def test_a_partial_summary_names_its_omitted_range(tmp_path):
     assert [key for key, _ in report["omitted"]] == [gap["first_key"], gap["last_key"]]
     for _, label in report["omitted"]:
         assert re.fullmatch(r"T\d+|(Sub-call|Stream request|Loop entry) \d\d:\d\d", label), label
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_closing_brings_an_opener_scrolled_away_back_into_view(page):
+    driven, key = page
+    report = json.loads(
+        driven.run(
+            f"""
+            const row = await until(() => document.querySelector('.arow[data-call="{key}:call:1"]'));
+            await wait(300);
+            row.click();
+            const insp = document.getElementById("insp");
+            await until(() => !insp.hidden && insp.textContent.includes("Changed line"));
+            const stream = document.getElementById("stream");
+            stream.scrollTop += 3 * stream.clientHeight;
+            await wait(400);
+            const away = row.getBoundingClientRect().bottom < stream.getBoundingClientRect().top;
+            document.getElementById("insp-close").click();
+            await until(() => insp.hidden);
+            await wait(200);
+            const a = document.activeElement;
+            const r = a.getBoundingClientRect();
+            const box = stream.getBoundingClientRect();
+            const head = a.closest(".tb").querySelector(".tb-h").getBoundingClientRect();
+            return JSON.stringify({{
+              away,
+              same: a === row,
+              inView: r.top >= box.top && r.bottom <= box.bottom,
+              clear: r.top >= head.bottom,
+            }});
+            """
+        )
+    )
+    assert report == {"away": True, "same": True, "inView": True, "clear": True}
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_load_more_hands_focus_to_the_appended_page(tmp_path):
+    rec = fixtures._Recorder(parse_epoch(fixtures.FIXTURE_BASE))
+    rec.begin_life()
+    text = "".join(f"line {n}: text of the file\n" for n in range(1, 1701))
+    rec.turn_entry("Read the file.", "", [("read_file", {}, text)])
+    rec.turn_entry("Done.", "", [("list_dir", {"path": "."}, fixtures.LISTING)])
+    rec.end_life("Read the file.")
+    runtime = _indexed(tmp_path / "long-result", rec)
+    with serving({1: runtime}, worker_enabled=False) as server:
+        key = _turn_keys(server)[0]
+        pages = get(server, f"/api/field?host=1&key={key}&field=result:1&page=1")["pages"]
+        assert pages == 3
+        browser = _Browser(tmp_path)
+        try:
+            driven = _open(browser, server, f"&entry={key}&pin={key}:call:1")
+            reports = []
+            for _ in range(2):
+                driven.run(
+                    """
+                    const insp = document.getElementById("insp");
+                    const more = await until(() => [...insp.querySelectorAll("button")]
+                      .find((b) => b.textContent.startsWith("Load more") && !b.hidden));
+                    more.focus();
+                    return 1;
+                    """
+                )
+                driven.press("Enter")
+                reports.append(
+                    json.loads(
+                        driven.run(
+                            """
+                            await until(() => document.activeElement.matches(".pagemark"));
+                            await wait(100);
+                            const a = document.activeElement;
+                            const box = document.getElementById("insp-body").getBoundingClientRect();
+                            const r = a.getBoundingClientRect();
+                            const more = [...document.querySelectorAll("#insp button")]
+                              .some((b) => b.textContent.startsWith("Load more") && !b.hidden);
+                            const next = a.nextSibling ? a.nextSibling.textContent.slice(0, 12) : "";
+                            return JSON.stringify({
+                              mark: a.textContent, next,
+                              inView: r.top >= box.top && r.bottom <= box.bottom,
+                              more,
+                            });
+                            """
+                        )
+                    )
+                )
+        finally:
+            browser.close()
+    assert reports[0]["mark"] == "page 2 of 3" and reports[0]["inView"] and reports[0]["more"]
+    assert reports[1]["mark"] == "page 3 of 3" and reports[1]["inView"]
+    assert reports[1]["more"] is False

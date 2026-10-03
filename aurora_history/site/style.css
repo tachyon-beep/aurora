@@ -285,6 +285,8 @@ details.ledger li { overflow-wrap: anywhere; }
 .insp-b { flex: 1; min-height: 0; padding: 14px 16px; overflow: auto; display: grid; gap: 12px; align-content: start; font-size: 13px; }
 .insp-b pre { margin: 0; padding: 10px; background: var(--ink-0); border: 1px solid var(--rule); border-radius: 6px; font: 15px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .insp-b.nowrap pre { white-space: pre; overflow-wrap: normal; overflow-x: auto; }
+/* Where a later page of a field begins: a focus stop, kept out of selected text. */
+.insp-b .pagemark { display: inline-block; margin: 0 4px; padding: 0 6px; border: 1px dashed var(--rule-2); border-radius: 4px; font: 600 11px/1.6 var(--sans); color: var(--paper-dim); user-select: none; }
 .insp-b .ph { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .insp-b .ph b { font-family: var(--mono); color: var(--act); }
 .insp-b .mk { font-size: 11px; font-weight: 650; color: var(--act); border: 1px solid currentColor; border-radius: 999px; padding: 0 6px; }
