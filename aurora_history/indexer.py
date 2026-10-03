@@ -9,7 +9,10 @@ entries already read from the live file are moved to the archive with their keys
 sequence numbers unchanged, and only the lines the live file never showed are added.
 A live file whose first line names an archived generation is waiting to be truncated,
 and a new generation seen before the old one's archive is listed is left unread until
-that archive arrives, so no line is indexed twice and none is read out of order.
+that archive arrives, so no line is indexed twice and none is read out of order. An
+archive that is still not listed five minutes on is taken as lost, as when the
+transcript volume is replaced: the waiting generation is retired with its entries kept,
+and the new one is read.
 
 Each cycle ends by recording a revision whenever the entry bound, the segment inventory
 or the tombstone manifest changed, with the lives and placement computed for it.
@@ -59,6 +62,7 @@ NOT_REGULAR_CYCLES = 2
 NOT_REGULAR_META = "tombstones_not_regular"
 STEPS = ("tombstones", "archives", "live")
 ARCHIVE_NOT_FOUND = "archive not found; entries retained"
+WAIT_FOR_ARCHIVE_SECONDS = 300
 CORRUPT_TEXT = "archive could not be decompressed"
 CORRUPT_ARCHIVE = (gzip.BadGzipFile, EOFError, zlib.error)
 _TOMBSTONE_STAMP = re.compile(r"^incarnation-(\d{8}_\d{6}_\d{6})-")
@@ -97,7 +101,10 @@ PRESENT_TOMBSTONES = (
     "SELECT label, epoch, COALESCE(sha256, '') AS sha, ending_kind FROM tombstones"
     " WHERE present = 1"
 )
-SEGMENT_MANIFEST = "SELECT name, size, sha256, present FROM segments ORDER BY name"
+SEGMENT_MANIFEST = (
+    "SELECT name, CASE WHEN kind = 'live' THEN NULL ELSE size END AS size, sha256, present,"
+    " error FROM segments ORDER BY name"
+)
 TOMBSTONE_MANIFEST = "SELECT label, epoch, sha256, present FROM tombstones ORDER BY label"
 
 
@@ -273,6 +280,8 @@ class Indexer:
             with _write(conn):
                 self.store.set_meta(conn, "waiting_for_archive", waiting)
                 self.store.set_meta(conn, "live_complete", complete)
+                if not waiting:
+                    self.store.set_meta(conn, "waiting_since", None)
             revision, changed = self._revise(conn)
             self._state = {
                 "new_entries": self._new,
@@ -504,10 +513,13 @@ class Indexer:
         """Index one in-order archive, moving into it the live generation it holds.
 
         Archives are processed in name order and the recorder archives each generation
-        before the next, so an in-order archive that does not hold the live generation
-        can only mean that generation's own archive was lost or could not be read. The
-        generation is then retired with its entries kept and marked, rather than leaving
-        the live file waiting for an archive that cannot arrive in order.
+        before the next, so an in-order archive that starts a generation not yet seen
+        and does not hold the live one can only mean that the live generation's own
+        archive was lost or could not be read. The generation is then retired with its
+        entries kept and marked, rather than leaving the live file waiting for an
+        archive that cannot arrive in order. An archive with no lines says nothing
+        about any generation, and the archive of a generation already retired that way
+        arrives late: its entries move into it, as the live generation's would.
         """
         fetched = self._fetch_archive(conn, info)
         if fetched is None:
@@ -519,6 +531,7 @@ class Indexer:
 
         live_head = self.store.get_meta(conn, "live_head")
         archived = self.store.get_meta(conn, "archived_heads", [])
+        late = head is not None and head != live_head and self._retired(conn, head)
         with _write(conn):
             conn.execute(
                 "INSERT OR REPLACE INTO segments(name, kind, size, sha256, head, present, ingested)"
@@ -526,10 +539,10 @@ class Indexer:
                 (info.name, info.size, digest, head, self.clock()),
             )
             generation = []
-            if head is not None and head == live_head:
+            if head is not None and (head == live_head or late):
                 generation = conn.execute(
                     "SELECT seq, sha FROM entries WHERE segment = ? ORDER BY seq",
-                    (live_segment(live_head),),
+                    (live_segment(head),),
                 ).fetchall()
             remapped = 0
             remapping = bool(generation)
@@ -554,10 +567,26 @@ class Indexer:
                 heads.append(head)
             if head is not None and head == live_head:
                 self._retire_generation(conn, live_head)
-            elif live_head is not None and live_head not in archived:
+            elif late:
+                self._drop_empty_segment(conn, live_segment(head))
+            elif head is not None and head not in archived and live_head not in (None, *archived):
                 heads.append(live_head)
                 self._retire_generation(conn, live_head, ARCHIVE_NOT_FOUND)
             self.store.set_meta(conn, "archived_heads", heads)
+
+    def _retired(self, conn, head: str) -> bool:
+        """Whether a generation was retired because its archive was not found."""
+        row = conn.execute(
+            "SELECT 1 FROM segments WHERE name = ? AND kind = 'live' AND error = ?",
+            (live_segment(head), ARCHIVE_NOT_FOUND),
+        ).fetchone()
+        return row is not None
+
+    def _drop_empty_segment(self, conn, name: str) -> None:
+        """Forget a live segment once none of its entries are left in it."""
+        left = conn.execute("SELECT COUNT(*) FROM entries WHERE segment = ?", (name,)).fetchone()[0]
+        if not left:
+            conn.execute("DELETE FROM segments WHERE name = ?", (name,))
 
     def _retire_generation(self, conn, head: str, error: str | None = None) -> None:
         """The live generation will not be read again: read the live file afresh."""
@@ -566,11 +595,8 @@ class Indexer:
         self.store.set_meta(conn, "live_line", 0)
         self.store.set_meta(conn, "waiting_for_archive", False)
         name = live_segment(head)
-        left = conn.execute("SELECT COUNT(*) FROM entries WHERE segment = ?", (name,)).fetchone()[0]
-        if left:
-            conn.execute("UPDATE segments SET present = 0, error = ? WHERE name = ?", (error, name))
-        else:
-            conn.execute("DELETE FROM segments WHERE name = ?", (name,))
+        conn.execute("UPDATE segments SET present = 0, error = ? WHERE name = ?", (error, name))
+        self._drop_empty_segment(conn, name)
 
     # Step 3: the live file.
 
@@ -580,6 +606,12 @@ class Indexer:
         No head with at least MAX_LINE_BYTES in the file means the first line is longer
         than any line can be, since a source hashes no further; that is reported rather
         than waited on as a line still being written.
+
+        A new generation waits for the previous one's archive. The wait starts when it
+        is first seen (``waiting_since``), and once WAIT_FOR_ARCHIVE_SECONDS have passed
+        with the archives listed this cycle and still none holding it, the previous
+        generation is retired as an in-order archive would retire it, and the new one
+        is read. A wait is never ended by a listing that failed.
         """
         live_head = self.store.get_meta(conn, "live_head")
         live_offset = self.store.get_meta(conn, "live_offset", 0)
@@ -595,7 +627,11 @@ class Indexer:
             return False, False
         if head != live_head:
             if live_head is not None and live_head not in archived:
-                return True, False
+                if not self._waited(conn):
+                    return True, False
+                with _write(conn):
+                    self.store.set_meta(conn, "archived_heads", [*archived, live_head])
+                    self._retire_generation(conn, live_head, ARCHIVE_NOT_FOUND)
             live_head, live_offset, live_line = head, 0, 0
             with _write(conn):
                 self.store.set_meta(conn, "live_head", head)
@@ -633,6 +669,17 @@ class Indexer:
                 break
             chunk = self.source.read_live(live_offset, self.live_chunk_bytes)
         return False, chunk.head == head and live_offset == chunk.size
+
+    def _waited(self, conn) -> bool:
+        """Whether the wait for the previous generation's archive is over: started now if
+        it was not, and over once it has lasted long enough with the archives listed."""
+        now = self.clock()
+        since = self.store.get_meta(conn, "waiting_since")
+        if since is None:
+            with _write(conn):
+                self.store.set_meta(conn, "waiting_since", now)
+            return False
+        return now - since >= WAIT_FOR_ARCHIVE_SECONDS and self._errors["archives"] is None
 
     # Step 4: one line.
 

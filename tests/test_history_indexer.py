@@ -11,10 +11,11 @@ import pytest
 import proxy
 from aurora_history import sources
 from aurora_history.fixtures import ARCHIVE_NAME, LIVE_NAME, UNREADABLE_LINE, build_fixture
-from aurora_history.indexer import Indexer
+from aurora_history.indexer import ARCHIVE_NOT_FOUND, WAIT_FOR_ARCHIVE_SECONDS, Indexer
 from aurora_history.records import entry_key
 from aurora_history.sources import DirectorySource, SourceUnavailable
 from aurora_history.store import Store
+from tests.test_history_summaries import Clock
 
 NEXT_STAMP = "20260928_130000"
 EARLY_STAMP = "20260901_000000"
@@ -919,6 +920,7 @@ def test_unchanged_tombstones_share_one_manifest_row(host):
     assert len(revisions) == 51
     assert len({row["tombstones"] for row in revisions}) == 1
     segments = {row["segments"] for row in revisions}
+    assert len(segments) == 1
     (count,) = _rows(host.store, "SELECT COUNT(*) AS n FROM manifests")
     assert count["n"] == 1 + len(segments)
     tombstones = revisions[0]["tombstones"]
@@ -1130,3 +1132,187 @@ def test_first_line_over_the_limit_is_reported(tmp_path, monkeypatch):
 
     assert result["errors"]["live"] == {"reason": "bad_response", "detail": "line too long"}
     assert result["live_complete"] is False
+
+
+def _meta(store, name):
+    with closing(store.connect()) as conn:
+        return store.get_meta(conn, name)
+
+
+def _replace_volume(host: Host, *lines: bytes) -> None:
+    """The transcript volume replaced: every archive gone and a fresh live file."""
+    for path in host.fixture.transcripts.iterdir():
+        path.unlink()
+    _append(host.live, *lines)
+
+
+def test_replaced_volume_retires_the_waiting_generation_after_the_wait(host):
+    clock = Clock(1_000_000.0)
+    indexer = host.indexer(clock=clock)
+    indexer.cycle()
+    before = _keys(host.store)
+    (segment,) = _rows(host.store, "SELECT name, head FROM segments WHERE kind = 'live'")
+    _replace_volume(host, _extra(1), _extra(2), _extra(3))
+
+    waiting = indexer.cycle()
+    assert waiting["waiting_for_archive"] is True and waiting["new_entries"] == 0
+    assert _meta(host.store, "waiting_since") == clock.now
+    clock.now += WAIT_FOR_ARCHIVE_SECONDS - 1
+    still = indexer.cycle()
+    assert still["waiting_for_archive"] is True and still["new_entries"] == 0
+
+    clock.now += 1
+    result = indexer.cycle()
+
+    assert result["error"] is None
+    assert result["waiting_for_archive"] is False
+    assert result["live_complete"] is True
+    assert result["new_entries"] == 3
+    assert indexer.state()["waiting_for_archive"] is False
+    keys = _keys(host.store)
+    assert {key: keys[key] for key in before} == before
+    newest = _rows(host.store, "SELECT sha FROM entries ORDER BY seq DESC LIMIT 3")
+    assert [row["sha"] for row in reversed(newest)] == [_sha(_extra(n)) for n in (1, 2, 3)]
+    (old,) = _rows(host.store, "SELECT * FROM segments WHERE name = ?", segment["name"])
+    assert old["present"] == 0 and old["error"] == ARCHIVE_NOT_FOUND
+    assert segment["head"] in _meta(host.store, "archived_heads")
+    assert _meta(host.store, "waiting_since") is None
+    _append(host.live, _extra(4))
+    assert indexer.cycle()["new_entries"] == 1
+
+
+def test_wait_is_not_ended_while_the_archives_cannot_be_listed(host):
+    class Unlisted(_PassThrough):
+        listing = True
+
+        def list_archives(self):
+            if not self.listing:
+                raise SourceUnavailable("unreachable", "archives unavailable")
+            return self.inner.list_archives()
+
+    clock = Clock(1_000_000.0)
+    source = Unlisted(host.source)
+    indexer = Indexer(host.store, source, host.state / "segments", clock=clock)
+    indexer.cycle()
+    _replace_volume(host, _extra(1))
+    source.listing = False
+    assert indexer.cycle()["waiting_for_archive"] is True
+
+    clock.now += 2 * WAIT_FOR_ARCHIVE_SECONDS
+    assert indexer.cycle()["waiting_for_archive"] is True
+    source.listing = True
+    result = indexer.cycle()
+    assert result["waiting_for_archive"] is False and result["new_entries"] == 1
+
+
+def test_wait_ended_by_an_archive_starts_afresh_next_time(host):
+    clock = Clock(1_000_000.0)
+    indexer = host.indexer(clock=clock)
+    indexer.cycle()
+    old_generation = host.live.read_bytes()
+    host.live.write_bytes(_extra(1) + b"\n")
+    assert indexer.cycle()["waiting_for_archive"] is True
+    clock.now += WAIT_FOR_ARCHIVE_SECONDS - 10
+    _archive(host, old_generation)
+    assert indexer.cycle()["waiting_for_archive"] is False
+    assert _meta(host.store, "waiting_since") is None
+
+    newer = host.live.read_bytes()
+    host.live.write_bytes(_extra(2) + b"\n")
+    assert indexer.cycle()["waiting_for_archive"] is True
+    clock.now += WAIT_FOR_ARCHIVE_SECONDS - 10
+    assert indexer.cycle()["waiting_for_archive"] is True
+    _archive(host, newer, stamp="20260928_140000")
+    result = indexer.cycle()
+    assert result["waiting_for_archive"] is False and result["new_entries"] == 1
+    (live,) = _rows(
+        host.store,
+        "SELECT error FROM segments WHERE kind = 'archive' AND name LIKE ?",
+        "%20260928_140000%",
+    )
+    assert live["error"] is None
+
+
+def test_late_archive_of_a_retired_generation_keeps_the_live_one(host):
+    """The archive of a generation retired after the wait arrives after all: its entries
+    move into it, nothing is indexed twice, and the live generation is still read."""
+    clock = Clock(1_000_000.0)
+    indexer = host.indexer(clock=clock)
+    indexer.cycle()
+    count = len(_keys(host.store))
+    old_generation = host.live.read_bytes()
+    (segment,) = _rows(host.store, "SELECT name FROM segments WHERE kind = 'live'")
+    retired = _rows(host.store, "SELECT seq, sha FROM entries WHERE segment = ?", segment["name"])
+    host.live.write_bytes(_extra(1) + b"\n")
+    indexer.cycle()
+    clock.now += WAIT_FOR_ARCHIVE_SECONDS
+    assert indexer.cycle()["new_entries"] == 1
+    with closing(host.store.connect()) as conn:
+        with pytest.raises(LookupError):
+            indexer.raw_line(conn, retired[0]["seq"])
+
+    _archive(host, old_generation)
+    _append(host.live, _extra(2))
+    result = indexer.cycle()
+
+    assert result["error"] is None and result["waiting_for_archive"] is False
+    assert result["new_entries"] == 1
+    assert len(_keys(host.store)) == count + 2
+    assert not _rows(host.store, "SELECT seq FROM entries WHERE segment = ?", segment["name"])
+    assert not _rows(host.store, "SELECT name FROM segments WHERE name = ?", segment["name"])
+    (live,) = _rows(host.store, "SELECT * FROM segments WHERE kind = 'live' AND present = 1")
+    assert live["error"] is None
+    _append(host.live, _extra(3))
+    assert indexer.cycle()["new_entries"] == 1
+    with closing(host.store.connect()) as conn:
+        for row in retired:
+            assert _sha(indexer.raw_line(conn, row["seq"])) == row["sha"]
+
+
+def test_empty_archive_does_not_retire_the_live_generation(host):
+    indexer = host.indexer()
+    indexer.cycle()
+    (segment,) = _rows(host.store, "SELECT name, head FROM segments WHERE kind = 'live'")
+    _archive(host, b"", stamp="20991231_000000")
+
+    for n in range(3):
+        _append(host.live, _extra(n))
+        result = indexer.cycle()
+        assert result["new_entries"] == 1
+        assert result["waiting_for_archive"] is False and result["live_complete"] is True
+
+    (live,) = _rows(host.store, "SELECT * FROM segments WHERE name = ?", segment["name"])
+    assert live["present"] == 1 and live["error"] is None
+    assert segment["head"] not in _meta(host.store, "archived_heads")
+    assert _meta(host.store, "live_head") == segment["head"]
+
+
+def test_appending_to_the_live_file_shares_one_segments_manifest(host):
+    indexer = host.indexer()
+    indexer.cycle()
+    (count,) = _rows(host.store, "SELECT COUNT(*) AS n FROM manifests")
+
+    for n in range(50):
+        _append(host.live, _extra(n, minute=31))
+        assert indexer.cycle()["changed"] is True
+
+    (after,) = _rows(host.store, "SELECT COUNT(*) AS n FROM manifests")
+    assert after["n"] - count["n"] <= 1
+    revisions = _rows(host.store, "SELECT segments FROM revisions ORDER BY id")
+    assert len({row["segments"] for row in revisions}) == 1
+    first = revisions[0]["segments"]
+    (body,) = _rows(host.store, "SELECT body FROM manifests WHERE hash = ?", first)
+    rows = {row[0]: row for row in json.loads(body["body"])}
+    live = next(name for name in rows if name.startswith("live:"))
+    assert rows[live][1] is None
+
+
+def test_segment_inventory_changes_still_make_a_new_segments_manifest(host):
+    indexer = host.indexer()
+    indexer.cycle()
+    first = _rows(host.store, "SELECT segments FROM revisions ORDER BY id DESC LIMIT 1")[0]
+    (host.fixture.transcripts / ARCHIVE_NAME).unlink()
+
+    assert indexer.cycle()["changed"] is True
+    second = _rows(host.store, "SELECT segments FROM revisions ORDER BY id DESC LIMIT 1")[0]
+    assert second["segments"] != first["segments"]
