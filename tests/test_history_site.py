@@ -2288,3 +2288,88 @@ def test_header_space_is_released_at_a_short_viewport(tmp_path):
     assert not revealed["away"] and revealed["shown"] == revealed["height"]
     assert revealed["crumb"] == again["crumb"]
     assert not large["release"] and not large["unstick"] and not large["away"]
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_a_keyboard_retry_of_a_one_page_field_keeps_focus_on_the_field(page):
+    driven, key = page
+    driven.run(
+        f"""
+        const row = await until(() => document.querySelector('.arow[data-call="{key}:call:1"]'));
+        await wait(300);
+        {_failing("/api/field")}
+        row.click();
+        const insp = document.getElementById("insp");
+        const field = () => [...insp.querySelectorAll(".ifield")]
+          .find((f) => f.querySelector("h3").textContent === "Arguments");
+        await until(() => field() && field().textContent.includes("Couldn't load this field"));
+        window.__failing = null;
+        [...field().querySelectorAll("button")].find((b) => b.textContent === "Retry").focus();
+        return 1;
+        """
+    )
+    driven.press("Enter")
+    report = json.loads(
+        driven.run(
+            """
+            const insp = document.getElementById("insp");
+            const field = [...insp.querySelectorAll(".ifield")]
+              .find((f) => f.querySelector("h3").textContent === "Arguments");
+            await until(() => !field.textContent.includes("Couldn't load"));
+            await wait(200);
+            const a = document.activeElement;
+            const r = a.getBoundingClientRect();
+            const box = document.getElementById("insp-body").getBoundingClientRect();
+            return JSON.stringify({
+              tag: a.tagName,
+              heading: a === field.querySelector("h3"),
+              inView: r.top >= box.top && r.bottom <= box.bottom,
+            });
+            """
+        )
+    )
+    assert report == {"tag": "H3", "heading": True, "inView": True}
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_a_life_chosen_in_overview_outlasts_a_navigation_still_loading(served, page):
+    _, server = served
+    driven, key = page
+    life5 = _lives(server)[4]["identity"]
+    driven.run(
+        f"""
+        await until(() => document.querySelector('.tb[data-key="{key}"]'));
+        await wait(300);
+        {_slow("/api/stream")}
+        // A Turns navigation to a life that is not mounted, still loading ...
+        const st = await import("/static/stream.js");
+        window.__pending = st.goTo({{ life: {json.dumps(life5)} }}, {{ reload: true }});
+        await until(() => !document.getElementById("loadstate").hidden);
+        // ... while the reader opens Overview and chooses Life 1 there.
+        document.getElementById("tab-ov").click();
+        await until(() => document.querySelectorAll(".ov-life").length);
+        document.querySelector('#tree .lifeitem[data-life="first"]').focus();
+        return 1;
+        """
+    )
+    driven.press("Enter")
+    report = json.loads(
+        driven.run(
+            """
+            const landed = await window.__pending;
+            await wait(500);
+            const app = await import("/static/app.js");
+            return JSON.stringify({
+              url: decodeURIComponent(location.search),
+              link: decodeURIComponent(app.pageUrl({ rev: false })),
+              life: app.S.pos.life,
+              current: document.querySelector(".ov-life.cur").dataset.life,
+              loading: document.getElementById("loadstate").hidden,
+              landed,
+            });
+            """
+        )
+    )
+    assert "life=first" in report["url"] and "life=first" in report["link"], report
+    assert report["life"] == "first" and report["current"] == "first"
+    assert report["loading"] is True and report["landed"] is False

@@ -3,10 +3,10 @@
    Scrolling Overview never changes the current life; a life chosen here becomes the
    current life, and Turns moves to it only when Turns is shown again. */
 import { $, button, count, el, ending, esc, lifeName, plural, span, stream } from "./dom.js";
-import { aborted, api, query, renderNotices, replaceUrl, S } from "./app.js";
+import { abortChannels, aborted, api, query, renderNotices, replaceUrl, S } from "./app.js";
 import { checkEdges as checkStreamEdges, focusHeading, goTo, openTombstone, ordinalOf, rememberLife } from "./stream.js";
 import { labelCitations, openLedger, renderSummary } from "./summary.js";
-import { flash, posTurn, updateHeader } from "./header.js";
+import { flash, posTurn, setLoading, updateHeader } from "./header.js";
 import { followMarker, markNav, onReadingLifeChange, resumeLife } from "./navigator.js";
 import { closePreview } from "./preview.js";
 // ---------------------------------------------------------------- constants
@@ -510,6 +510,10 @@ export function selectLife(identity) {
   const st = ovState();
   st.life = identity;
   if (!S.pos || S.pos.life !== identity) {
+    // A Turns navigation still loading would land after this choice and overrule it.
+    S.navSeq += 1;
+    abortChannels("target");
+    setLoading(null);
     const saved = st.turnsPos;
     if (saved && saved.life === identity && saved.el && saved.el.isConnected) S.pos = saved;
     else S.pos = chosenPosition(identity);
