@@ -1316,10 +1316,9 @@ def test_a_model_error_message_keeps_the_model_swap_path(live_upstream):
 @pytest.mark.parametrize(
     "status, body, expected",
     [
-        (402, b"<html>payment required acct-9</html>", "transient"),
-        (500, b'{"detail": "boom", "user_id": "acct-9"}', "transient"),
-        (400, b'{"error": "plain string"}', "invalid_request"),
+        (500, b'{"user_id": "acct-9"}', "transient"),
         (400, b'{"error": {"message": 5}}', "invalid_request"),
+        (400, b"[1, 2]", "invalid_request"),
         (503, b"", "transient"),
     ],
 )
@@ -1336,7 +1335,7 @@ def test_a_redirect_is_refused_not_followed_and_not_relayed(live_upstream, capsy
     final = _StubUpstream(200, [], b'{"choices": []}')
     try:
         location = final.url + "/chat/completions"
-        _, path = live_upstream(302, [("Location", location)], b"moved")
+        _, path = live_upstream(302, [("Location", location)], b"")
         response = _post(path, {"model": "m", "messages": []})
     finally:
         final.close()
@@ -1364,11 +1363,13 @@ def test_error_message_and_body_are_capped(live_upstream):
     _, path = live_upstream(400, [], huge.encode())
     response = _post(path, {"model": "m", "messages": []})
     assert len(response.json()["error"]["message"]) == proxy.ERROR_MESSAGE_MAX
-    # a body past the read cap is cut before parsing and so is not valid JSON
+    # a body past the read cap is cut before parsing, so it is not valid JSON
+    # and relays as capped text
     over = b'{"error": {"message": "x"}, "pad": "' + b"p" * (proxy.ERROR_BODY_READ_MAX + 10) + b'"}'
     _, path = live_upstream(400, [], over)
     response = _post(path, {"model": "m", "messages": []})
-    assert response.json() == {"error": {"message": "upstream error", "code": 400}}
+    message = response.json()["error"]["message"]
+    assert message.startswith('{"error"') and len(message) == proxy.ERROR_MESSAGE_MAX
 
 
 def test_the_stderr_copy_of_an_error_body_is_capped(live_upstream, capsys):
@@ -1410,3 +1411,101 @@ def test_a_streamed_success_keeps_its_content_type(live_upstream):
     response = _post(path, {"model": "m", "messages": [], "stream": True})
     assert response.headers["content-type"] == "text/event-stream"
     assert "set-cookie" not in response.headers and "cf-ray" not in response.headers
+
+
+@pytest.mark.parametrize(
+    "status, body, content_type, expected",
+    [
+        # base classification in the comment; none of these may change
+        (403, b'{"detail": "Insufficient credits"}', "application/json", "transient"),
+        (403, b"Insufficient credits", "text/plain", "transient"),
+        (
+            400,
+            b'{"error": {"message": "Request denied", "code": "insufficient_quota"}}',
+            "application/json",
+            "transient",
+        ),
+        (
+            404,
+            b'{"object": "error", "message": "The model `x` does not exist."}',
+            "application/json",
+            "model",
+        ),
+        (
+            403,
+            b'{"error": "Insufficient credits", "user_id": "acct-9"}',
+            "application/json",
+            "transient",
+        ),
+    ],
+)
+def test_other_error_shapes_keep_their_classification(
+    live_upstream, status, body, content_type, expected
+):
+    _, path = live_upstream(status, [("Content-Type", content_type)], body)
+    response = _post(path, {"model": "m", "messages": []})
+    assert response.status_code == status
+    assert b"acct-9" not in response.content
+    assert _classify_relayed(response) == expected
+
+
+def test_reason_and_message_sources_are_reduced(live_upstream):
+    body = (
+        b'{"error": {"message": "m", "code": "' + b"r" * 100 + b'", "metadata": {"raw": "x"}},'
+        b' "message": "top", "detail": "d"}'
+    )
+    _, path = live_upstream(400, [], body)
+    error = _post(path, {"model": "m", "messages": []}).json()["error"]
+    assert error == {"message": "m", "code": 400, "reason": "r" * 64}
+
+
+def test_a_model_phrase_only_in_metadata_is_not_relayed(live_upstream):
+    # Accepted loss: the phrase lives only in error.metadata.raw, which is
+    # never relayed, so the model-swap path is not taken.
+    body = (
+        b'{"error": {"message": "Provider returned error", "metadata": {"raw": "model not found"}}}'
+    )
+    _, path = live_upstream(400, [], body)
+    response = _post(path, {"model": "m", "messages": []})
+    assert _classify_relayed(response) == "invalid_request"
+
+
+def test_a_surrogate_error_still_settles_the_reservation(stream_factory, registry, monkeypatch):
+    def refused(request, timeout=None):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            400,
+            "Bad Request",
+            {},
+            io.BytesIO(b'{"error": {"message": "\\ud800", "type": "\\udfff"}}'),
+        )
+
+    monkeypatch.setattr("proxy.forward_open", refused)
+    path = stream_factory(max_tokens=400)
+    response = _post(path, {"model": "m", "messages": []})
+    assert response.status_code == 400
+    assert _used_tokens(registry) == 0
+
+
+def test_the_key_is_redacted_from_the_logged_exception(live_upstream, monkeypatch, capsys):
+    _, path = live_upstream(200, [], b"{}")
+    monkeypatch.setenv("LLM_API_KEY", "sk-secret-value\n")
+
+    def broken(request, timeout=None):
+        raise ValueError(f"bad header {request.get_header('Authorization')!r}")
+
+    monkeypatch.setattr("proxy.forward_open", broken)
+    response = _post(path, {"model": "m", "messages": []})
+    assert response.status_code == 500
+    err = capsys.readouterr().err
+    assert "sk-secret-value" not in err
+    assert "[key]" in err
+
+
+def test_lone_surrogates_in_message_and_type_relay_without_raising(live_upstream):
+    _, path = live_upstream(400, [], b'{"error": {"message": "\\ud800x", "type": "\\udfff"}}')
+    error = _post(path, {"model": "m", "messages": []}).json()["error"]
+    assert error["message"].endswith("x") and error["type"] == "?"
+    _, path = live_upstream(400, [], b'{"error": {"message": 5, "type": "\\ud800"}}')
+    error = _post(path, {"model": "m", "messages": []}).json()["error"]
+    assert error == {"message": "upstream error", "code": 400, "type": "?"}

@@ -41,6 +41,7 @@ RELAYED_HEADERS = ("content-type", "retry-after")
 ERROR_BODY_READ_MAX = 64 * 1024
 ERROR_MESSAGE_MAX = 2048
 ERROR_TYPE_MAX = 256
+ERROR_REASON_MAX = 64
 ERROR_LOG_MAX = 4096
 REDIRECT_LOG_MAX = 512
 REASONING_DELTA_FIELDS = ("reasoning", "reasoning_content")
@@ -264,31 +265,57 @@ def forward_open(req, timeout=60):
 
 def _capped_text(value, limit):
     """value encoded to at most limit bytes, cut on a character boundary."""
-    return value.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+    return value.encode("utf-8", errors="replace")[:limit].decode("utf-8", errors="ignore")
+
+
+def _error_fields(status, body):
+    """The reduced error object for an upstream error body."""
+    error = {"message": "upstream error", "code": status}
+    text = body.decode("utf-8", errors="replace")
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        parsed = None
+        if text.strip():
+            error["message"] = _capped_text(text, ERROR_MESSAGE_MAX)
+        return error
+    if not isinstance(parsed, dict):
+        return error
+    inner = parsed.get("error")
+    inner = inner if isinstance(inner, dict) else {}
+    for candidate in (
+        inner.get("message"),
+        parsed.get("message"),
+        parsed.get("detail"),
+        parsed.get("error"),
+    ):
+        if isinstance(candidate, str):
+            error["message"] = _capped_text(candidate, ERROR_MESSAGE_MAX)
+            break
+    if isinstance(inner.get("type"), str):
+        error["type"] = _capped_text(inner["type"], ERROR_TYPE_MAX)
+    reason = inner.get("code") if "code" in inner else parsed.get("code")
+    if isinstance(reason, str):
+        error["reason"] = _capped_text(reason, ERROR_REASON_MAX)
+    return error
 
 
 def sanitised_error(status, body, headers):
     """The error body and headers relayed to the agent for an upstream error.
 
-    A body whose error.message is a string is reduced to that message, the
-    status and the error type; every other key is dropped. Any other body is
-    replaced by a fixed message. The raw body goes to stderr, never onward.
+    The body is reduced to a message, the status, and an optional error type
+    and reason; every other field is dropped. A body with no usable message
+    is replaced by a fixed one. The raw body goes to stderr, never onward.
     """
     print(
         f"upstream error body ({status}): {body[:ERROR_LOG_MAX].decode('utf-8', errors='replace')}",
         file=sys.stderr,
         flush=True,
     )
-    error = {"message": "upstream error", "code": status}
     try:
-        parsed = json.loads(body.decode("utf-8"))
-    except (ValueError, RecursionError):
-        parsed = None
-    inner = parsed.get("error") if isinstance(parsed, dict) else None
-    if isinstance(inner, dict) and isinstance(inner.get("message"), str):
-        error = {"message": _capped_text(inner["message"], ERROR_MESSAGE_MAX), "code": status}
-        if isinstance(inner.get("type"), str):
-            error["type"] = _capped_text(inner["type"], ERROR_TYPE_MAX)
+        error = _error_fields(status, body)
+    except Exception:
+        error = {"message": "upstream error", "code": status}
     relayed = [("Content-Type", "application/json")]
     relayed += [(k, v) for k, v in passthrough_headers(headers) if k.lower() == "retry-after"]
     return json.dumps({"error": error}).encode("utf-8"), relayed
@@ -657,7 +684,15 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             )
             upstream_refused = True
         except Exception as e:
-            print(f"proxy error: {e!r}", file=sys.stderr, flush=True)
+            detail = repr(e)
+            if target_key:
+                for form in (
+                    target_key,
+                    repr(target_key)[1:-1],
+                    repr(repr(target_key)[1:-1])[1:-1],
+                ):
+                    detail = detail.replace(form, "[key]")
+            print(f"proxy error: {detail}", file=sys.stderr, flush=True)
             response_code = 500
             response_body = json.dumps({"error": {"message": "proxy error"}}).encode("utf-8")
             response_headers = [("Content-Type", "application/json")]
