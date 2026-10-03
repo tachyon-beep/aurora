@@ -51,7 +51,25 @@ def test_context_length_message_is_not_a_model_error():
 
 def test_permanent_4xx_faults_are_invalid_request_not_transient():
     assert chassis.classify_error(_StatusError("payload too large", 413)) == "invalid_request"
-    assert chassis.classify_error(_StatusError("unauthorized", 401)) == "invalid_request"
+    assert chassis.classify_error(_StatusError("forbidden", 403)) == "invalid_request"
+
+
+def test_unauthorized_is_transient():
+    """A missing or revoked key is a fault of the environment, not of the request."""
+    assert chassis.classify_error(_StatusError("unauthorized", 401)) == "transient"
+
+
+def test_unauthorized_pauses_instead_of_repairing(monkeypatch):
+    monkeypatch.setenv("LLM_MODEL", "other/model")
+    poisoned = [{"role": "system", "content": "s"}]
+    client, completions = _client([_StatusError("No auth credentials found", 401)] * 10)
+    api_kwargs = {"model": "m", "messages": list(poisoned)}
+
+    with pytest.raises(chassis.EnvironmentFailure):
+        chassis.create_with_recovery(client, api_kwargs, poisoned, sleep=lambda s: None)
+
+    assert len(completions.calls) == chassis.TRANSIENT_RETRIES + 1
+    assert api_kwargs["model"] == "m"
 
 
 def test_retryable_4xx_faults_stay_transient():

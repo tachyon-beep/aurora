@@ -58,7 +58,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      therefore lives at most one lineage segment — consistent with the never-self-sealing rule.
      The chassis is also the resilience layer: it repairs tool-call pairing in the send view
      (never the in-memory history), classifies API failures (transient failures retry with
-     backoff and exit 44; an invalid model falls back to the environment default; unrepairable
+     backoff and exit 44 (a 402, an exhaustion message, or a 401 for a missing or revoked key); an invalid model falls back to the environment default; unrepairable
      requests end the incarnation), and on an unrecoverable fault writes a factual synthetic
      tombstone, archives and deletes the saved session, and exits 43. The watchdog treats 43
      like a `done` (archive and reset), pauses on 44, and treats clustered exit-0 restarts as

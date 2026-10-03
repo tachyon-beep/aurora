@@ -77,6 +77,13 @@ def test_reasoning_effort_accepts_listed_levels(monkeypatch):
         assert chassis.reasoning_effort() == level
 
 
+def test_reasoning_effort_levels_match_the_recorder():
+    import recorder_streams
+
+    assert chassis.REASONING_EFFORT_LEVELS == recorder_streams.REASONING_EFFORT_LEVELS
+    assert "minimal" in chassis.REASONING_EFFORT_LEVELS
+
+
 def test_reasoning_effort_rejects_unlisted_values(monkeypatch):
     for value in ("maximum", "11", "true", " "):
         monkeypatch.setenv("REASONING_EFFORT", value)

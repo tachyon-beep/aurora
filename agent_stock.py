@@ -387,7 +387,7 @@ def compact(discard: bool = False) -> str:
     time instead.
 
     Args:
-        discard: Pass true to delete the oldest messages until roughly COMPACT_KEEP_FRACTION of the window budget remains. System messages, the first user message, and the newest message are kept. Deleted messages are gone from this incarnation's memory.
+        discard: Pass true to delete the oldest messages until the kept messages occupy roughly COMPACT_KEEP_FRACTION of the window budget. System messages, the first user message, and the newest message are kept. Deleted messages are gone from this incarnation's memory.
     """
     try:
         budget = int(os.environ.get("CONTEXT_WINDOW_TOKENS", "120000"))

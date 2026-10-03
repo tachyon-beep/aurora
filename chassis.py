@@ -10,7 +10,7 @@ from openai import OpenAI
 
 CONTEXT_WINDOW_TOKENS = int(os.getenv("CONTEXT_WINDOW_TOKENS", "120000"))
 
-REASONING_EFFORT_LEVELS = ("none", "low", "medium", "high")
+REASONING_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high")
 REASONING_EFFORT = ""
 
 LLM_SOCKET_PATH = os.getenv("LLM_SOCKET_PATH", "/llm/sock/core.sock")
@@ -213,9 +213,11 @@ def classify_error(exc):
     "model" and "does not exist") is a model error. A spent credit balance is
     transient whatever status carries it, by 402 or by an EXHAUSTION_PHRASES
     message: the request is well formed and repairing it changes nothing.
-    Any other status from 400 up to (but not including) 500, except 402, 408
-    and 429, is a permanent request fault. 402, 408, 429, 5xx, and missing
-    status codes are transient.
+    Any other status from 400 up to (but not including) 500, except 401, 402,
+    408 and 429, is a permanent request fault. 401 is transient: a missing, wrong,
+    or revoked key leaves the request blameless, so the lineage pauses instead
+    of repairing and ending. 402, 408, 429, 5xx, and missing status codes are
+    transient.
     """
     status = getattr(exc, "status_code", None)
     text = str(exc).lower()
@@ -228,7 +230,7 @@ def classify_error(exc):
         return "model"
     if any(phrase in text for phrase in EXHAUSTION_PHRASES):
         return "transient"
-    if status is not None and 400 <= status < 500 and status not in (402, 408, 429):
+    if status is not None and 400 <= status < 500 and status not in (401, 402, 408, 429):
         return "invalid_request"
     return "transient"
 
