@@ -361,3 +361,54 @@ def test_console_source_does_not_request_an_unchanged_link_again(fixture, consol
     path.write_text("ended deliberately.")
     remote.list_tombstones()
     assert remote.read_tombstone(PLANTED[0]) == b"ended deliberately."
+
+
+IN_ROOT = "incarnation-29990101_000000_000000-3.txt"
+SOURCE_TEXT = "def count_words(text: str) -> int:\n    return len(text.split())\n"
+
+
+def _plant_in_root_link(fixture):
+    """A tombstone name linked to a regular file inside the telemetry mirror."""
+    (fixture.telemetry / "work" / "agent.py").write_text(SOURCE_TEXT)
+    (_tombstones(fixture) / IN_ROOT).symlink_to("../agent.py")
+
+
+def test_console_source_reports_a_link_to_a_file_in_the_mirror_as_not_regular(fixture, console):
+    _plant_in_root_link(fixture)
+    remote = ConsoleSource(console, TOKEN)
+
+    assert IN_ROOT in {info.label for info in remote.list_tombstones()}
+    with pytest.raises(SourceUnavailable) as raised:
+        remote.read_tombstone(IN_ROOT)
+    assert (raised.value.reason, raised.value.detail) == ("not_regular", IN_ROOT)
+
+    unlisted = _Counting(console, TOKEN)
+    with pytest.raises(SourceUnavailable) as raised:
+        unlisted.read_tombstone(IN_ROOT)
+    assert raised.value.reason == "not_regular"
+    assert unlisted.requests == 2
+    label = next(info.label for info in remote.list_tombstones() if info.label != IN_ROOT)
+    assert (
+        _Counting(console, TOKEN).read_tombstone(label)
+        == (_tombstones(fixture) / label).read_bytes()
+    )
+
+
+def test_a_link_to_a_file_in_the_mirror_adds_no_life_through_either_source(
+    fixture, console, tmp_path
+):
+    _plant_in_root_link(fixture)
+    direct = DirectorySource(fixture.transcripts, fixture.telemetry)
+    remote = ConsoleSource(console, TOKEN)
+    d_store, d_indexer, d_result = _index(tmp_path, "direct", direct)
+    c_store, c_indexer, c_result = _index(tmp_path, "console", remote)
+
+    lives = "SELECT identity FROM lives WHERE rev = (SELECT MAX(id) FROM revisions) ORDER BY ix"
+    assert len(_rows(c_store, lives)) == 5
+    assert _rows(c_store, lives) == _rows(d_store, lives)
+    tombstones = "SELECT label, sha256, text FROM tombstones ORDER BY label"
+    assert _rows(c_store, tombstones) == _rows(d_store, tombstones)
+    assert IN_ROOT not in {row[0] for row in _rows(c_store, tombstones)}
+    for result in (c_result, d_result, c_indexer.cycle(), d_indexer.cycle()):
+        assert result["error"] is None
+        assert result["errors"] == {"tombstones": None, "archives": None, "live": None}

@@ -347,11 +347,12 @@ class ConsoleSource:
     ASCII without whitespace is refused here, because the HTTP client would otherwise
     fail on it with an error that quotes it.
 
-    The console's browse listing cannot tell a link from a file, so a tombstone that
-    downloads as 404 is looked for in a fresh listing: still listed, it is not a regular
-    file inside the root and is reported not_regular, as a directory source would
-    never have listed it. That verdict is remembered while the listing shows the name
-    unchanged, so a planted link costs no request after the cycle it is found in.
+    The console's browse listing cannot tell a link from a file, so a tombstone whose
+    download is not the file listed is reported not_regular, as a directory source
+    would never have listed it: one that downloads as 404 yet is still listed, or one
+    whose download length is not its listed size. That verdict is remembered while
+    the listing shows the name unchanged, so a planted link costs no request after the
+    cycle it is found in.
     """
 
     def __init__(self, port: int, token: str, timeout: float = 20.0):
@@ -563,22 +564,36 @@ class ConsoleSource:
     def read_tombstone(self, label: str) -> bytes:
         """The first TOMBSTONE_MAX_BYTES of a note, the cap a directory source applies.
 
-        A 404 is a note removed since it was listed, unless a fresh listing still shows
-        the name, which makes it not_regular. One fresh listing serves every 404 until
-        the next list_tombstones, so many planted links cost one listing, not one each.
+        The listing gives a link's own size, while a download follows the link to its
+        target, so a download whose length is not the listed size is not the file that
+        was listed, and is not_regular. A 404 is a note removed since it was listed,
+        unless a fresh listing still shows the name, which makes it not_regular too.
+        A name not in the last listing is looked up in a fresh one first. One fresh
+        listing serves the whole round, until the next list_tombstones, so many planted
+        links cost one listing, not one each.
         """
         label = _plain_name(label, TOMBSTONE_PATTERN)
         verdict = self._not_regular.get(label)
         if verdict is not None and verdict == self._listed.get(label):
             raise SourceUnavailable(NOT_REGULAR, label)
+        listed = self._listed.get(label) or self._relisting().get(label)
+        if listed is None:
+            raise _removed(label)
         params = {"root": "telemetry", "path": f"work/tombstones/{label}"}
         with self._open("/download", params, allow=(404,)) as response:
             if response.status != 404:
-                return self._body(response, TOMBSTONE_MAX_BYTES, truncate=True)
-        if self._relisted is None:
-            self._relisted = self._tombstone_listing() or {}
-        info = self._relisted.get(label)
+                if self._length(response) == listed.size:
+                    return self._body(response, TOMBSTONE_MAX_BYTES, truncate=True)
+                self._not_regular[label] = listed
+                raise SourceUnavailable(NOT_REGULAR, label)
+        info = self._relisting().get(label)
         if info is None:
             raise _removed(label)
         self._not_regular[label] = info
         raise SourceUnavailable(NOT_REGULAR, label)
+
+    def _relisting(self) -> dict[str, TombstoneInfo]:
+        """A listing taken after the round's own, once per round."""
+        if self._relisted is None:
+            self._relisted = self._tombstone_listing() or {}
+        return self._relisted
