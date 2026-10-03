@@ -1555,6 +1555,8 @@ def _run_main(monkeypatch, role):
     monkeypatch.setattr(server, "make_server", fake_make_server)
     monkeypatch.setattr(server, "threading", types.SimpleNamespace(Thread=_InlineThread))
     for name in ("summary", "commentary", "desk", "codewatch", "census", "moments"):
+        if name == "summary" and server.summary is None:
+            continue  # a test that removed the optional module keeps it removed
         monkeypatch.setattr(server, name, _Refresher(name))
     if role is None:
         monkeypatch.delenv("STAGE_ROLE", raising=False)
@@ -1618,8 +1620,20 @@ def test_the_console_role_needs_no_summary_module(monkeypatch):
     monkeypatch.setattr(server, "summary", None)
     made, served, refreshed = _run_main(monkeypatch, "console")
 
+    assert server.summary is None
+    assert made == [(server.CONSOLE_PORT, server.ConsoleHandler)]
     assert served == [server.CONSOLE_PORT]
     assert refreshed == []
+
+
+def test_the_stream_role_starts_the_other_refreshers_without_a_summary_module(monkeypatch):
+    monkeypatch.setattr(server, "summary", None)
+    made, served, refreshed = _run_main(monkeypatch, "stream")
+
+    assert server.summary is None
+    assert made == [(server.STREAM_PORT, server.StreamHandler)]
+    assert served == [server.STREAM_PORT]
+    assert refreshed == [name for name in ALL_REFRESHERS if name != "summary"]
 
 
 class _StubSocket:
@@ -1688,7 +1702,7 @@ def test_failed_thread_start_returns_the_permit(monkeypatch):
         assert calls == [sock]
         assert httpd._permits._value == 2
         assert httpd.daemon_threads
-        assert not list(getattr(httpd._threads, "_threads", ()))
+        assert not httpd._threads
     finally:
         httpd.server_close()
 

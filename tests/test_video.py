@@ -186,6 +186,16 @@ def test_rate_limit_forgets_entries_outside_the_window():
     assert history == [4000.0]
 
 
+def test_rate_limit_updates_the_callers_list_in_place():
+    history = [0.0, 5000.0]
+    allowed, returned = video.check_rate_limit(history, 5001.0, 5, 3600)
+    assert allowed and returned is history
+    assert history == [5000.0, 5001.0]
+    refused, returned = video.check_rate_limit(history, 5002.0, 2, 3600)
+    assert not refused and returned is history
+    assert history == [5000.0, 5001.0]
+
+
 def test_budget_status_counts_only_the_window():
     status = video.budget_status([0.0, 3999.0], 4000.0, 3600)
     assert status["used"] == 1

@@ -220,8 +220,8 @@ def _reject_constant(name):
 
 def _reject_float(text):
     value = float(text)
-    if value != value or value in (float("inf"), float("-inf")):
-        raise ValueError(f"non-finite number: {text}")
+    if not math.isfinite(value):
+        raise ValueError("non-finite number")
     return value
 
 

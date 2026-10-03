@@ -1324,6 +1324,10 @@ def test_a_model_error_message_keeps_the_model_swap_path(live_upstream):
         (400, b"plain words " * 60, "invalid_request"),
         (500, b"<html>Error. Ray ID: acct-9 cf-ray</html>", "transient"),
         (400, b'{"error": {"message": "truncated acct-9", "metadata": ', "invalid_request"),
+        # JSON behind a prefix fails json.loads but is no plain message
+        (400, b"\xef\xbb\xbf" + (_NOISY % "bom").encode(), "invalid_request"),
+        (500, b"data: " + (_NOISY % "sse").encode(), "transient"),
+        (400, b")]}'\n" + (_NOISY % "xssi").encode(), "invalid_request"),
     ],
 )
 def test_an_unparseable_error_relays_the_fixed_body(live_upstream, status, body, expected):

@@ -421,7 +421,15 @@ def test_same_size_rewrite_with_restored_mtime_rerenders(tmp_path):
     path.write_text("# One\n", encoding="utf-8")
     os.utime(path, ns=(5, 5))
     assert blog.read_post(str(diode), "20260817_120000_000000")["title"] == "One"
-    time.sleep(0.02)  # let the filesystem's change-time tick advance
+    # Touch the file until its change time moves past the one the cache keyed on.
+    before = os.stat(path).st_ctime_ns
+    deadline = time.monotonic() + 2.0
+    while True:
+        os.utime(path, ns=(5, 5))
+        if os.stat(path).st_ctime_ns != before:
+            break
+        assert time.monotonic() < deadline, "the change time did not advance within 2 s"
+        time.sleep(0.001)
     path.write_text("# Two\n", encoding="utf-8")
     os.utime(path, ns=(5, 5))
     assert blog.read_post(str(diode), "20260817_120000_000000")["title"] == "Two"

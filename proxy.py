@@ -284,6 +284,7 @@ def _error_fields(status, body):
             and plain[0] not in "{["
             and len(plain.encode("utf-8")) <= ERROR_PLAIN_TEXT_MAX
             and "<" not in plain
+            and "{" not in plain
         ):
             error["message"] = plain
         return error
@@ -1076,12 +1077,17 @@ def main():
         print("error: set OPENROUTER_API_KEY, or LLM_BASE_URL for an OpenAI-compatible upstream")
         sys.exit(1)
     for kind in ("LLM", "STREAM"):
-        if (
-            os.environ.get(f"HOST_{kind}_BASE_URL", "").strip()
-            and not os.environ.get(f"HOST_{kind}_API_KEY", "").strip()
-        ):
+        host_url = os.environ.get(f"HOST_{kind}_BASE_URL", "").strip()
+        host_key = os.environ.get(f"HOST_{kind}_API_KEY", "").strip()
+        if host_url and not host_key:
             print(
                 f"warning: host upstream configured without a key (HOST_{kind}_BASE_URL)",
+                file=sys.stderr,
+                flush=True,
+            )
+        elif host_key and not host_url:
+            print(
+                f"warning: host key configured without an upstream (HOST_{kind}_API_KEY)",
                 file=sys.stderr,
                 flush=True,
             )

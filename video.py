@@ -178,16 +178,20 @@ DEFAULT_TEXT_LIMIT = 20
 
 
 def check_rate_limit(history, now, limit, window):
-    """Token-bucket-ish check. Returns (allowed, new_history).
+    """Token-bucket-ish check. Returns (allowed, history).
 
-    history is a list of prior timestamps. Drops entries older than window;
-    allows if fewer than limit remain, appending now when allowed.
+    history is a list of prior timestamps, updated in place and returned. Drops
+    entries older than window; allows if fewer than limit remain, appending now
+    when allowed. Updating in place keeps a stamp recorded for an operation that
+    then fails, so a later exception cannot return the allowance.
     """
     recent = [t for t in history if now - t < window]
     if len(recent) >= limit:
-        return False, recent
+        history[:] = recent
+        return False, history
     recent.append(now)
-    return True, recent
+    history[:] = recent
+    return True, history
 
 
 def budget_status(history, now, window):
@@ -333,8 +337,8 @@ def _reject_constant(name):
 
 def _reject_float(text):
     value = float(text)
-    if value != value or value in (float("inf"), float("-inf")):
-        raise ValueError(f"non-finite number: {text}")
+    if not math.isfinite(value):
+        raise ValueError("non-finite number")
     return value
 
 

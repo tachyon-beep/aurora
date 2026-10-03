@@ -23,7 +23,6 @@ _ATTRIBUTE_CALLS = {"open", "read_text", "read_bytes"}
 # (module, function) -> reason. A "*" function admits every function in the module.
 ALLOWED = {
     ("data", "open_contained"): "implements the descriptor-pinned open",
-    ("data", "_read_capped"): "pinned-open helper (reads via open_contained)",
     (
         "data",
         "_count_lines_locked",

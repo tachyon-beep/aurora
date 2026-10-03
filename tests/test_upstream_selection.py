@@ -324,3 +324,37 @@ def test_no_warning_when_the_host_pair_has_its_key(clean_env, capsys):
     with pytest.raises(StopIteration):
         proxy.main()
     assert "without a key" not in capsys.readouterr().err
+
+
+def test_the_stream_host_url_without_a_key_warns(clean_env, capsys):
+    clean_env.setenv("OPENROUTER_API_KEY", "sk-global")
+    clean_env.setenv("HOST_STREAM_BASE_URL", "https://hoststream.example/v1")
+    clean_env.setattr(proxy.os, "makedirs", lambda *a, **k: (_ for _ in ()).throw(StopIteration()))
+    with pytest.raises(StopIteration):
+        proxy.main()
+    err = capsys.readouterr().err
+    assert "warning: host upstream configured without a key (HOST_STREAM_BASE_URL)" in err
+    assert "HOST_LLM_BASE_URL" not in err
+
+
+@pytest.mark.parametrize("kind", ["LLM", "STREAM"])
+def test_a_host_key_without_its_url_warns(clean_env, capsys, kind):
+    clean_env.setenv("OPENROUTER_API_KEY", "sk-global")
+    clean_env.setenv(f"HOST_{kind}_API_KEY", "sk-host")
+    clean_env.setattr(proxy.os, "makedirs", lambda *a, **k: (_ for _ in ()).throw(StopIteration()))
+    with pytest.raises(StopIteration):
+        proxy.main()
+    err = capsys.readouterr().err
+    assert f"warning: host key configured without an upstream (HOST_{kind}_API_KEY)" in err
+    assert len([line for line in err.splitlines() if "warning:" in line]) == 1
+
+
+def test_no_host_key_warning_when_the_pair_is_complete_or_absent(clean_env, capsys):
+    clean_env.setenv("OPENROUTER_API_KEY", "sk-global")
+    clean_env.setenv("HOST_LLM_BASE_URL", "https://host.example/v1")
+    clean_env.setenv("HOST_LLM_API_KEY", "sk-host")
+    clean_env.setenv("HOST_STREAM_API_KEY", "   ")
+    clean_env.setattr(proxy.os, "makedirs", lambda *a, **k: (_ for _ in ()).throw(StopIteration()))
+    with pytest.raises(StopIteration):
+        proxy.main()
+    assert "without an upstream" not in capsys.readouterr().err
