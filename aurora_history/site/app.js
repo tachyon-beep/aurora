@@ -20,11 +20,13 @@ import {
   goToTurn,
   loadLives,
   pauseFollowing,
+  restoreNav,
+  saveNav,
   updateFollow,
 } from "./navigator.js";
 import { toggleHelp } from "./keyboard.js";
 import { closeInspector, currentPin, pinPages, restorePin } from "./inspector.js";
-import { followPosition, resetOverview, showView } from "./overview.js";
+import { followPosition, resetOverview, restoreOverview, saveOverview, showView } from "./overview.js";
 import { closePreview } from "./preview.js";
 // ---------------------------------------------------------------- constants
 export const NAV_MIN = 220;
@@ -119,7 +121,7 @@ export const S = {
   tombstones: 0,
   undatable: 0,
   unplaced: 0,
-  workspaces: new Map(), // host -> {target, rev, lifeMemory}
+  workspaces: new Map(), // host -> {target, rev, lifeMemory, nav, ov}
   notices: new Map(),
   stream: {
     gen: 0,
@@ -463,9 +465,26 @@ export function targetFromPos() {
 }
 
 // ---------------------------------------------------------------- workspaces
+/* A host's workspace, kept while another host is read: its view, the reading position
+   with its offset, the pin with its loaded pages, the navigator and Overview. */
 export function saveWorkspace() {
   if (S.host == null) return;
-  S.workspaces.set(S.host, { target: targetFromPos(), rev: S.rev, lifeMemory: S.lifeMemory });
+  const target = targetFromPos();
+  const memory = S.pos && S.pos.life ? S.lifeMemory.get(S.pos.life) : null;
+  if (memory && memory.offset) target.offset = memory.offset;
+  const pin = currentPin();
+  if (pin) {
+    target.pin = pin.id;
+    if (pinPages(pin) > 1) target.pinpage = pinPages(pin);
+  }
+  target.view = S.view;
+  S.workspaces.set(S.host, {
+    target,
+    rev: S.rev,
+    lifeMemory: S.lifeMemory,
+    nav: saveNav(),
+    ov: saveOverview(),
+  });
 }
 
 export function resetWorkspace() {
@@ -529,6 +548,8 @@ export async function openWorkspace(host, target, opts) {
     keepAddress();
     return;
   }
+  const restore = options.restore || null;
+  if (restore) restoreOverview(restore.ov);
   const gen = S.gen;
   const opened = await goTo(target, {
     push: options.push,
@@ -543,11 +564,17 @@ export async function openWorkspace(host, target, opts) {
   renderSnapshot();
   renderHostNotices();
   const life = S.pos && S.pos.life;
-  await loadLives(life ? { around: life } : { start: 1 }, "replace");
+  // A saved navigator read at this revision comes back as it was; otherwise it is read.
+  if (restore && restore.nav && restore.rev != null && restore.rev === S.rev) restoreNav(restore.nav);
+  else await loadLives(life ? { around: life } : { start: 1 }, "replace");
   if (gen !== S.gen) return;
   if (target.pin) restorePin(target.pin, { focus: !!options.focus, pages: target.pinpage });
-  // An address that did not open keeps the one the reader asked for (keepAddress above).
-  if (target.view === "overview" || S.view === "overview") showView("overview", { url: opened });
+  // The view a link names, else the one this host was left in; a host opened for the first
+  // time keeps the view being read. An address that did not open keeps the one the reader
+  // asked for (keepAddress above).
+  const view = target.view || (options.fromUrl ? "turns" : S.view);
+  if (view === "overview") showView("overview", { url: opened });
+  else if (S.view === "overview") showView("turns", { reposition: false, url: opened });
   checkEdges();
 }
 
@@ -556,7 +583,12 @@ export function switchHost(n) {
   saveWorkspace();
   const saved = S.workspaces.get(n);
   const target = saved ? { ...saved.target, rev: saved.rev } : {};
-  openWorkspace(n, target, { push: true, focus: false, lifeMemory: saved ? saved.lifeMemory : null });
+  openWorkspace(n, target, {
+    push: true,
+    focus: false,
+    lifeMemory: saved ? saved.lifeMemory : null,
+    restore: saved || null,
+  });
 }
 
 // ---------------------------------------------------------------- controls
@@ -634,7 +666,13 @@ export function onPopState() {
   if (host !== S.host || (url.rev != null && url.rev !== S.rev)) {
     if (host !== S.host) saveWorkspace();
     const saved = host !== S.host ? S.workspaces.get(host) : null;
-    openWorkspace(host, url, { push: false, focus: true, lifeMemory: saved ? saved.lifeMemory : S.lifeMemory });
+    openWorkspace(host, url, {
+      push: false,
+      focus: true,
+      fromUrl: true,
+      lifeMemory: saved ? saved.lifeMemory : S.lifeMemory,
+      restore: saved && (url.rev == null || url.rev === saved.rev) ? saved : null,
+    });
     return;
   }
   goTo(url, { push: false, focus: true, attempt: null }).then((opened) => {
@@ -664,7 +702,7 @@ export async function boot() {
     ]));
   }
   const host = url.host || (S.hosts[0] && S.hosts[0].n) || 1;
-  await openWorkspace(host, url, { push: false, focus: false });
+  await openWorkspace(host, url, { push: false, focus: false, fromUrl: true });
   fitLayout();
 }
 

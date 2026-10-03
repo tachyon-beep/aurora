@@ -27,7 +27,25 @@ function fresh() {
     coverageFailed: false,
     life: null, // the current life as chosen in Overview
     turnsPos: null, // the position Turns showed when Overview opened
+    restore: null, // a saved host workspace's disclosures and top card, applied once
   };
+}
+
+/* Overview as a host's workspace keeps it: its open disclosures, and the card at the top
+   of the panel with its offset, so the same place is shown on return. */
+export function saveOverview() {
+  const st = S.ov;
+  if (!st || !st.started) return null;
+  const sticky = $("ov-cov") ? $("ov-cov").getBoundingClientRect().bottom : panel.getBoundingClientRect().top;
+  const top = [...panel.querySelectorAll(".ov-life")].find((card) => card.getBoundingClientRect().bottom > sticky);
+  return {
+    open: disclosures(),
+    anchor: top ? { identity: top.dataset.life, offset: top.getBoundingClientRect().top - sticky } : null,
+  };
+}
+
+export function restoreOverview(saved) {
+  if (saved) ovState().restore = saved;
 }
 
 export function ovState() {
@@ -180,7 +198,7 @@ export function loadOverview() {
   st.started = true;
   skeleton();
   loadCoverage();
-  const life = currentLife();
+  const life = st.restore && st.restore.anchor ? st.restore.anchor.identity : currentLife();
   loadPage(life ? { around: life } : { start: 1 }, "first");
 }
 
@@ -281,7 +299,8 @@ async function loadPage(params, how) {
   }
   renderEdges();
   updateReadButton();
-  if (how === "first") locate(currentLife(), { focus: false, load: false });
+  if (how === "first" && st.restore) restoreView(st);
+  else if (how === "first") locate(currentLife(), { focus: false, load: false });
   labelCitations(res.lives.map((life) => [life, life.summary]));
   checkEdges();
   return true;
@@ -306,6 +325,21 @@ function reopen(open) {
       if (shown[i]) d.open = true;
     });
   }
+}
+
+/* A saved workspace's Overview: its disclosures reopened and its top card back at the
+   offset it had. */
+function restoreView(st) {
+  const saved = st.restore;
+  st.restore = null;
+  reopen(saved.open);
+  const card = saved.anchor ? panel.querySelector(`.ov-life[data-life="${esc(saved.anchor.identity)}"]`) : null;
+  if (!card) {
+    locate(currentLife(), { focus: false, load: false });
+    return;
+  }
+  const sticky = $("ov-cov") ? $("ov-cov").getBoundingClientRect().bottom : panel.getBoundingClientRect().top;
+  panel.scrollTop += card.getBoundingClientRect().top - sticky - saved.anchor.offset;
 }
 
 function retryFirst() {

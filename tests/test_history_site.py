@@ -2063,3 +2063,96 @@ def test_back_and_pin_links_keep_a_fields_loaded_pages(tmp_path):
     assert abs(back["scroll"] - read["scroll"]) <= 2, (back, read)
     assert opened["meta"] == back["meta"] and opened["more"] is False
     assert opened["chars"] == back["chars"]
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_switching_hosts_restores_each_hosts_workspace(tmp_path):
+    one, two = Host(tmp_path / "one"), Host(tmp_path / "two", n=2)
+    for host in (one, two):
+        host.index()
+        host.summarise()
+    key = one.key(16)
+    with serving({1: one.runtime(), 2: two.runtime()}) as server:
+        browser = _Browser(tmp_path)
+        try:
+            port = server.server_address[1]
+            url = f"http://127.0.0.1:{port}/history?host=1&entry={key}"
+            driven = _Page(browser, url, 1440, 700)
+            before = json.loads(
+                driven.run(
+                    f"""
+                    const stream = document.getElementById("stream");
+                    const block = await until(() => document.querySelector('.tb[data-key="{key}"]'));
+                    await wait(400);
+                    stream.scrollTop += 60;
+                    await wait(400);
+                    const top = block.getBoundingClientRect().top - stream.getBoundingClientRect().top;
+                    document.querySelector('.arow[data-call="{key}:call:1"]').click();
+                    const insp = document.getElementById("insp");
+                    await until(() => insp.textContent.includes("Changed line"));
+                    const life1 = document.querySelector('#tree .lifeitem[data-life="first"]');
+                    life1.querySelector(".tw").click();
+                    await until(() => document.querySelector(
+                      '#tree .lifeitem[data-life="first"] [role=group] .tr[data-key]'));
+                    document.getElementById("tab-ov").click();
+                    const panel = document.getElementById("overview");
+                    const card = await until(() => panel.querySelector('.ov-life[data-life="first"]'));
+                    await wait(300);
+                    card.querySelector("details.sumdetails").open = true;
+                    panel.scrollTop = 500;
+                    await wait(300);
+                    const ov = await import("/static/overview.js");
+                    const saved = ov.saveOverview();
+                    const app = await import("/static/app.js");
+                    app.switchHost(2);
+                    await until(() => app.S.host === 2 && panel.querySelector(".ov-life"));
+                    await wait(500);
+                    const away = {{
+                      insp: insp.hidden,
+                      open: !!panel.querySelector("details.sumdetails[open]"),
+                    }};
+                    app.switchHost(1);
+                    await until(() => app.S.host === 1 && !insp.hidden
+                      && insp.textContent.includes("Changed line")
+                      && panel.querySelector('.ov-life[data-life="first"] details.sumdetails[open]'));
+                    await wait(500);
+                    return JSON.stringify({{ top, saved, away }});
+                    """
+                )
+            )
+            back = json.loads(
+                driven.run(
+                    f"""
+                    const ov = await import("/static/overview.js");
+                    const app = await import("/static/app.js");
+                    const expanded = document.querySelector('#tree .lifeitem[data-life="first"]')
+                      .getAttribute("aria-expanded");
+                    const restored = {{
+                      view: document.getElementById("tab-ov").getAttribute("aria-selected"),
+                      anchor: ov.saveOverview().anchor,
+                      title: document.getElementById("insp-title").textContent,
+                      url: decodeURIComponent(location.search),
+                      expanded,
+                      key: app.S.pos && app.S.pos.key,
+                    }};
+                    document.getElementById("tab-turns").click();
+                    await wait(500);
+                    const stream = document.getElementById("stream");
+                    const block = document.querySelector('.tb[data-key="{key}"]');
+                    restored.top = block.getBoundingClientRect().top - stream.getBoundingClientRect().top;
+                    return JSON.stringify(restored);
+                    """
+                )
+            )
+        finally:
+            browser.close()
+    assert before["away"] == {"insp": True, "open": False}
+    assert before["saved"]["anchor"] is not None
+    assert back["view"] == "true"
+    assert back["anchor"]["identity"] == before["saved"]["anchor"]["identity"]
+    assert abs(back["anchor"]["offset"] - before["saved"]["anchor"]["offset"]) <= 2
+    assert "write_file" in back["title"] and "call 1 of 2" in back["title"]
+    assert f"pin={key}:call:1" in back["url"] and "host=1" in back["url"]
+    assert back["expanded"] == "true"
+    assert back["key"] == key
+    assert abs(back["top"] - before["top"]) <= 2, (before["top"], back["top"])

@@ -108,6 +108,54 @@ export async function loadLives(params, how) {
   return true;
 }
 
+/* The navigator as a host's workspace keeps it: its window of lives, the turn rows read,
+   the reader's expansions, its scroll and whether it follows the reading position. */
+export function saveNav() {
+  const nav = S.nav;
+  if (!nav.loaded) return null;
+  return {
+    rows: nav.rows,
+    hasEarlier: nav.hasEarlier,
+    hasLater: nav.hasLater,
+    expanded: new Map(nav.expanded),
+    turns: nav.turns,
+    scroll: tree.scrollTop,
+    following: S.following,
+    totals: [S.totalLives, S.tombstones, S.undatable, S.unplaced],
+  };
+}
+
+/* Put a saved navigator back as it was, at the revision it was read at. A request the
+   old workspace left in flight was dropped with it, so that window is read again. */
+export function restoreNav(saved) {
+  for (const row of saved.rows) rememberLife(row);
+  [S.totalLives, S.tombstones, S.undatable, S.unplaced] = saved.totals;
+  for (const entry of saved.turns.values()) {
+    if (entry.loading) {
+      entry.loading = null;
+      entry.busy = null;
+    }
+  }
+  Object.assign(S.nav, {
+    rows: saved.rows,
+    hasEarlier: saved.hasEarlier,
+    hasLater: saved.hasLater,
+    loaded: true,
+    failed: false,
+    expanded: new Map(saved.expanded),
+    turns: saved.turns,
+  });
+  S.following = saved.following;
+  updateFollow();
+  renderTree();
+  S.nav.progUntil = Date.now() + 400;
+  tree.scrollTop = saved.scroll;
+  if (S.pos && S.pos.life) ensureLifeOpen(S.pos.life);
+  updateHeader();
+  markNav();
+  followMarker();
+}
+
 /* Load a window of one life's navigator rows: its first rows, the rows around an entry,
    or the page before or after the loaded window. Resolves true when rows were read. */
 export function loadTurns(identity, how, key) {
