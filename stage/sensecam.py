@@ -127,15 +127,16 @@ def feed_status(sense_dir):
     feed names must match the ring's own pattern, and each field is kept
     only in its published shape — anything else becomes None or is dropped.
     """
-    target = data.contained_file(sense_dir, os.path.join(sense_dir, "status.json"))
-    if target is None:
+    handle = data.open_contained(sense_dir, os.path.join(sense_dir, "status.json"))
+    if handle is None:
         return {}
     try:
-        if os.path.getsize(target) > STATUS_MAX_BYTES:
+        with handle:
+            body = handle.read(STATUS_MAX_BYTES + 1)
+        if len(body) > STATUS_MAX_BYTES:
             return {}
-        with open(target, "r", encoding="utf-8") as handle:
-            raw = json.load(handle)
-    except (OSError, ValueError, UnicodeDecodeError):
+        raw = json.loads(body.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
         return {}
     if not isinstance(raw, dict):
         return {}

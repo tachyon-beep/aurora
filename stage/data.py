@@ -758,10 +758,8 @@ def lineage(work_dir, turns, limit=5, now=None):
     notes = tombstone_paths(work_dir)
     out = []
     for position, path in enumerate(notes[:limit]):
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                text = f.read(TOMBSTONE_READ_BYTES)
-        except OSError:
+        text = _read_capped(work_dir, path, TOMBSTONE_READ_BYTES)
+        if text is None:
             continue
         out.append(
             _lineage_entry(

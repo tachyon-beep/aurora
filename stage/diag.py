@@ -167,11 +167,7 @@ def incarnations(transcript_path, work_dir, now=None):
     endings = {}
     for position, path in enumerate(notes):
         ordinal = len(notes) - position
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                text = f.read(data.TOMBSTONE_READ_BYTES)
-        except OSError:
-            text = ""
+        text = data._read_capped(work_dir, path, data.TOMBSTONE_READ_BYTES) or ""
         endings[ordinal] = {
             "label": os.path.basename(path),
             "summary": data.first_sentence(text, cap=320, floor=data.MIN_SUMMARY_CHARS),
