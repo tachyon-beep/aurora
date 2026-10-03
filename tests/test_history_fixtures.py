@@ -7,11 +7,12 @@ from aurora_history.fixtures import FIXTURE_BASE, build_fixture
 from aurora_history.records import entry_key, parse_line
 from stage.data import _ending_kind, parse_epoch
 
-ARCHIVE = "agent_life_transcript-20260928T120000Z.jsonl.gz"
+ARCHIVE = "agent_life_transcript-20260928_120000.jsonl.gz"
 LIVE = "agent_life_transcript.jsonl"
 TOTAL_LINES = 28
 TOMBSTONE_NAME = re.compile(r"incarnation-(\d{8}_\d{6}_\d{6})-(\d+)\.txt")
 FACT_KEYS = {
+    "archive_lines",
     "lives",
     "empty_life_ordinal",
     "harness_life_ordinal",
@@ -92,7 +93,14 @@ def test_fixture_shape(tmp_path):
     archives, archived, live = _segments(fixture)
     assert [p.name for p in archives] == [ARCHIVE]
     assert len(archived) + len(live) == TOTAL_LINES
-    assert len(archived) == min(40, TOTAL_LINES)
+    assert archived and live
+    assert fixture.facts["archive_lines"] == len(archived)
+
+    rows = _index(fixture)
+    assert max(i for i, r in enumerate(rows) if r["life"] == 2) == len(archived) - 1
+    assert {r["life"] for r in rows[: len(archived)]} == {1, 2, None}
+    assert {r["life"] for r in rows[len(archived) :]} == {4, 5}
+    assert rows[len(archived)]["life"] == 4
 
     tombstones = _tombstones(fixture)
     assert len(tombstones) == 4
@@ -112,16 +120,27 @@ def test_fixture_shape(tmp_path):
     assert facts["stream_name"] == "scout"
 
 
-def test_archive_split_leaves_the_rest_in_the_live_file(tmp_path):
-    whole = build_fixture(tmp_path / "whole")
-    split = build_fixture(tmp_path / "split", archive_lines=20)
-    _, all_lines, _ = _segments(whole)
+def test_archive_name_is_the_recorder_form():
+    import proxy
+
+    assert proxy.archive_name(LIVE, stamp="20260928_120000") == ARCHIVE
+
+
+def test_archive_lines_overrides_the_split(tmp_path):
+    default = build_fixture(tmp_path / "default")
+    split = build_fixture(tmp_path / "split", archive_lines=10)
+    _, archived, live = _segments(default)
+    all_lines = archived + live
     archives, archived, live = _segments(split)
     assert [p.name for p in archives] == [ARCHIVE]
-    assert archived == all_lines[:20]
-    assert live == all_lines[20:]
+    assert archived == all_lines[:10]
+    assert live == all_lines[10:]
     assert (split.transcripts / LIVE).read_bytes().endswith(b"\n")
-    assert split.facts == whole.facts
+    assert split.facts["archive_lines"] == 10
+    assert default.facts["archive_lines"] != 10
+    assert {k: v for k, v in split.facts.items() if k != "archive_lines"} == {
+        k: v for k, v in default.facts.items() if k != "archive_lines"
+    }
 
 
 def test_lives_turns_and_clock(tmp_path):

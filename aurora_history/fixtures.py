@@ -18,7 +18,8 @@ from aurora_history.records import entry_key
 from stage.data import parse_epoch
 
 FIXTURE_BASE = "2026-09-28T12:00:00Z"
-ARCHIVE_NAME = "agent_life_transcript-20260928T120000Z.jsonl.gz"
+ARCHIVE_NAME = "agent_life_transcript-20260928_120000.jsonl.gz"
+ARCHIVED_LIVES = 2
 LIVE_NAME = "agent_life_transcript.jsonl"
 MODEL = "deepseek/deepseek-v4-pro"
 WINDOW = 24
@@ -127,6 +128,7 @@ class _Recorder:
         self.next_epoch = base_epoch
         self.last_epoch = base_epoch
         self.tombstones: list[tuple[float, str]] = []
+        self.life_ends: list[int] = []
         self.life = 0
         self.turn = 0
         self.tools: list[str] = []
@@ -163,6 +165,7 @@ class _Recorder:
         """Leave a tombstone; the next entry follows it on the same clock."""
         epoch = self.last_epoch + TOMBSTONE_SECONDS if after is None else after
         self.tombstones.append((epoch, text))
+        self.life_ends.append(len(self.lines))
         self.next_epoch = epoch + ENTRY_SECONDS / 2
 
     def _window(self) -> list[dict]:
@@ -398,12 +401,19 @@ def _tombstone_name(epoch: float, pid: int) -> str:
     return f"incarnation-{moment.strftime('%Y%m%d_%H%M%S_%f')}-{pid}.txt"
 
 
-def build_fixture(root: Path, *, archive_lines: int = 40) -> Fixture:
-    """Write transcripts and tombstones under root; the first archive_lines lines are archived."""
+def build_fixture(root: Path, *, archive_lines: int | None = None) -> Fixture:
+    """Write transcripts and tombstones under root; the first archive_lines lines are archived.
+
+    By default the archive ends with life 2's last line, so both the archive and the live
+    file hold entries and the live file starts with life 4.
+    """
     root = Path(root)
     base_epoch = parse_epoch(FIXTURE_BASE)
     rec = _Recorder(base_epoch)
     facts = _record(rec)
+    if archive_lines is None:
+        archive_lines = rec.life_ends[ARCHIVED_LIVES - 1]
+    facts["archive_lines"] = archive_lines
 
     transcripts = root / "transcripts"
     transcripts.mkdir(parents=True, exist_ok=True)
