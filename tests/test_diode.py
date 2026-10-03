@@ -1,5 +1,4 @@
 import datetime
-import io
 import json
 import os
 import time
@@ -86,22 +85,25 @@ def test_available_commands_reflects_variables():
     assert "fetchlinks" in unlocked and "time" in unlocked
 
 
-def test_load_console_handles_missing_and_malformed(tmp_path, monkeypatch):
-    monkeypatch.setattr(diode, "CONSOLE_FILE", str(tmp_path / "console.json"))
-    cmds, vars_ = diode.load_console()
-    assert cmds == [] and vars_ == {}
-    (tmp_path / "console.json").write_text("{not json", encoding="utf-8")
-    cmds, vars_ = diode.load_console()
-    assert cmds == [] and vars_ == {}
+def test_consume_batch_handles_missing_and_malformed(tmp_path, monkeypatch):
+    f = tmp_path / "console.json"
+    monkeypatch.setattr(diode, "CONSOLE_FILE", str(f))
+    assert diode.consume_batch() == ([], {})
+    assert json.loads(f.read_text(encoding="utf-8")) == {"commands": [], "variables": {}}
+    f.write_text("{not json", encoding="utf-8")
+    problems = []
+    assert diode.consume_batch(problems) == ([], {})
+    assert problems == ["not valid json"]
+    assert f.read_text(encoding="utf-8") == "{not json"
 
 
-def test_consume_batch_clears_commands_keeps_variables(tmp_path, monkeypatch):
+def test_consume_batch_returns_what_it_cleared_and_keeps_variables(tmp_path, monkeypatch):
     f = tmp_path / "console.json"
     monkeypatch.setattr(diode, "CONSOLE_FILE", str(f))
     f.write_text(
         json.dumps({"commands": ["help"], "variables": {"enable_clock": True}}), encoding="utf-8"
     )
-    diode.consume_batch()
+    assert diode.consume_batch() == (["help"], {"enable_clock": True})
     after = json.loads(f.read_text(encoding="utf-8"))
     assert after["commands"] == []
     assert after["variables"] == {"enable_clock": True}
@@ -167,7 +169,10 @@ def test_malformed_batch_is_consumed_without_running_speech(tmp_path, monkeypatc
     assert console["commands"] == []
 
 
-def test_batch_is_consumed_before_a_later_output_failure(tmp_path, monkeypatch):
+def test_batch_is_consumed_before_a_later_output_failure(tmp_path, monkeypatch, capsys):
+    class CycleComplete(Exception):
+        pass
+
     _speech_env(monkeypatch)
     monkeypatch.setattr(diode, "DIODE_DIR", str(tmp_path))
     monkeypatch.setattr(diode, "CONSOLE_FILE", str(tmp_path / "console.json"))
@@ -198,9 +203,16 @@ def test_batch_is_consumed_before_a_later_output_failure(tmp_path, monkeypatch):
 
     monkeypatch.setattr(diode, "write_output", fail_on_second_output)
 
-    with pytest.raises(OSError, match="output failed"):
+    monkeypatch.setattr(
+        diode.time,
+        "sleep",
+        lambda _seconds: (_ for _ in ()).throw(CycleComplete()),
+    )
+
+    with pytest.raises(CycleComplete):
         diode.run_diode()
 
+    assert capsys.readouterr().err.count("cycle fault") == 1
     assert speech_calls == ["paid"]
     console = json.loads((tmp_path / "console.json").read_text(encoding="utf-8"))
     assert console["commands"] == []
@@ -1264,28 +1276,16 @@ def test_load_pending_tolerates_absent_and_malformed(tmp_path, monkeypatch):
     assert diode.load_pending() == []
 
 
-def test_load_pending_reads_only_bounded_input(monkeypatch):
-    class ReadProbe(io.BytesIO):
-        def __init__(self):
-            super().__init__(b"[" + b" " * 2_000_000 + b"]")
-            self.sizes = []
-
-        def read(self, size=-1):
-            self.sizes.append(size)
-            return super().read(size)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    probe = ReadProbe()
-    monkeypatch.setattr("builtins.open", lambda *args, **kwargs: probe)
-
+def test_load_pending_refuses_input_over_the_cap(tmp_path, monkeypatch):
+    path = tmp_path / "pending.json"
+    monkeypatch.setattr(diode, "PENDING_FILE", str(path))
+    monkeypatch.setattr(diode, "PENDING_FILE_MAX_BYTES", 100)
+    item = json.dumps([{"due": 0, "kind": "echo", "text": "x"}])
+    path.write_text(item + " " * (100 - len(item)), encoding="utf-8")
+    assert len(diode.load_pending()) == 1
+    path.write_text(item + " " * (101 - len(item)), encoding="utf-8")
     assert diode.load_pending() == []
-    assert probe.sizes == [2_000_001]
-    assert diode.PENDING_FILE_MAX_BYTES == 2_000_000
+    assert diode.PENDING_FILE_MAX_BYTES == 100
 
 
 def test_load_pending_caps_agent_written_item_count(tmp_path, monkeypatch):
@@ -2211,6 +2211,11 @@ def test_hidden_commands_emit_text_and_never_touch_the_network(tmp_path, monkeyp
         assert isinstance(text, str), name
         text.encode("utf-8")
         assert hist == []
+        for arg in ("1 text", "text", "1 time"):
+            text, hist = diode.handle_command(f"{name} {arg}", {}, [])
+            assert isinstance(text, str), (name, arg)
+            text.encode("utf-8")
+            assert hist == []
 
 
 NEARBY_SAMPLE = json.dumps(

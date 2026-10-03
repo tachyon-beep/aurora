@@ -1,9 +1,10 @@
 import ast
 import inspect
 
+import diode
 import recorder_streams
 
-MODULES = [recorder_streams]
+MODULES = [recorder_streams, diode]
 
 
 def _helper_dump(module):

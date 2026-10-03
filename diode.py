@@ -1,10 +1,13 @@
 import datetime
+import errno
 import ipaddress
 import json
 import math
 import os
 import re
 import socket
+import stat
+import sys
 import tempfile
 import time
 import urllib.error
@@ -44,6 +47,7 @@ ECHO_TEXT_CAP = 4000
 DEFERRED_COMMAND_CAP = 500
 PENDING_MAX = 32
 PENDING_FILE_MAX_BYTES = 2_000_000
+CONSOLE_MAX_BYTES = 1_048_576
 DEFERRING_COMMANDS = ("echo", "later")
 
 CLONE_URL_TEMPLATE = "https://codeload.github.com/{owner}/{repo}/tar.gz/{ref}"
@@ -166,11 +170,60 @@ def budget_status(history, now, window, limit=None):
     return status
 
 
+def _read_agent_file(path, cap):
+    """Read a file another party can write. Returns (data, None) or (None, reason).
+
+    The open does not follow a symlink and does not wait on a pipe. Only a
+    regular file is read, and at most cap bytes are accepted.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        if e.errno == errno.ENOENT:
+            return None, "absent"
+        if e.errno == errno.ELOOP:
+            try:
+                os.stat(path)
+            except OSError as target_error:
+                if target_error.errno == errno.ENOENT:
+                    return None, "absent"
+            return None, "not a regular file"
+        return None, "unreadable"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, "not a regular file"
+        chunks = []
+        remaining = cap + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        if len(data) > cap:
+            return None, "over cap"
+        return data, None
+    except OSError:
+        return None, "unreadable"
+    finally:
+        os.close(fd)
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-finite number: {name}")
+
+
 def fetch_limit(variables):
     """The hourly network operation limit from the console, or the default when unusable."""
+    value = variables.get("fetch_budget", DEFAULT_FETCH_LIMIT)
+    if isinstance(value, bool):
+        return DEFAULT_FETCH_LIMIT
+    if isinstance(value, float) and not (math.isfinite(value) and value.is_integer()):
+        return DEFAULT_FETCH_LIMIT
     try:
-        return int(variables.get("fetch_budget", DEFAULT_FETCH_LIMIT))
-    except (TypeError, ValueError):
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
         return DEFAULT_FETCH_LIMIT
 
 
@@ -233,16 +286,12 @@ def parse_delay(arg):
 
 def load_pending():
     """Read the deferred item list from PENDING_FILE; empty on missing or malformed."""
-    try:
-        with open(PENDING_FILE, "rb") as f:
-            raw = f.read(PENDING_FILE_MAX_BYTES + 1)
-    except (OSError, ValueError):
-        return []
-    if len(raw) > PENDING_FILE_MAX_BYTES:
+    raw, reason = _read_agent_file(PENDING_FILE, PENDING_FILE_MAX_BYTES)
+    if reason is not None:
         return []
     try:
-        data = json.loads(raw)
-    except ValueError:
+        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+    except (ValueError, RecursionError, OverflowError):
         return []
     if not isinstance(data, list):
         return []
@@ -272,12 +321,13 @@ def load_pending():
     return items
 
 
-def _replace_json(path, data):
-    """Write data to path as JSON through a temporary file and one os.replace.
+def _replace_file(path, write):
+    """Write path through a temporary file and one os.replace.
 
-    A write interrupted partway leaves the existing file as it was, so a
-    reader after a crash sees the previous contents rather than a truncated
-    file it would have to discard.
+    write(f) fills the temporary text file. A write interrupted partway leaves
+    the existing file as it was, so a reader after a crash sees the previous
+    contents rather than a truncated file it would have to discard. A pipe or
+    other file at path is replaced rather than opened, so nothing blocks.
     """
     try:
         mode = os.stat(path).st_mode & 0o777
@@ -288,13 +338,23 @@ def _replace_json(path, data):
     try:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+            write(f)
         os.replace(tmp, path)
     finally:
         try:
             os.remove(tmp)
         except FileNotFoundError:
             pass
+
+
+def _replace_json(path, data):
+    """Write data to path as JSON through a temporary file and one os.replace."""
+    _replace_file(path, lambda f: json.dump(data, f, indent=2))
+
+
+def _replace_text(path, text):
+    """Write text to path through a temporary file and one os.replace."""
+    _replace_file(path, lambda f: f.write(text))
 
 
 def save_pending(items):
@@ -312,7 +372,9 @@ def due_pending(items, now):
     for item in items:
         try:
             when = float(item.get("due"))
-        except (TypeError, ValueError):
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(when):
             continue
         if when <= now:
             due.append(item)
@@ -505,15 +567,10 @@ def available_commands(variables):
     ]
 
 
-def load_console():
-    """Read (commands, variables) from CONSOLE_FILE; defaults on missing/malformed."""
-    try:
-        with open(CONSOLE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return [], {}
-    commands = data.get("commands", []) if isinstance(data, dict) else []
-    variables = data.get("variables", {}) if isinstance(data, dict) else {}
+def _console_fields(data):
+    """The (commands, variables) a console document carries, normalised to a list and a dict."""
+    commands = data.get("commands", [])
+    variables = data.get("variables", {})
     if not isinstance(commands, list):
         commands = []
     if not isinstance(variables, dict):
@@ -521,18 +578,38 @@ def load_console():
     return commands, variables
 
 
-def consume_batch():
-    """Atomically clear the commands list in CONSOLE_FILE, preserving variables."""
-    try:
-        with open(CONSOLE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
+def consume_batch(problems=None):
+    """Read CONSOLE_FILE and clear its command list in one step.
+
+    Returns (commands, variables) from the single read that decides what is
+    cleared, so a batch written after it is left for the next cycle rather than
+    cleared unrun. An absent file is recreated empty. A file that cannot be
+    used (over the size cap, not a regular file, unreadable, not a JSON object)
+    is left as it is and yields ([], {}), with its reason appended to problems
+    when a list is given.
+    """
+    raw, reason = _read_agent_file(CONSOLE_FILE, CONSOLE_MAX_BYTES)
+    if reason == "absent":
+        _replace_json(CONSOLE_FILE, {"commands": [], "variables": {}})
+        return [], {}
+    data = None
+    if reason is None:
+        try:
+            data = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+        except (ValueError, RecursionError, OverflowError):
+            reason = "not valid json"
+        else:
+            if not isinstance(data, dict):
+                reason = "not an object"
+    if reason is not None:
+        if problems is not None:
+            problems.append(reason)
+        return [], {}
+    commands, variables = _console_fields(data)
     data["commands"] = []
     data.setdefault("variables", {})
     _replace_json(CONSOLE_FILE, data)
+    return commands, variables
 
 
 def write_help(variables):
@@ -561,11 +638,10 @@ def write_help(variables):
     if speech_configured():
         lines.append("  enable_speech: true, makes the speak command available")
     text = "\n".join(lines) + "\n"
-    with open(HELP_FILE, "w", encoding="utf-8") as f:
-        f.write(text)
+    _replace_text(HELP_FILE, text)
 
 
-def write_state(variables, recent_fetches, budget=None, pending=0):
+def write_state(variables, recent_fetches, budget=None, pending=0, console_error=None):
     """Write current variables, available commands, recent fetch stamps, and file counts."""
     try:
         output_count = len(os.listdir(OUTPUT_DIR))
@@ -586,13 +662,14 @@ def write_state(variables, recent_fetches, budget=None, pending=0):
         state["budget"] = budget
     if pending:
         state["pending"] = pending
+    if console_error is not None:
+        state["console_error"] = console_error
     if speech_configured():
         try:
             state["spoken_count"] = len([n for n in os.listdir(SPOKEN_DIR) if n.endswith(".mp3")])
         except OSError:
             state["spoken_count"] = 0
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
+    _replace_json(STATE_FILE, state)
 
 
 def write_output(command, text):
@@ -745,7 +822,9 @@ def _parse_coordinates(arg):
         return None
     try:
         lat, lon = float(parts[0]), float(parts[1])
-    except ValueError:
+    except (ValueError, OverflowError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon)):
         return None
     if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
         return None
@@ -811,6 +890,8 @@ def _quake_lines(body):
         moment = ""
         try:
             seconds = float(properties.get("time")) / 1000.0
+            if not math.isfinite(seconds):
+                raise ValueError("non-finite time")
             moment = datetime.datetime.fromtimestamp(seconds, datetime.timezone.utc).isoformat()
         except (TypeError, ValueError, OverflowError, OSError):
             pass
@@ -1478,8 +1559,7 @@ def write_readme():
         "state.json. run the help command to write the available commands to HELP.md.\n\n"
         'the console starts with: {"commands": ["help"], "variables": {}}\n'
     )
-    with open(os.path.join(DIODE_DIR, "README.md"), "w", encoding="utf-8") as f:
-        f.write(text)
+    _replace_text(os.path.join(DIODE_DIR, "README.md"), text)
 
 
 def run_command(command, variables, fetch_history):
@@ -1492,48 +1572,74 @@ def run_command(command, variables, fetch_history):
     return fetch_history
 
 
-def run_diode():
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    write_readme()
+def _seed_console():
+    """Create the console with its first command when nothing is at its path."""
     if not os.path.exists(CONSOLE_FILE):
-        with open(CONSOLE_FILE, "w", encoding="utf-8") as f:
-            json.dump({"commands": ["help"], "variables": {}}, f, indent=2)
+        _replace_json(CONSOLE_FILE, {"commands": ["help"], "variables": {}})
+
+
+def _startup_step(label, step):
+    """Run one step before the loop; a failure is logged and the loop still starts."""
+    try:
+        step()
+    except Exception as e:
+        print(f"startup fault: {label}: {type(e).__name__}: {e!r}", file=sys.stderr, flush=True)
+
+
+def run_diode():
+    _startup_step("output directory", lambda: os.makedirs(OUTPUT_DIR, exist_ok=True))
+    _startup_step("readme", write_readme)
+    _startup_step("console seed", _seed_console)
     fetch_history = []
+    variables = {}
+    reported_problem = None
     while True:
-        commands, variables = load_console()
-        commands_valid = all(isinstance(command, str) for command in commands)
-        consume_batch()
-        queued = load_pending()
-        due, waiting = due_pending(queued, time.time())
-        if len(waiting) != len(queued):
-            save_pending(waiting)
-        for item in due:
-            if item.get("kind") == "echo":
-                write_output("echo", str(item.get("text", "")))
-                continue
-            command = str(item.get("command", ""))
-            refusal = deferred_command_refusal(command)
-            if refusal is not None:
-                write_output(command, refusal)
-                continue
-            fetch_history = run_command(command, variables, fetch_history)
-        if commands_valid:
-            for command in commands:
+        try:
+            problems = []
+            commands, parsed = consume_batch(problems)
+            console_error = problems[0] if problems else None
+            if console_error is None:
+                variables = parsed
+            elif console_error != reported_problem:
+                write_output("console", f"console.json was not read: {console_error}")
+            reported_problem = console_error
+            commands_valid = all(isinstance(command, str) for command in commands)
+            queued = load_pending()
+            due, waiting = due_pending(queued, time.time())
+            if len(waiting) != len(queued):
+                save_pending(waiting)
+            for item in due:
+                if item.get("kind") == "echo":
+                    write_output("echo", str(item.get("text", "")))
+                    continue
+                command = str(item.get("command", ""))
+                refusal = deferred_command_refusal(command)
+                if refusal is not None:
+                    write_output(command, refusal)
+                    continue
                 fetch_history = run_command(command, variables, fetch_history)
-        elif commands:
-            write_output("console", "every command must be a string; none of this batch was run")
-        write_help(variables)
-        write_state(
-            variables,
-            [str(t) for t in fetch_history],
-            budget_status(
-                fetch_history,
-                time.time(),
-                FETCH_WINDOW,
-                limit=min(fetch_limit(variables), diode_limit_max()),
-            ),
-            len(load_pending()),
-        )
+            if commands_valid:
+                for command in commands:
+                    fetch_history = run_command(command, variables, fetch_history)
+            elif commands:
+                write_output(
+                    "console", "every command must be a string; none of this batch was run"
+                )
+            write_help(variables)
+            write_state(
+                variables,
+                [str(t) for t in fetch_history],
+                budget_status(
+                    fetch_history,
+                    time.time(),
+                    FETCH_WINDOW,
+                    limit=min(fetch_limit(variables), diode_limit_max()),
+                ),
+                len(load_pending()),
+                console_error,
+            )
+        except Exception as e:
+            print(f"cycle fault: {type(e).__name__}: {e!r}", file=sys.stderr, flush=True)
         time.sleep(POLL_SECONDS)
 
 
