@@ -121,6 +121,14 @@ def test_verifier_checks_the_console_is_off_the_stream_network():
     text = _script()
     block = text.split('echo "==> the console runs as stage_console, alone on its own network"')[1]
     block = block.split('echo "==> pump volume is mounted into the agent and nowhere else"')[0]
+    # The block fetches its own container ids rather than relying on an
+    # earlier check's variables.
+    assert block.index("console_cid=$(docker compose ps -q stage_console)") < block.index(
+        'docker inspect "$console_cid"'
+    )
+    assert block.index("stage_cid=$(docker compose ps -q stage)") < block.index(
+        'docker port "$stage_cid"'
+    )
     assert '[ "$console_nets" = "${COMPOSE_PROJECT_NAME}_console " ]' in block
     assert 'if docker port "$stage_cid" 8092 >/dev/null 2>&1; then' in block
     assert 'echo "FAIL: stage publishes the console port"; exit 1' in block

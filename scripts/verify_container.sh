@@ -559,6 +559,10 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:${STAGE_S
 echo "==> the console runs as stage_console, alone on its own network"
 # cloudflared joins the stream network, so nothing on it may serve the console
 # or hold its token. The console's only network is its own.
+console_cid=$(docker compose ps -q stage_console)
+[ -n "$console_cid" ] || { echo "FAIL: stage_console container not running"; exit 1; }
+stage_cid=$(docker compose ps -q stage)
+[ -n "$stage_cid" ] || { echo "FAIL: stage container not running"; exit 1; }
 console_nets=$(docker inspect "$console_cid" \
   --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}')
 [ "$console_nets" = "${COMPOSE_PROJECT_NAME}_console " ] || {
