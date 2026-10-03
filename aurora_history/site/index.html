@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta name="referrer" content="no-referrer">
+<title>Agent history</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<a class="skip" id="skip" href="#stream">Skip to reader</a>
+<div class="app" id="app">
+  <header class="top">
+    <h1>Agent history<span>Aurora · operator</span></h1>
+    <label class="hostpick"><span class="sr">Host</span><select class="select" id="host" aria-label="Host"></select></label>
+    <div class="snap">
+      <span class="snapstate num" id="snap"><span class="dot" aria-hidden="true"></span><span id="snap-text">Snapshot</span></span>
+      <button class="btn" type="button" id="check">Check for new records</button>
+      <button class="btn quiet" type="button" id="keyhelp" aria-expanded="false" aria-controls="help">Keyboard help</button>
+    </div>
+    <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
+  </header>
+
+  <div class="main" id="main">
+    <nav class="nav" id="nav" aria-label="Navigator">
+      <div class="nav-h">
+        <div class="nav-t"><h2>Lives &amp; turns</h2><span class="num" id="nav-count"></span><button class="btn quiet hidenav" type="button" id="hidenav" hidden>Hide navigator</button></div>
+        <div class="nav-sub num" id="nav-bounds"></div>
+        <div class="pair">
+          <form class="findform" id="findlife" autocomplete="off"><input class="field" id="findlife-q" type="text" placeholder="Find life…" aria-label="Find life: an ordinal, a tombstone label or a date (YYYY-MM-DD)"></form>
+          <form class="findform" id="goturn" autocomplete="off"><input class="field" id="goturn-q" type="text" inputmode="numeric" placeholder="Go to turn…" aria-label="Go to turn in the current life"></form>
+        </div>
+        <div class="findout" id="findout" role="status" aria-live="polite" hidden></div>
+        <div class="row2"><button class="btn" type="button" id="latest">Latest recorded</button><span class="dim order">Oldest first</span></div>
+      </div>
+      <div class="tree" id="tree" role="tree" aria-label="Lives and turns"></div>
+      <div class="nav-f">
+        <span class="num" id="nav-range"></span>
+        <div class="pair"><button class="btn" type="button" id="earlier" disabled>Earlier</button><button class="btn" type="button" id="later" disabled>Later</button></div>
+        <div class="follow"><span id="follow-state">Following reading position</span><button class="btn" type="button" id="backto" hidden>Back to reading position</button></div>
+      </div>
+    </nav>
+    <button class="navstrip" type="button" id="navstrip" aria-controls="nav" hidden><span>Show navigator</span></button>
+
+    <section class="reader" id="reader" aria-label="History reader">
+      <div class="rh" id="rh">
+        <div class="rh-1">
+          <h2 class="crumb" id="crumb" tabindex="-1"></h2>
+          <span class="loadstate" id="loadstate" role="status" aria-live="polite" hidden></span>
+        </div>
+        <div class="rh-2">
+          <button class="btn" type="button" id="prev" disabled>Previous turn</button>
+          <button class="btn" type="button" id="next" disabled>Next turn</button>
+          <button class="btn quiet" type="button" id="prevlife" disabled>Previous life</button>
+          <button class="btn quiet" type="button" id="nextlife" disabled>Next life</button>
+          <span class="pos num" id="pos"></span>
+          <span class="right"><span class="copied" id="copied" role="status" aria-live="polite"></span><button class="btn" type="button" id="copylink" disabled>Copy link</button></span>
+        </div>
+      </div>
+      <div class="stream" id="stream" tabindex="-1" aria-label="Reading stream"></div>
+    </section>
+
+    <aside class="insp" id="insp" aria-label="Inspector" hidden>
+      <div class="insp-h"><h2 id="insp-title" tabindex="-1">Inspector</h2><button class="btn quiet" type="button" id="insp-close">Close</button></div>
+      <div class="insp-b" id="insp-body"></div>
+    </aside>
+  </div>
+</div>
+
+<div class="help" id="help" role="dialog" aria-modal="false" aria-labelledby="help-title" hidden>
+  <div class="help-h"><h2 id="help-title" tabindex="-1">Keyboard help</h2><button class="btn quiet" type="button" id="help-close">Close</button></div>
+  <dl class="keys">
+    <dt><kbd>Alt</kbd> + <kbd>↓</kbd> / <kbd>Alt</kbd> + <kbd>↑</kbd></dt><dd>Next turn / previous turn, crossing into the next or previous life at a boundary</dd>
+    <dt><kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>↓</kbd> / <kbd>↑</kbd></dt><dd>Next life / previous life (its start block)</dd>
+    <dt><kbd>Page Up</kbd> <kbd>Page Down</kbd> <kbd>Space</kbd></dt><dd>Read; the position follows the reading line</dd>
+    <dt><kbd>↑</kbd> <kbd>↓</kbd> in the navigator</dt><dd>Move between visible rows</dd>
+    <dt><kbd>→</kbd> <kbd>←</kbd> in the navigator</dt><dd>Expand or collapse a life; move to its first turn or back to the life</dd>
+    <dt><kbd>Home</kbd> <kbd>End</kbd> in the navigator</dt><dd>First or last visible row</dd>
+    <dt><kbd>Enter</kbd> in the navigator</dt><dd>Bring the row to the reading line</dd>
+    <dt><kbd>Escape</kbd></dt><dd>Close this help or the inspector</dd>
+  </dl>
+  <p class="dim">No single-key shortcuts are used. <kbd>Alt</kbd> + <kbd>←</kbd> and <kbd>→</kbd> keep their browser meaning.</p>
+</div>
+</body>
+</html>
