@@ -5,20 +5,31 @@ live-file lines from a byte offset, and list and read tombstone notes. A directo
 source reads the files in place; a console source reads the same things through the
 host's stage console. Both report the live file's size and first-line digest with every
 read, so a rotation between two reads is detected rather than read across.
+
+The tombstones sit in a mirror of the agent's own working tree, where the agent can
+plant links. A directory source therefore lists only regular files that are not links,
+and opens every file through the stage's open_contained, so what it reads is the file
+it opened and that file lies inside the directory the operator named.
 """
 
 import hashlib
 import os
 import re
 import shutil
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
+
+from stage.data import open_contained
 
 ARCHIVE_PATTERN = re.compile(r"^agent_life_transcript-.+\.jsonl\.gz$")
 TOMBSTONE_PATTERN = re.compile(r"^incarnation-.+\.txt$")
 LIVE_NAME = "agent_life_transcript.jsonl"
 READ_CHUNK = 64 * 1024
+COPY_CHUNK = 1 << 20
+TOMBSTONE_MAX_BYTES = 64 * 1024
+MAX_LINE_BYTES = 64 * 2**20
 
 
 @dataclass(frozen=True)
@@ -78,6 +89,37 @@ def _plain_name(name: str, pattern: re.Pattern) -> str:
     return name
 
 
+def _inside(root: Path, path: Path) -> bool:
+    root_real = os.path.realpath(root)
+    real = os.path.realpath(path)
+    return real == root_real or real.startswith(root_real + os.sep)
+
+
+def _regular_files(directory: Path, pattern: re.Pattern) -> list[tuple[str, os.stat_result]]:
+    """Matching names that are regular files themselves, never links or special files."""
+    found = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if pattern.fullmatch(entry.name):
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode):
+                    found.append((entry.name, info))
+    return sorted(found, key=lambda item: item[0])
+
+
+def _open_regular(root: Path, path: Path):
+    """An open handle on path when it is a regular file, not a link, inside root.
+
+    The name is checked first, then open_contained checks the descriptor it opens, so
+    a name replaced by a link in between is still refused when it leads outside root.
+    """
+    if stat.S_ISREG(os.lstat(path).st_mode):
+        handle = open_contained(root, path)
+        if handle is not None:
+            return handle
+    raise SourceUnavailable("bad_response", "not a regular file inside the source directory")
+
+
 def first_line_sha(f, size: int) -> str | None:
     """The digest of a file's first complete line, read in chunks from the start."""
     f.seek(0)
@@ -98,7 +140,12 @@ def first_line_sha(f, size: int) -> str | None:
 
 def read_complete_lines(f, offset: int, max_bytes: int, size: int) -> bytes:
     """Bytes from offset that end at a newline: up to max_bytes cut at the last newline,
-    or the whole of the first line when it is longer than max_bytes."""
+    or the whole of the first line when it is longer than max_bytes.
+
+    A first line that needs more than MAX_LINE_BYTES, newline included, raises
+    SourceUnavailable("bad_response", "line too long"), the case the console route
+    answers with 413, so no single line is held in memory without bound.
+    """
     if offset >= size:
         return b""
     f.seek(offset)
@@ -107,18 +154,23 @@ def read_complete_lines(f, offset: int, max_bytes: int, size: int) -> bytes:
     if cut >= 0:
         return data[: cut + 1]
     parts = [data]
-    read = offset + len(data)
-    while read < size:
-        block = f.read(min(READ_CHUNK, size - read))
+    read = len(data)
+    while True:
+        if read >= MAX_LINE_BYTES:
+            raise SourceUnavailable("bad_response", "line too long")
+        if offset + read >= size:
+            return b""
+        block = f.read(min(READ_CHUNK, size - offset - read))
         if not block:
-            break
+            return b""
         cut = block.find(b"\n")
         if cut >= 0:
+            if read + cut + 1 > MAX_LINE_BYTES:
+                raise SourceUnavailable("bad_response", "line too long")
             parts.append(block[: cut + 1])
             return b"".join(parts)
         parts.append(block)
         read += len(block)
-    return b""
 
 
 class DirectorySource:
@@ -126,31 +178,31 @@ class DirectorySource:
 
     def __init__(self, transcripts: Path, telemetry: Path):
         self.transcripts = Path(transcripts)
-        self.tombstones = Path(telemetry) / "work" / "tombstones"
+        self.telemetry = Path(telemetry)
+        self.tombstones = self.telemetry / "work" / "tombstones"
         self.live = self.transcripts / LIVE_NAME
 
     def list_archives(self) -> list[ArchiveInfo]:
         if not self.transcripts.is_dir():
             raise SourceUnavailable("unreachable", "transcripts directory not found")
-        archives = []
-        for path in self.transcripts.iterdir():
-            if ARCHIVE_PATTERN.fullmatch(path.name) and path.is_file():
-                archives.append(ArchiveInfo(name=path.name, size=path.stat().st_size))
-        return sorted(archives, key=lambda archive: archive.name)
+        return [
+            ArchiveInfo(name=name, size=info.st_size)
+            for name, info in _regular_files(self.transcripts, ARCHIVE_PATTERN)
+        ]
 
     def fetch_archive(self, name: str, dest: Path) -> None:
-        shutil.copyfile(self.transcripts / _plain_name(name, ARCHIVE_PATTERN), dest)
+        path = self.transcripts / _plain_name(name, ARCHIVE_PATTERN)
+        with _open_regular(self.transcripts, path) as src, open(dest, "wb") as dst:
+            shutil.copyfileobj(src, dst, COPY_CHUNK)
 
     def read_live(self, offset: int, max_bytes: int) -> LiveChunk:
         """Sizes and bytes come from one open descriptor, so a concurrent append or
         truncation never mixes two states of the file into one chunk."""
         if offset < 0 or max_bytes < 1:
             raise ValueError("offset must be 0 or more and max_bytes 1 or more")
-        try:
-            f = open(self.live, "rb")
-        except FileNotFoundError:
+        if not os.path.lexists(self.live):
             return LiveChunk(data=b"", size=0, head=None, offset=offset, next_offset=offset)
-        with f:
+        with _open_regular(self.transcripts, self.live) as f:
             size = os.fstat(f.fileno()).st_size
             head = first_line_sha(f, size)
             data = read_complete_lines(f, offset, max_bytes, size)
@@ -158,15 +210,24 @@ class DirectorySource:
             data=data, size=size, head=head, offset=offset, next_offset=offset + len(data)
         )
 
+    def _tombstone_folder(self) -> bool:
+        """Whether the folder exists; a folder leading out of the mirror is refused."""
+        if not os.path.lexists(self.tombstones):
+            return False
+        if not _inside(self.telemetry, self.tombstones):
+            raise SourceUnavailable("bad_response", "tombstones folder is outside the mirror")
+        return os.path.isdir(self.tombstones)
+
     def list_tombstones(self) -> list[TombstoneInfo]:
-        if not self.tombstones.is_dir():
+        if not self._tombstone_folder():
             return []
-        found = []
-        for path in self.tombstones.iterdir():
-            if TOMBSTONE_PATTERN.fullmatch(path.name) and path.is_file():
-                stat = path.stat()
-                found.append(TombstoneInfo(label=path.name, mtime=stat.st_mtime, size=stat.st_size))
-        return sorted(found, key=lambda tombstone: tombstone.label)
+        return [
+            TombstoneInfo(label=name, mtime=info.st_mtime, size=info.st_size)
+            for name, info in _regular_files(self.tombstones, TOMBSTONE_PATTERN)
+        ]
 
     def read_tombstone(self, label: str) -> bytes:
-        return (self.tombstones / _plain_name(label, TOMBSTONE_PATTERN)).read_bytes()
+        """The first TOMBSTONE_MAX_BYTES of a note, all the index keeps of it."""
+        path = self.tombstones / _plain_name(label, TOMBSTONE_PATTERN)
+        with _open_regular(self.telemetry, path) as f:
+            return f.read(TOMBSTONE_MAX_BYTES)

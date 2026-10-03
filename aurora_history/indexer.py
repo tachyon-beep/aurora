@@ -30,12 +30,16 @@ from pathlib import Path
 from aurora_history.observe import AMBIGUOUS, NEW, observe
 from aurora_history.placement import EntryMeta, Tomb, place
 from aurora_history.records import Call, Record, entry_key, message_text, parse_line
-from aurora_history.sources import ArchiveInfo, Source, SourceUnavailable
+from aurora_history.sources import (
+    TOMBSTONE_MAX_BYTES,
+    ArchiveInfo,
+    Source,
+    SourceUnavailable,
+)
 from aurora_history.store import Store
 from stage.data import _ending_kind
 
 LIVE_PREFIX = "live:"
-TOMBSTONE_TEXT_BYTES = 64 * 1024
 FUTURE_SLACK_SECONDS = 86_400
 PROMPT_CHARS = 2_000
 KEPT_REVISIONS = 3
@@ -300,7 +304,7 @@ class Indexer:
             if row is not None and (row["size"], row["mtime"]) == (info.size, info.mtime):
                 continue
             data = self.source.read_tombstone(info.label)
-            text = data[:TOMBSTONE_TEXT_BYTES].decode("utf-8", errors="replace")
+            text = data[:TOMBSTONE_MAX_BYTES].decode("utf-8", errors="replace")
             changed.append(
                 (
                     info.label,
