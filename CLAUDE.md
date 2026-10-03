@@ -79,7 +79,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      host's recorder still holds the only credential and still exposes exactly one route on its
      own socket; each `/llm/consoleN` is still agent-written and recorder-validated against the
      same closed vocabulary under operator-side ceilings (the `HOSTn_STREAM_*` ceilings can differ per
-     host). Each further host's recorder is
+     host). Each further host's working tree is 4g, and the agent container's `mem_limit` grows by 4g per
+     further host so the trees fit under it; a further host whose core key is the shared global prints a startup
+     warning, because one host's exhaustion then pauses every host. Each further host's recorder is
      given `AGENT_CONSOLE_FILE`, its host's console path *as that host's agent reaches it*, because
      the protocol description the recorder publishes into the socket directory is read from the
      agent's side of the mount — named at the recorder's own path it would tell every further host

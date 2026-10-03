@@ -307,8 +307,8 @@ def test_the_agent_service_gains_each_further_host_mount() -> None:
 def test_the_agent_service_gains_a_working_tree_for_each_further_host() -> None:
     text = build_compose.build_text(3)
 
-    assert "- /work2:size=8g,uid=1000,gid=1000" in text
-    assert "- /work3:size=8g,uid=1000,gid=1000" in text
+    assert "- /work2:size=4g,uid=1000,gid=1000" in text
+    assert "- /work3:size=4g,uid=1000,gid=1000" in text
 
 
 def test_the_agent_service_does_not_restate_its_own_mounts() -> None:
@@ -321,12 +321,55 @@ def test_the_agent_service_does_not_restate_its_own_mounts() -> None:
     assert "- /work:size=8g" not in text
 
 
-def test_the_agent_service_carries_no_resource_overrides() -> None:
-    # Operator decision: container limits are not raised by this change.
+def test_the_agent_service_carries_only_a_memory_override() -> None:
     text = build_compose.build_text(4)
 
-    assert "mem_limit" not in _override_block(text, "agent")
+    assert "    mem_limit: 28g\n" in _override_block(text, "agent")
     assert "cpus:" not in text
+    assert "pids_limit: 1024" not in text
+
+
+@pytest.mark.parametrize(("count", "mem"), [(2, 20), (3, 24), (4, 28)])
+def test_agent_memory_and_trees_scale_with_hosts(count: int, mem: int) -> None:
+    text = build_compose.build_text(count)
+    assert f"    mem_limit: {mem}g\n" in _override_block(text, "agent")
+    for n in range(2, count + 1):
+        assert f"- /work{n}:size=4g,uid=1000,gid=1000" in text
+    assert "size=8g" not in text
+    resources = build_compose.agent_resources(count)
+    assert resources.mem_gib == mem
+    assert resources.further_work_gib == 4
+
+
+def test_agent_base_memory_matches_the_compose_file() -> None:
+    text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    block = text.split("\n  agent:\n")[1].split("\n  diode:\n")[0]
+    assert re.search(r"mem_limit: (\d+)g", block).group(1) == str(build_compose.AGENT_BASE_MEM_GIB)
+    resources = build_compose.agent_resources(1)
+    assert resources.mem_gib == build_compose.AGENT_BASE_MEM_GIB
+    assert (resources.cpus, resources.pids_limit, resources.host1_work_gib) == (2, 1024, 8)
+
+
+def test_agent_resources_fails_loudly_on_a_missing_value(tmp_path) -> None:
+    broken = tmp_path / "docker-compose.yml"
+    broken.write_text("services:\n  agent:\n    cpus: 2\n    pids_limit: 8\n")
+    with pytest.raises(SystemExit):
+        build_compose.agent_resources(2, broken)
+
+
+def test_each_further_recorder_reports_whether_it_has_its_own_key() -> None:
+    text = build_compose.build_text(3)
+    for n in (2, 3):
+        block = _override_block(text, f"recorder_{n}")
+        assert f"      HOST_OPENROUTER_KEY_SET: ${{HOST{n}_OPENROUTER_API_KEY:+1}}\n" in block
+
+
+def test_the_generated_text_holds_placeholders_only(monkeypatch) -> None:
+    monkeypatch.setenv("HOST2_OPENROUTER_API_KEY", "sk-secret-value")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-global-secret")
+    text = build_compose.build_text(4)
+    assert "sk-secret-value" not in text
+    assert "sk-global-secret" not in text
 
 
 def test_the_agent_environment_names_the_host_count_and_each_sibling_model() -> None:
@@ -719,6 +762,7 @@ def test_every_generated_recorder_carries_the_base_recorders_whole_environment()
         assert not base - keys, f"{name} is missing {sorted(base - keys)}"
         assert keys - base == {
             "AGENT_CONSOLE_FILE",
+            "HOST_OPENROUTER_KEY_SET",
             "HOST_LLM_BASE_URL",
             "HOST_LLM_API_KEY",
             "HOST_STREAM_BASE_URL",
@@ -1144,9 +1188,17 @@ def test_the_agent_patch_extends_the_work_tmpfs_list(count: int) -> None:
     # uses the list form, so the base /work entry survives the merge.
     patch = compose_text.services(build_compose.build_text(count))["agent"]
     assert isinstance(patch["tmpfs"], list)
-    assert patch["tmpfs"] == [f"/work{n}:size=8g,uid=1000,gid=1000" for n in range(2, count + 1)]
+    assert patch["tmpfs"] == [f"/work{n}:size=4g,uid=1000,gid=1000" for n in range(2, count + 1)]
     merged = _merged(count)["agent"]["tmpfs"]
     assert "/work:size=8g,uid=1000,gid=1000" in merged
     assert "/tmp" in merged
     for n in range(2, count + 1):
-        assert f"/work{n}:size=8g,uid=1000,gid=1000" in merged
+        assert f"/work{n}:size=4g,uid=1000,gid=1000" in merged
+
+
+@pytest.mark.parametrize("count", [2, 4, build_compose.MAX_HOSTS])
+def test_work_allocation_and_memory_move_together_for_generated_hosts(count: int) -> None:
+    # Every tree filled to its size must still leave room under the limit.
+    resources = build_compose.agent_resources(count)
+    trees = resources.host1_work_gib + resources.further_work_gib * (count - 1)
+    assert trees < resources.mem_gib

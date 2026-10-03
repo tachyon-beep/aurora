@@ -1091,6 +1091,19 @@ def main():
                 file=sys.stderr,
                 flush=True,
             )
+    if (
+        "HOST_OPENROUTER_KEY_SET" in os.environ
+        and not os.environ.get("HOST_LLM_BASE_URL", "").strip()
+        and (
+            os.environ.get("LLM_BASE_URL", "").strip()
+            or not os.environ["HOST_OPENROUTER_KEY_SET"].strip()
+        )
+    ):
+        print(
+            "warning: this host's core upstream key is shared with the first host",
+            file=sys.stderr,
+            flush=True,
+        )
 
     socket_path = os.environ.get("LLM_SOCKET_PATH", SOCKET_PATH)
     sock_dir = os.path.dirname(socket_path) or "."

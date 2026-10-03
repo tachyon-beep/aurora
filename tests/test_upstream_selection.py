@@ -18,6 +18,7 @@ def clean_env(monkeypatch):
         "STREAM_API_KEY",
         "HOST_LLM_BASE_URL",
         "HOST_LLM_API_KEY",
+        "HOST_OPENROUTER_KEY_SET",
         "HOST_STREAM_BASE_URL",
         "HOST_STREAM_API_KEY",
     ):
@@ -358,3 +359,31 @@ def test_no_host_key_warning_when_the_pair_is_complete_or_absent(clean_env, caps
     with pytest.raises(StopIteration):
         proxy.main()
     assert "without an upstream" not in capsys.readouterr().err
+
+
+SHARED_KEY_WARNING = "warning: this host's core upstream key is shared with the first host"
+
+
+def _start_and_capture_stderr(clean_env, capsys):
+    clean_env.setattr(proxy.os, "makedirs", lambda *a, **k: (_ for _ in ()).throw(StopIteration()))
+    with pytest.raises(StopIteration):
+        proxy.main()
+    return capsys.readouterr().err
+
+
+@pytest.mark.parametrize("host_url", [None, "https://host.example/v1"])
+@pytest.mark.parametrize("global_url", [None, "https://global.example/v1"])
+@pytest.mark.parametrize("key_set", [None, "", "1"])
+def test_shared_core_key_warning_matrix(clean_env, capsys, host_url, global_url, key_set):
+    clean_env.setenv("OPENROUTER_API_KEY", "sk-global")
+    if host_url:
+        clean_env.setenv("HOST_LLM_BASE_URL", host_url)
+        clean_env.setenv("HOST_LLM_API_KEY", "sk-host")
+    if global_url:
+        clean_env.setenv("LLM_BASE_URL", global_url)
+    if key_set is not None:
+        clean_env.setenv("HOST_OPENROUTER_KEY_SET", key_set)
+    err = _start_and_capture_stderr(clean_env, capsys)
+    expected = key_set is not None and not host_url and (bool(global_url) or key_set == "")
+    assert (SHARED_KEY_WARNING in err) is expected
+    assert err.count(SHARED_KEY_WARNING) <= 1
