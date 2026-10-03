@@ -784,6 +784,43 @@ def _max_seq(host) -> int:
         return conn.execute("SELECT MAX(seq) FROM entries").fetchone()[0]
 
 
+def test_life_whose_first_loop_entry_came_after_the_pinned_revision(tmp_path):
+    """An ended life that held only a sub-call at the pinned revision and gained its first
+    loop entries later still reads, at that revision, as a life with no turns."""
+    host = Host(tmp_path)
+    host.index()
+    with serving({1: host.runtime()}) as server:
+        empty = get(server, query("/api/lives", host=1, start=1))["lives"][2]
+        assert empty["empty"] is True and empty["ending_label"] is not None
+        inside = empty["began_epoch"] + 1
+        host.append(_sub_line(inside, 1))
+        rev = host.index()
+        subcall = host.key(_max_seq(host))
+        reading = _pinned_reading(server, rev)
+        host.append(_loop_line(inside + 1, 2, calls=[("list_dir", {"path": "."})]))
+        host.index()
+        first_loop = host.key(_max_seq(host))
+        host.append(_loop_line(inside + 2, 3))
+        host.index()
+        host.append(_sub_line(host.fixture.base_epoch + 7200, 4))
+        host.index()
+
+        with closing(host.store.connect()) as conn:
+            assert rev not in host.store.revisions_kept(conn)
+        assert _pinned_reading(server, rev) == reading
+        life = reading["lives"]["lives"][2]
+        assert (life["turns"], life["subcalls"], life["empty"]) == (0, 1, False)
+        assert [row["key"] for row in reading["rows"][life["identity"]]["rows"]] == [subcall]
+        assert reading["finds"][f"{life['identity']}#1"]["key"] is None
+        get(server, query("/api/entry", host=1, rev=rev, key=first_loop), 404)
+
+        newest = get(server, query("/api/lives", host=1, start=1))["lives"][2]
+        assert (newest["turns"], newest["subcalls"]) == (2, 1)
+        opened = get(server, query("/api/stream", host=1, entry=first_loop))
+        (turn,) = [item for item in opened["items"] if item.get("key") == first_loop]
+        assert turn["turn"] == 1 and turn["input"]["sent"] == 2
+
+
 def test_revision_before_a_tombstone_change_becomes_unavailable(tmp_path):
     """Only a tombstone change makes a revision unrestorable: once no stored revision shares
     its tombstone manifest it answers 409, while later revisions that share one still read."""
