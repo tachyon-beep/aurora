@@ -49,8 +49,9 @@ SET_CURRENT = (
 )
 INSERT_VERSION = (
     "INSERT INTO summary_versions(id, life, rev, digest, template, model, written, life_ended,"
-    " coverage, body, ledger, manifest) VALUES (:id, :life, :rev, :digest, :template, :model,"
-    " :written, :life_ended, :coverage, :body, :ledger, :manifest)"
+    " coverage, body, ledger, manifest, coverage_detail) VALUES (:id, :life, :rev, :digest,"
+    " :template, :model, :written, :life_ended, :coverage, :body, :ledger, :manifest,"
+    " :coverage_detail)"
 )
 
 
@@ -423,6 +424,7 @@ class Worker:
             "body": json.dumps(body, ensure_ascii=False),
             "ledger": json.dumps(ledger, ensure_ascii=False),
             "manifest": json.dumps(evidence.manifest, ensure_ascii=False),
+            "coverage_detail": json.dumps(evidence.coverage_detail, ensure_ascii=False),
         }
         with _transaction(conn):
             latest = self.store.latest_revision(conn)
@@ -481,8 +483,11 @@ def jobs_resume(store: Store) -> int:
 def _version_view(row) -> dict:
     """A stored version as the page reads it. ``manifest`` lists every source the summary
     covers, as typed citations in manifest order (a partly read entry keeps its
-    ``partial`` mark), so the page can show what was covered apart from what is cited."""
+    ``partial`` mark), so the page can show what was covered apart from what is cited.
+    ``coverage_detail`` counts the entries covered of those indexed and names the omitted
+    range and the partly read entries; it is null for a version stored before it was kept."""
     manifest = json.loads(row["manifest"])
+    detail = row["coverage_detail"] if "coverage_detail" in row.keys() else None
     paragraphs = [
         [
             {"text": s["text"], "cites": [manifest[t] for t in s["cites"] if t in manifest]}
@@ -499,6 +504,7 @@ def _version_view(row) -> dict:
         "paragraphs": paragraphs,
         "ledger": json.loads(row["ledger"]),
         "manifest": list(manifest.values()),
+        "coverage_detail": json.loads(detail) if detail else None,
     }
 
 

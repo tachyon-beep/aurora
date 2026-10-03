@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import sqlite3
 import urllib.error
 from contextlib import closing
 from dataclasses import dataclass
@@ -9,7 +10,7 @@ import pytest
 
 from aurora_history import config, summaries
 from aurora_history import worker as worker_module
-from aurora_history.store import Store
+from aurora_history.store import SCHEMA_VERSION, Store
 from aurora_history.summaries import NOTES_PROMPT, SYSTEM_PROMPT, TEMPLATE, HttpWriter
 from aurora_history.worker import Worker, jobs_resume, jobs_retry, jobs_status, summary_view
 from tests.test_history_summaries import (
@@ -24,7 +25,9 @@ from tests.test_history_summaries import (
     _life,
     _make_host,
     _materials,
+    _placed_keys,
     _rows,
+    _source_write,
     _tombstone,
 )
 
@@ -143,6 +146,96 @@ def test_summary_view_carries_the_manifest_of_a_written_version(host):
     assert version["manifest"] == list(stored.values())
     kinds = {citation["type"] for citation in version["manifest"]}
     assert kinds == {"entry", "tombstone", "ledger"}
+
+
+def test_version_records_the_coverage_detail_of_a_life_past_max_chunks(host):
+    """X of Y entries covered, the omitted range by key and the partly read entries,
+    stored with the version from the evidence the worker built."""
+    rev = host.index()
+    keys = _placed_keys(host.store, rev, 1)
+    _, evidence = _materials(host.store, rev, 1, chunk_chars=700, max_chunks=2)
+    assert evidence.coverage == "partial" and evidence.omitted["first"] is not None
+
+    _drain(host.worker(FakeWriter(), chunk_chars=700, max_chunks=2))
+    view = _view(host.store, rev, 2)
+
+    assert view["coverage"] == "partial"
+    detail = view["version"]["coverage_detail"]
+    first = int(evidence.omitted["first"][1:])
+    assert detail["expected"] == len(keys)
+    assert detail["covered"] == first - 1
+    assert detail["omitted"] == [
+        {"first_key": keys[first - 1], "last_key": keys[-1], "count": len(keys) - first + 1}
+    ]
+    partly = [c["key"] for c in evidence.manifest.values() if c.get("partial")]
+    assert detail["partly"] == partly
+    stored = json.loads(
+        _current(host.store)[_life(host.store, rev, 2)["identity"]]["coverage_detail"]
+    )
+    assert stored == detail
+
+
+def test_version_of_a_fully_read_life_covers_every_entry(host):
+    rev = host.index()
+    keys = _placed_keys(host.store, rev, 1)
+
+    _drain(host.worker(FakeWriter()))
+
+    detail = _view(host.store, rev, 2)["version"]["coverage_detail"]
+    assert detail == {"covered": len(keys), "expected": len(keys), "omitted": [], "partly": []}
+
+
+def test_partly_read_entry_is_listed_in_the_coverage_detail(host):
+    host.index()
+    content = "".join(f"line {n} of a long note\n" for n in range(120))
+    _append(host.live, _source_write(host.fixture.base_epoch + 1200, 1, content))
+    rev = host.index()
+    keys = _placed_keys(host.store, rev, 4)
+    _, evidence = _materials(host.store, rev, 4, chunk_chars=800, max_chunks=2)
+
+    assert evidence.omitted["partly"] == "E4"
+    assert evidence.coverage_detail == {
+        "covered": len(keys),
+        "expected": len(keys),
+        "omitted": [],
+        "partly": [keys[3]],
+    }
+
+
+def test_version_stored_before_coverage_detail_reads_null(host):
+    rev = host.index()
+    _drain(host.worker(FakeWriter()))
+    with closing(host.store.connect()) as conn, conn:
+        conn.execute("UPDATE summary_versions SET coverage_detail = NULL")
+
+    assert _view(host.store, rev, 2)["version"]["coverage_detail"] is None
+
+
+def test_store_adds_the_coverage_detail_column_to_an_older_index(tmp_path):
+    path = tmp_path / "index.sqlite"
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE summary_versions(id TEXT PRIMARY KEY, life TEXT NOT NULL, rev INTEGER,"
+            " digest TEXT NOT NULL, template TEXT NOT NULL, model TEXT, written REAL,"
+            " life_ended REAL, coverage TEXT NOT NULL, body TEXT NOT NULL, ledger TEXT NOT NULL,"
+            " manifest TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO summary_versions VALUES ('v1', 'first', 1, 'd', 't', 'm', 1.0, 1.0,"
+            " 'all', '{}', '{}', '{}')"
+        )
+        conn.execute("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT)")
+        conn.execute("INSERT INTO meta VALUES ('schema', '1')")
+
+    store = Store(path)
+    with closing(store.connect()) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(summary_versions)")}
+        (row,) = conn.execute("SELECT id, coverage_detail FROM summary_versions").fetchall()
+        assert store.get_meta(conn, "schema") == SCHEMA_VERSION
+    assert "coverage_detail" in columns
+    assert tuple(row) == ("v1", None)
+    with closing(Store(path).connect()) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM summary_versions").fetchone()[0] == 1
 
 
 def test_ready_life_is_summarised_within_one_cycle_without_page(host):

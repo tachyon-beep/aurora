@@ -307,6 +307,7 @@ class Evidence:
     header: dict
     tokens: dict[str, str]
     tombstones: list[str]
+    coverage_detail: dict
 
 
 def _clip(text: str, cap: int = FIELD_CHARS) -> str:
@@ -457,7 +458,9 @@ def build_evidence(conn, rev: int, life_ix: int, chunk_chars: int, max_chunks: i
 
     The previous life's tombstone note opens the first chunk and the life's own note closes
     the last, which always keeps room for it. Entries that do not fit are left out from the
-    first one that cannot be placed, and the coverage is then partial.
+    first one that cannot be placed, and the coverage is then partial. ``coverage_detail``
+    says how much was read, by entry key: the entries covered (a partly read one included)
+    of those indexed for the life, the omitted range and the partly read entries.
     """
     life = _life(conn, rev, life_ix)
     bound = _max_seq(conn, rev)
@@ -524,6 +527,17 @@ def build_evidence(conn, rev: int, life_ix: int, chunk_chars: int, max_chunks: i
     manifest["L"] = {"type": "ledger"}
     cited = [token for token in manifest if token.startswith("E")]
     coverage = "all" if omitted is None else "partial"
+    missing = [token for token, _ in items[covered:] if token.startswith("E")]
+    ranges = []
+    if missing:
+        first, last = keys[missing[0]], keys[missing[-1]]
+        ranges.append({"first_key": first, "last_key": last, "count": len(missing)})
+    detail = {
+        "covered": len(cited),
+        "expected": len(entries),
+        "omitted": ranges,
+        "partly": [keys[token] for token in cited if manifest[token].get("partial")],
+    }
     header = {
         "life": f"Life {life['ordinal']}",
         "ending": life["ending_kind"],
@@ -541,6 +555,7 @@ def build_evidence(conn, rev: int, life_ix: int, chunk_chars: int, max_chunks: i
         header=header,
         tokens={key: token for token, key in keys.items() if token in manifest},
         tombstones=notes,
+        coverage_detail=detail,
     )
 
 

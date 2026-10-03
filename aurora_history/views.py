@@ -22,6 +22,7 @@ from aurora_history.views_common import (
     clip,
     flag,
     int_param,
+    key_param,
     limit_param,
     outcome,
     text_param,
@@ -66,8 +67,14 @@ NAV_ROWS = (
     "SELECT p.seq, p.turn, p.attempt, p.attempts, p.final, e.key, e.kind, e.epoch, e.status,"
     " e.error, e.has_reply, substr(e.output, 1, ?) AS output, substr(e.prompt, 1, ?) AS prompt"
     " FROM placement p JOIN entries e ON e.seq = p.seq"
-    " WHERE p.rev = ? AND p.life_ix = ? AND p.seq > ? AND p.seq <= ? ORDER BY p.seq LIMIT ?"
+    " WHERE p.rev = ? AND p.life_ix = ? AND p.seq > ? AND p.seq < ? AND p.seq <= ?"
+    " ORDER BY p.seq {order} LIMIT ?"
 )
+NAV_ANY = (
+    "SELECT 1 FROM placement WHERE rev = ? AND life_ix = ? AND seq > ? AND seq < ? AND seq <= ?"
+    " LIMIT 1"
+)
+NO_SEQ = 2**62
 
 
 def _failed(state: dict) -> bool:
@@ -194,29 +201,81 @@ def _label(names: list[str], output: str | None, prompt: str | None) -> str:
     return clip(text, LABEL_CHARS)
 
 
+def _nav_rows(snap: Snapshot, life_ix: int, low: int, high: int, limit: int, descending=False):
+    """Up to limit of a life's placed rows with low < seq < high, in index order or reversed."""
+    sql = NAV_ROWS.format(order="DESC" if descending else "ASC")
+    params = (LABEL_SOURCE_CHARS, LABEL_SOURCE_CHARS, snap.rev, life_ix, low, high, snap.max_seq)
+    return snap.conn.execute(sql, (*params, limit)).fetchall()
+
+
+def _nav_any(snap: Snapshot, life_ix: int, low: int, high: int) -> bool:
+    """Whether the life holds any placed row with low < seq < high at this revision."""
+    found = snap.conn.execute(NAV_ANY, (snap.rev, life_ix, low, high, snap.max_seq)).fetchone()
+    return found is not None
+
+
+def _nav_window(snap: Snapshot, life_ix: int, seq: int, limit: int) -> tuple[list, bool, bool]:
+    """At most limit rows centred on the row at seq: half before it, the rest from it on.
+
+    When one side runs out, the other fills the window, so a target near either end of
+    the life still gets a full window.
+    """
+    earlier = _nav_rows(snap, life_ix, -1, seq, limit + 1, descending=True)
+    later = _nav_rows(snap, life_ix, seq - 1, NO_SEQ, limit + 1)
+    before = min(len(earlier), (limit - 1) // 2)
+    after = min(len(later), limit - before)
+    before = min(len(earlier), limit - after)
+    rows = earlier[:before][::-1] + later[:after]
+    return rows, len(earlier) > before, len(later) > after
+
+
 def turns_view(ctx, conn, params: dict) -> dict:
-    """A life's navigator rows in index order: every attempt, sub-call and stream request."""
+    """A life's navigator rows in index order: every attempt, sub-call and stream request.
+
+    ``after=<seq>`` (the default, from the start) pages forward and ``before=<seq>`` back;
+    ``around=<entry key>`` returns a window centred on that entry's own row, and a key the
+    life does not hold at this revision is not found. With more than one, ``around`` is
+    used, then ``before``. Every page says whether the life has rows on either side.
+    """
     snap = Snapshot.load(ctx, conn, params)
     identity = text_param(params, "life", required=True)
     life = snap.life_by_identity(identity)
     if life is None:
         raise NotFound("life_not_found")
-    after = int_param(params, "after", default=0, minimum=0)
     limit = limit_param(params, ROW_CAP)
-    rows = conn.execute(
-        NAV_ROWS,
-        (
-            LABEL_SOURCE_CHARS,
-            LABEL_SOURCE_CHARS,
-            snap.rev,
-            life["ix"],
-            after,
-            snap.max_seq,
-            limit + 1,
-        ),
-    ).fetchall()
-    has_later = len(rows) > limit
-    rows = rows[:limit]
+    after = int_param(params, "after", default=0, minimum=0)
+    before = int_param(params, "before", minimum=0)
+    ix = life["ix"]
+    if params.get("around"):
+        key = key_param(params, "around")
+        found = conn.execute(
+            "SELECT seq FROM entries WHERE key = ? AND seq <= ?", (key, snap.max_seq)
+        ).fetchone()
+        place = snap.place(found["seq"]) if found is not None else None
+        if place is None or place["life_ix"] != ix:
+            raise NotFound("entry_not_found")
+        rows, has_earlier, has_later = _nav_window(snap, ix, place["seq"], limit)
+    elif before is not None:
+        rows = _nav_rows(snap, ix, -1, before, limit + 1, descending=True)
+        has_earlier = len(rows) > limit
+        rows = rows[:limit][::-1]
+        has_later = _nav_any(snap, ix, before - 1, NO_SEQ)
+    else:
+        rows = _nav_rows(snap, ix, after, NO_SEQ, limit + 1)
+        has_later = len(rows) > limit
+        rows = rows[:limit]
+        has_earlier = _nav_any(snap, ix, -1, after + 1)
+    return {
+        "revision": snap.rev,
+        "life": identity,
+        "rows": _nav(conn, rows),
+        "has_earlier": has_earlier,
+        "has_later": has_later,
+    }
+
+
+def _nav(conn, rows) -> list[dict]:
+    """NavRows for placed rows in index order, labelled by the tools each entry called."""
     calls: dict[int, list] = {}
     if rows:
         found = conn.execute(
@@ -247,7 +306,7 @@ def turns_view(ctx, conn, params: dict) -> dict:
                 "error": clip(row["error"], ERROR_CHARS),
             }
         )
-    return {"revision": snap.rev, "life": identity, "rows": nav, "has_later": has_later}
+    return nav
 
 
 def _day(text: str) -> tuple[float, float] | None:

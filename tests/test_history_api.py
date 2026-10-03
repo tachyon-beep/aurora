@@ -334,8 +334,72 @@ def test_turns_list_attempts_and_rows_between_turns(site):
 
     first = get(server, query("/api/turns", host=1, life=identity, limit=4))
     assert len(first["rows"]) == 4 and first["has_later"] is True
+    assert first["has_earlier"] is False
     rest = get(server, query("/api/turns", host=1, life=identity, after=first["rows"][-1]["seq"]))
     assert [row["seq"] for row in first["rows"] + rest["rows"]] == [row["seq"] for row in rows]
+    assert rest["has_earlier"] is True and rest["has_later"] is False
+
+
+def test_turns_around_an_entry_is_a_window_centred_on_its_row(site):
+    host, server = site
+    lives = get(server, query("/api/lives", host=1, start=1))["lives"]
+    identity = lives[1]["identity"]
+    rows = get(server, query("/api/turns", host=1, life=identity))["rows"]
+    assert len(rows) == 12
+
+    def around(index: int, **params) -> dict:
+        key = rows[index]["key"]
+        return get(server, query("/api/turns", host=1, life=identity, around=key, **params))
+
+    middle = around(6, limit=5)
+    assert middle["life"] == identity and middle["revision"] == 1
+    assert middle["rows"] == rows[4:9]
+    assert middle["has_earlier"] is True and middle["has_later"] is True
+    even = around(6, limit=4)
+    assert even["rows"] == rows[5:9]
+    start = around(1, limit=5)
+    assert start["rows"] == rows[0:5]
+    assert start["has_earlier"] is False and start["has_later"] is True
+    end = around(11, limit=5)
+    assert end["rows"] == rows[7:12]
+    assert end["has_earlier"] is True and end["has_later"] is False
+    whole = around(6)
+    assert whole["rows"] == rows
+    assert whole["has_earlier"] is False and whole["has_later"] is False
+    alone = around(3, limit=1)
+    assert alone["rows"] == [rows[3]]
+    assert alone["has_earlier"] is True and alone["has_later"] is True
+
+    other = get(server, query("/api/turns", host=1, life=lives[0]["identity"]))["rows"][0]["key"]
+    missing = query("/api/turns", host=1, life=identity, around=other)
+    assert get(server, missing, 404) == {"error": "entry_not_found"}
+    get(server, query("/api/turns", host=1, life=identity, around="0" * 64), 404)
+    get(server, query("/api/turns", host=1, life=identity, around="not-a-key"), 400)
+
+
+def test_turns_before_a_sequence_mirrors_after(site):
+    host, server = site
+    identity = get(server, query("/api/lives", host=1, start=1))["lives"][1]["identity"]
+    rows = get(server, query("/api/turns", host=1, life=identity))["rows"]
+    seqs = [row["seq"] for row in rows]
+
+    page = get(server, query("/api/turns", host=1, life=identity, before=seqs[6], limit=3))
+    assert page["rows"] == rows[3:6]
+    assert page["has_earlier"] is True and page["has_later"] is True
+    head = get(server, query("/api/turns", host=1, life=identity, before=seqs[2], limit=5))
+    assert head["rows"] == rows[0:2]
+    assert head["has_earlier"] is False and head["has_later"] is True
+
+    walked, before = [], seqs[-1] + 1
+    for _ in range(20):
+        page = get(server, query("/api/turns", host=1, life=identity, before=before, limit=5))
+        walked = page["rows"] + walked
+        if not page["has_earlier"]:
+            break
+        before = page["rows"][0]["seq"]
+    assert walked == rows
+    last = get(server, query("/api/turns", host=1, life=identity, before=seqs[-1] + 1, limit=5))
+    assert last["has_later"] is False
 
 
 # The stream.

@@ -2,7 +2,8 @@
 
 Every component reads and writes through its own connection, so the indexer thread and
 the page's request threads never share one. The schema is the shared contract later
-tasks query directly; columns are added only by a new schema version.
+tasks query directly; columns are added only by a new schema version, and an index made
+by an earlier version gains them when it is first opened.
 """
 
 import json
@@ -10,7 +11,7 @@ import sqlite3
 import threading
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 BUSY_TIMEOUT_SECONDS = 30.0
 
 SCHEMA = """
@@ -58,7 +59,8 @@ CREATE TABLE IF NOT EXISTS summary_versions(id TEXT PRIMARY KEY, life TEXT NOT N
                                             digest TEXT NOT NULL, template TEXT NOT NULL,
                                             model TEXT, written REAL, life_ended REAL,
                                             coverage TEXT NOT NULL, body TEXT NOT NULL,
-                                            ledger TEXT NOT NULL, manifest TEXT NOT NULL);
+                                            ledger TEXT NOT NULL, manifest TEXT NOT NULL,
+                                            coverage_detail TEXT);
 CREATE TABLE IF NOT EXISTS summary_current(life TEXT PRIMARY KEY, version TEXT,
                                            withdrawn INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS summary_jobs(id INTEGER PRIMARY KEY, life TEXT NOT NULL,
@@ -69,6 +71,9 @@ CREATE TABLE IF NOT EXISTS summary_jobs(id INTEGER PRIMARY KEY, life TEXT NOT NU
                                         next_at REAL, created REAL, updated REAL,
                                         UNIQUE(life, digest, template));
 """
+# Columns added after version 1, as (table, column, declaration); an index made before a
+# column existed gains it when it is opened.
+ADDED_COLUMNS = (("summary_versions", "coverage_detail", "TEXT"),)
 
 
 class Store:
@@ -94,10 +99,22 @@ class Store:
                 if not self._ready:
                     conn.executescript(SCHEMA)
                     with conn:
-                        if self.get_meta(conn, "schema") is None:
+                        conn.execute("BEGIN IMMEDIATE")
+                        self._add_columns(conn)
+                        if self.get_meta(conn, "schema") != SCHEMA_VERSION:
                             self.set_meta(conn, "schema", SCHEMA_VERSION)
                     self._ready = True
         return conn
+
+    def _add_columns(self, conn: sqlite3.Connection) -> None:
+        """Bring an index made by an earlier schema version up to this one, in place.
+
+        A row stored before a column existed reads it as null.
+        """
+        for table, column, declaration in ADDED_COLUMNS:
+            present = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if column not in present:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
 
     def latest_revision(self, conn: sqlite3.Connection) -> int | None:
         return conn.execute("SELECT MAX(id) FROM revisions").fetchone()[0]
