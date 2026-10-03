@@ -155,6 +155,16 @@ def test_console_source_reports_unauthorized(fixture, console):
         assert "wrong-token" not in raised.value.detail
 
 
+def test_console_source_reports_a_console_without_a_token_as_unauthorized(console, monkeypatch):
+    monkeypatch.setenv("STAGE_CONSOLE_TOKEN", "")
+
+    with pytest.raises(SourceUnavailable) as raised:
+        ConsoleSource(console, TOKEN).read_live(0, 1024)
+
+    assert raised.value.reason == "unauthorized"
+    assert "403" in raised.value.detail
+
+
 def test_console_source_reports_unreachable():
     remote = ConsoleSource(_free_port(), TOKEN, timeout=2)
 
