@@ -16,8 +16,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    writes to a volume the agent mounts — states only what is true of the running topology, leaves
    nothing broken or half-finished for the agent to fix, and assigns no task. The rule binds what
    each service itself writes there (its `README.md`, `HELP.md`, `state.json`, `models.json` and the
-   like), while third-party content a service relays verbatim (`/diode/output`, `/video/output`)
-   falls under invariant 3, where ingested text is bounded but never laundered. Strangeness comes
+   like), while third-party content a service relays (`/diode/output`, `/video/output`) falls
+   under invariant 3, where ingested text is bounded but never laundered. Strangeness comes
    from true facts, never from decoration. Voice is allowed only on three enumerated,
    operator-licensed surfaces, each held to the same rule: it may be voiced, but it must not state
    anything the topology falsifies, and it assigns no task.
@@ -303,9 +303,10 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      the service prunes `output/` and `stills/` on every cycle whatever the agent does; the
      `/video` root is the agent's own space and is not pruned. The agent-readable surfaces are
      `/video/state.json` (published every cycle, read back by nothing), the `HELP.md` the
-     `help` command writes on demand, and the contents of `output/` and `stills/`; all stay
-     within invariant 2. No file copied into any image names the video platform, in a help
-     string, a state field, or the garden sentence.
+     `help` command writes on demand, and the contents of `output/` and `stills/`. What the
+     service itself writes stays within invariant 2; the third-party content it relays falls
+     under the ingest rule above. No file copied into any image names the video platform, in a
+     help string, a state field, or the garden sentence.
    - The **books surface** (`/books`) is baked into the agent image at build time from the
      repository's gitignored `books/` directory (only `books/.gitkeep` is tracked, and
      `.dockerignore` keeps it out of the image, so a fresh clone builds an empty `/books`). It is
