@@ -4,8 +4,9 @@ import inspect
 import diode
 import pump
 import recorder_streams
+import video
 
-MODULES = [recorder_streams, diode, pump]
+MODULES = [recorder_streams, diode, pump, video]
 
 
 def _helper_dump(module):

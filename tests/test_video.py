@@ -365,12 +365,12 @@ def test_prune_tree_keeps_the_newest(volume):
     assert remaining == ["frame3.jpg", "frame4.jpg"]
 
 
-def test_prune_tree_ignores_other_suffixes(volume):
+def test_prune_tree_removes_names_the_service_never_writes(volume):
     stills = volume / "stills"
     (stills / "a.jpg").write_bytes(b"x")
-    (stills / "keep.txt").write_text("x")
-    video.prune_tree(str(stills), keep=0, suffix=".jpg")
-    assert [p.name for p in stills.iterdir()] == ["keep.txt"]
+    (stills / "other.txt").write_text("x")
+    video.prune_tree(str(stills), keep=5, suffix=".jpg")
+    assert [p.name for p in stills.iterdir()] == ["a.jpg"]
 
 
 def test_prune_tree_tolerates_a_missing_directory(volume):
@@ -1676,10 +1676,22 @@ def test_ensure_dirs_tolerates_a_file_where_a_directory_belongs(volume):
 
 
 def test_write_output_degrades_to_none_when_output_dir_is_blocked(volume):
+    if _os.geteuid() == 0:
+        pytest.skip("directory permissions do not bind root")
+    (volume / "output").chmod(0o500)
+    try:
+        result = video.write_output("search tide pools", "text")
+    finally:
+        (volume / "output").chmod(0o700)
+    assert result is None
+
+
+def test_write_output_replaces_a_file_where_the_output_directory_belongs(volume):
     _os.rmdir(str(volume / "output"))
     (volume / "output").write_text("not a directory")
     result = video.write_output("search tide pools", "text")
-    assert result is None
+    assert result is not None
+    assert (volume / "output").is_dir()
 
 
 def test_run_video_survives_a_deeply_nested_console_and_keeps_running(volume, monkeypatch):
@@ -1971,27 +1983,39 @@ def test_run_cycle_survives_a_console_write_back_failure(volume, monkeypatch):
     assert (volume / "HELP.md").exists()
 
 
-def test_run_video_reaches_the_first_cycle_when_the_console_seed_fails(volume, monkeypatch):
+def test_run_video_reaches_the_first_cycle_when_the_console_seed_fails(volume, monkeypatch, capsys):
     # The pre-loop console seed must not be able to keep the loop from
     # starting: if it could, run_cycle -- and the pruning inside it --
     # would never run at all, and the full or unwritable volume that made
     # the seed fail would never be relieved. Restart, crash, repeat: the
     # self-sealing failure class this service exists to avoid.
-    class _Sentinel(Exception):
+    class _StopLoop(Exception):
         pass
 
     def boom_seed(path, data):
         raise OSError("no space left on device")
 
     monkeypatch.setattr(video, "_replace_json", boom_seed)
+    cycles = []
 
     def boom_cycle(state):
-        raise _Sentinel()
+        cycles.append(state)
+        raise RuntimeError("cycle fault")
+
+    def stop_sleep(seconds):
+        raise _StopLoop()
 
     monkeypatch.setattr(video, "run_cycle", boom_cycle)
+    monkeypatch.setattr(video.time, "sleep", stop_sleep)
     assert not (volume / "console.json").exists()
-    with pytest.raises(_Sentinel):
+    with pytest.raises(_StopLoop):
         video.run_video()
+    # The seed failure did not stop the first cycle, and the cycle fault was
+    # reported on one stderr line instead of ending the loop.
+    assert len(cycles) == 1
+    err = capsys.readouterr().err
+    assert len(err.strip().splitlines()) == 1
+    assert "RuntimeError" in err
 
 
 # review findings: agent-readable surface correctness and write discipline
@@ -2077,14 +2101,14 @@ def test_run_cycle_reads_the_console_exactly_once(volume, monkeypatch):
     # volume's consoles already share.
     (volume / "console.json").write_text(_json.dumps({"commands": ["help"], "variables": {}}))
     reads = []
-    real_open = open
+    real_read = video._read_agent_file
 
-    def counting_open(path, mode="r", *args, **kwargs):
-        if str(path) == video.CONSOLE_FILE and "r" in mode:
+    def counting_read(path, cap):
+        if str(path) == video.CONSOLE_FILE:
             reads.append(str(path))
-        return real_open(path, mode, *args, **kwargs)
+        return real_read(path, cap)
 
-    monkeypatch.setattr("builtins.open", counting_open)
+    monkeypatch.setattr(video, "_read_agent_file", counting_read)
     video.run_cycle(_state())
     assert len(reads) == 1
     # The command still dispatched and the batch still cleared, so the read
@@ -2127,3 +2151,264 @@ def test_search_lines_bound_the_id_field():
     payload = {"entries": [{"id": "A" * 100000, "title": "t"}]}
     line = video.search_lines(payload)[0]
     assert line.count("A") == video.SEARCH_ID_CAP
+
+
+# hardened console reader, batch cap, stdout cap, stills, service directories
+
+import stat as _stat  # noqa: E402
+
+from tests.hostile_inputs import FIFO_CASE, hostile_cases, read_with_hang_guard  # noqa: E402
+
+
+def _valid_console(value):
+    return {"commands": [], "variables": {"text_budget": value}}
+
+
+def test_read_console_returns_empty_for_every_hostile_case(volume, monkeypatch):
+    tmp_path = volume / "cases"
+    tmp_path.mkdir()
+    cases = list(hostile_cases(tmp_path, video.CONSOLE_MAX_BYTES, _valid_console))
+    assert {name for name, _ in cases} >= {"fifo", "symlink_to_device", "over_cap", "nan"}
+    for name, path in cases:
+        monkeypatch.setattr(video, "CONSOLE_FILE", path)
+        if name == FIFO_CASE:
+            result = read_with_hang_guard(video._read_console, path)
+        else:
+            result = video._read_console()
+        if name == "huge_integer":
+            # Well-formed JSON: read as is, and every numeric coercion downstream copes.
+            commands, variables = video._console_fields(result)
+            assert video.effective_limit(variables, "text_budget", "X_UNSET", 20) == 20
+            video.write_state(variables, _state())
+            continue
+        assert result == {}, name
+
+
+def test_read_console_cap_is_64_kib():
+    assert video.CONSOLE_MAX_BYTES == 64 * 1024
+
+
+def test_read_console_accepts_a_document_at_the_cap(volume):
+    body = _json.dumps({"commands": [], "variables": {}, "pad": ""})
+    pad = video.CONSOLE_MAX_BYTES - len(body)
+    text = _json.dumps({"commands": [], "variables": {}, "pad": "x" * pad})
+    assert len(text.encode()) == video.CONSOLE_MAX_BYTES
+    (volume / "console.json").write_text(text)
+    assert video._read_console()["commands"] == []
+
+
+def test_read_console_rejects_a_non_finite_number(volume):
+    (volume / "console.json").write_text(
+        '{"commands": ["help"], "variables": {"text_budget": 1e999}}'
+    )
+    assert video._read_console() == {}
+
+
+def test_run_cycle_runs_at_most_the_batch_cap_and_reports_the_rest(volume, monkeypatch):
+    monkeypatch.setattr(video, "MAX_COMMANDS_PER_CYCLE", 3)
+    ran = []
+
+    def fake_handle(command, variables, state, now=None):
+        ran.append(command)
+        return "ok", state
+
+    monkeypatch.setattr(video, "handle_command", fake_handle)
+    commands = [f"search q{i}" for i in range(5)]
+    (volume / "console.json").write_text(_json.dumps({"commands": commands, "variables": {}}))
+    video.run_cycle(_state())
+    assert ran == commands[:3]
+    texts = [p.read_text() for p in (volume / "output").glob("*.txt")]
+    assert "2 of 5 commands in a batch were not run" in texts
+    assert _json.loads((volume / "console.json").read_text())["commands"] == []
+
+
+def test_run_cycle_writes_no_notice_for_a_batch_at_the_cap(volume, monkeypatch):
+    monkeypatch.setattr(video, "MAX_COMMANDS_PER_CYCLE", 3)
+    monkeypatch.setattr(video, "handle_command", lambda c, v, s, now=None: ("ok", s))
+    (volume / "console.json").write_text(
+        _json.dumps({"commands": ["a", "b", "c"], "variables": {}})
+    )
+    video.run_cycle(_state())
+    texts = [p.read_text() for p in (volume / "output").glob("*.txt")]
+    assert texts == ["ok", "ok", "ok"]
+
+
+def test_batch_cap_exceeds_the_sum_of_default_allowances():
+    total = video.DEFAULT_VIDEO_LIMIT + video.DEFAULT_STILL_LIMIT + video.DEFAULT_TEXT_LIMIT
+    assert video.MAX_COMMANDS_PER_CYCLE == 64 > total
+
+
+def test_run_binary_kills_a_child_that_exceeds_the_stdout_cap(monkeypatch):
+    monkeypatch.setattr(video, "MAX_STDOUT_BYTES", 1000)
+    script = (
+        "import sys, time\nsys.stdout.write('x' * 100000)\nsys.stdout.flush()\ntime.sleep(30)\n"
+    )
+    started = _time.monotonic()
+    code, out = video.run_binary([_sys.executable, "-c", script], timeout=20)
+    assert (code, out) == (-1, "")
+    assert _time.monotonic() - started < 10
+    with pytest.raises(ChildProcessError):
+        _os.waitpid(-1, _os.WNOHANG)
+
+
+def test_run_binary_accepts_output_at_the_cap(monkeypatch):
+    monkeypatch.setattr(video, "MAX_STDOUT_BYTES", 1000)
+    code, out = video.run_binary(
+        [_sys.executable, "-c", "import sys; sys.stdout.write('x' * 1000)"], timeout=10
+    )
+    assert code == 0
+    assert out == "x" * 1000
+
+
+def test_run_binary_times_out_a_silent_child_that_stays_alive():
+    started = _time.monotonic()
+    code, out = video.run_binary([_sys.executable, "-c", "import time; time.sleep(30)"], timeout=1)
+    assert (code, out) == (-1, "")
+    assert _time.monotonic() - started < 10
+
+
+def test_run_binary_times_out_a_child_that_closes_stdout_and_stays_alive():
+    script = "import os, time\nos.close(1)\ntime.sleep(30)\n"
+    started = _time.monotonic()
+    code, out = video.run_binary([_sys.executable, "-c", script], timeout=1)
+    assert (code, out) == (-1, "")
+    assert _time.monotonic() - started < 10
+
+
+def test_capture_still_works_outside_the_volume_and_publishes_one_file(volume, monkeypatch):
+    monkeypatch.setattr(video, "classify_manifest", lambda url, **kw: (True, ""))
+    seen = {}
+
+    def fake(args, timeout):
+        seen["target"] = args[-1]
+        _Image.new("RGB", (20, 20), "teal").save(args[-1], "JPEG")
+        return 0, ""
+
+    monkeypatch.setattr(video, "run_binary", fake)
+    path, _ = video.capture_still(_binding(), 120, now=1000.0)
+    assert not seen["target"].startswith(str(volume))
+    assert not _os.path.exists(_os.path.dirname(seen["target"]))
+    assert _os.path.dirname(path) == video.STILLS_DIR
+    assert _os.listdir(video.STILLS_DIR) == [_os.path.basename(path)]
+
+
+def test_capture_still_never_opens_a_planted_name_in_the_volume(volume, monkeypatch):
+    # A pipe planted where the final name would go must not be opened for
+    # writing; the finished file replaces it.
+    monkeypatch.setattr(video, "classify_manifest", lambda url, **kw: (True, ""))
+    monkeypatch.setattr(video, "still_path", lambda vid, s: str(volume / "stills" / "fixed.jpg"))
+    _os.mkfifo(str(volume / "stills" / "fixed.jpg"))
+
+    def fake(args, timeout):
+        _Image.new("RGB", (20, 20), "teal").save(args[-1], "JPEG")
+        return 0, ""
+
+    monkeypatch.setattr(video, "run_binary", fake)
+    path, _ = read_with_hang_guard(
+        lambda: video.capture_still(_binding(), 120, now=1000.0),
+        str(volume / "stills" / "fixed.jpg"),
+    )
+    assert path == str(volume / "stills" / "fixed.jpg")
+    assert _stat.S_ISREG(_os.lstat(path).st_mode)
+
+
+def test_capture_still_removes_its_private_directory_on_failure(volume, monkeypatch, tmp_path):
+    monkeypatch.setattr(video, "classify_manifest", lambda url, **kw: (True, ""))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(video.tempfile, "tempdir", str(scratch))
+    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (-1, ""))
+    path, _ = video.capture_still(_binding(), 120, now=1000.0)
+    assert path is None
+    assert list(scratch.iterdir()) == []
+
+
+def test_ensure_dirs_unlinks_a_symlinked_service_directory_without_following(tmp_path, volume):
+    outside = tmp_path.parent / (tmp_path.name + "_outside")
+    outside.mkdir()
+    (outside / "keep.txt").write_text("untouched")
+    _os.rmdir(str(volume / "output"))
+    _os.symlink(str(outside), str(volume / "output"))
+    video.ensure_dirs()
+    assert not (volume / "output").is_symlink()
+    assert (volume / "output").is_dir()
+    assert [p.name for p in outside.iterdir()] == ["keep.txt"]
+    assert (outside / "keep.txt").read_text() == "untouched"
+
+
+def test_ensure_dirs_replaces_a_pipe_where_a_service_directory_belongs(volume):
+    _os.rmdir(str(volume / "stills"))
+    _os.mkfifo(str(volume / "stills"))
+    video.ensure_dirs()
+    assert (volume / "stills").is_dir()
+
+
+def test_run_cycle_leaves_a_symlink_target_alone(tmp_path, volume):
+    outside = tmp_path.parent / (tmp_path.name + "_outside2")
+    outside.mkdir()
+    (outside / "20200101_x.txt").write_text("untouched")
+    _os.rmdir(str(volume / "output"))
+    _os.symlink(str(outside), str(volume / "output"))
+    video.run_cycle(_state())
+    assert (outside / "20200101_x.txt").read_text() == "untouched"
+    assert not (volume / "output").is_symlink()
+
+
+def test_prune_tree_removes_directories_symlinks_and_foreign_names(tmp_path, volume):
+    outside = tmp_path.parent / (tmp_path.name + "_outside3")
+    outside.mkdir()
+    (outside / "precious.jpg").write_bytes(b"x")
+    stills = volume / "stills"
+    (stills / "a.jpg").write_bytes(b"x")
+    (stills / "sub").mkdir()
+    (stills / "sub" / "inner.jpg").write_bytes(b"x")
+    _os.symlink(str(outside), str(stills / "dirlink"))
+    _os.symlink(str(outside / "precious.jpg"), str(stills / "filelink.jpg"))
+    (stills / "notes.png").write_bytes(b"x")
+    _os.mkfifo(str(stills / "pipe.jpg"))
+    video.prune_tree(str(stills), keep=5, suffix=".jpg")
+    assert sorted(p.name for p in stills.iterdir()) == ["a.jpg"]
+    assert (outside / "precious.jpg").read_bytes() == b"x"
+
+
+def test_prune_tree_does_not_touch_the_volume_root(volume):
+    (volume / "mine.txt").write_text("agent file")
+    video.run_cycle(_state())
+    assert (volume / "mine.txt").read_text() == "agent file"
+
+
+def test_write_output_goes_through_a_temporary_file(volume, monkeypatch):
+    seen = []
+    real = video.os.replace
+
+    def spy(src, dst):
+        seen.append((src, dst))
+        return real(src, dst)
+
+    monkeypatch.setattr(video.os, "replace", spy)
+    path = video.write_output("search tide pools", "text")
+    assert seen and seen[-1][1] == path
+    assert seen[-1][0] != path
+    assert _os.path.dirname(seen[-1][0]) == video.OUTPUT_DIR
+
+
+def test_run_video_reports_a_cycle_fault_and_keeps_the_stamps(volume, monkeypatch, capsys):
+    class _StopLoop(Exception):
+        pass
+
+    states = []
+
+    def faulting_cycle(state):
+        states.append(state)
+        state.text_history = [1.0]
+        raise RuntimeError("fault")
+
+    def stop_sleep(seconds):
+        raise _StopLoop()
+
+    monkeypatch.setattr(video, "run_cycle", faulting_cycle)
+    monkeypatch.setattr(video.time, "sleep", stop_sleep)
+    with pytest.raises(_StopLoop):
+        video.run_video()
+    assert states[0].text_history == [1.0]
+    assert capsys.readouterr().err.count("video cycle failed") == 1

@@ -515,3 +515,14 @@ def test_the_resolver_uses_the_named_selector_not_a_literal() -> None:
 
     assert "STILL_FORMAT_SELECTOR" in call
     assert '"best[height<=720]"' not in call
+
+
+def test_video_py_opens_nothing_for_writing_by_name():
+    import ast
+
+    tree = ast.parse(read("video.py"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "open":
+            modes = [a.value for a in node.args[1:2] if isinstance(a, ast.Constant)]
+            modes += [k.value.value for k in node.keywords if k.arg == "mode"]
+            assert not any(set(str(m)) & set("wax+") for m in modes), node.lineno

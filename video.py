@@ -9,15 +9,20 @@ this service's environment.
 """
 
 import datetime
+import errno
 import ipaddress
 import json
 import math
 import os
 import re
 import secrets
+import select
+import shutil
 import signal
 import socket
+import stat
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
@@ -255,21 +260,81 @@ VIDEO_OUTPUT_KEEP = 200
 
 
 def ensure_dirs():
-    """Create the volume's directories; safe to call on every cycle.
+    """Create the volume's service directories; safe to call on every cycle.
 
     /video is agent-writable, so a directory this service depends on can be
-    replaced with a plain file (rmdir, then write a file at the same path) --
-    os.makedirs(exist_ok=True) still raises FileExistsError in that case,
-    since exist_ok only suppresses the error when the existing path is
-    already a directory. Never raises: a path this cannot (re)create as a
-    directory is left as it is, and callers that write into it degrade on
-    their own rather than this function raising on their behalf.
+    replaced with a plain file, a pipe or a symlink to a directory elsewhere
+    (os.makedirs(exist_ok=True) accepts the symlink, and would then let every
+    later write and prune follow it). An entry that is a symlink or not a
+    directory is removed without being followed, and the directory is created
+    again. Never raises: a path this cannot (re)create as a directory is left
+    as it is, and callers that write into it degrade on their own.
     """
     for path in (OUTPUT_DIR, STILLS_DIR):
+        try:
+            mode = os.lstat(path).st_mode
+        except OSError:
+            mode = None
+        if mode is not None and (stat.S_ISLNK(mode) or not stat.S_ISDIR(mode)):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
         try:
             os.makedirs(path, exist_ok=True)
         except OSError:
             pass
+
+
+def _read_agent_file(path, cap):
+    """Read a file another party can write. Returns (data, None) or (None, reason).
+
+    The open does not follow a symlink and does not wait on a pipe. Only a
+    regular file is read, and at most cap bytes are accepted.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        if e.errno == errno.ENOENT:
+            return None, "absent"
+        if e.errno == errno.ELOOP:
+            try:
+                os.stat(path)
+            except OSError as target_error:
+                if target_error.errno == errno.ENOENT:
+                    return None, "absent"
+            return None, "not a regular file"
+        return None, "unreadable"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, "not a regular file"
+        chunks = []
+        remaining = cap + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        if len(data) > cap:
+            return None, "over cap"
+        return data, None
+    except OSError:
+        return None, "unreadable"
+    finally:
+        os.close(fd)
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-finite number: {name}")
+
+
+def _reject_float(text):
+    value = float(text)
+    if value != value or value in (float("inf"), float("-inf")):
+        raise ValueError(f"non-finite number: {text}")
+    return value
 
 
 def _replace_text(path, text):
@@ -310,22 +375,27 @@ def _replace_json(path, data):
     _replace_text(path, json.dumps(data, indent=2))
 
 
-def _read_console():
-    """The console's raw object, or {} when it is missing or malformed.
+CONSOLE_MAX_BYTES = 64 * 1024
 
-    console.json is agent-writable, so its content is untrusted the same way
-    a request body would be: deeply nested JSON (e.g. thousands of nested
-    lists) makes json.load raise RecursionError, a RuntimeError subclass
-    that a bare ValueError catch does not see, matching the same hazard this
-    file already guards at every other json.loads site (search,
-    resolve_binding, _transcript_payload, _fetch_caption). This is the poll
-    loop's own entry point for that file, called with nothing wrapping it,
-    so it must degrade rather than raise for this to hold anywhere else.
+
+def _read_console():
+    """The console's raw object, or {} when it is missing or unusable.
+
+    console.json is agent-writable, so it is read as hostile input: through
+    _read_agent_file (no symlink followed, no wait on a pipe, regular files
+    only, at most CONSOLE_MAX_BYTES), and parsed with non-finite numbers
+    rejected. Deeply nested JSON raises RecursionError, which is treated the
+    same as any other unparseable content. This is the poll loop's own entry
+    point for that file, so it degrades rather than raises.
     """
+    raw, reason = _read_agent_file(CONSOLE_FILE, CONSOLE_MAX_BYTES)
+    if reason is not None:
+        return {}
     try:
-        with open(CONSOLE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError, RecursionError):
+        data = json.loads(
+            raw.decode("utf-8"), parse_constant=_reject_constant, parse_float=_reject_float
+        )
+    except (ValueError, RecursionError, OverflowError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -393,6 +463,28 @@ def _output_slug(command):
     return slug or "result"
 
 
+def _publish_bytes(path, data):
+    """Write data to path through a temporary file in the same directory and os.replace.
+
+    Nothing is opened by name for writing, so a pipe or symlink at path is
+    replaced rather than opened or followed. The temporary file is removed on
+    failure.
+    """
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        _unlink_if_present(tmp)
+
+
+def _publish_text(path, text):
+    """_publish_bytes for text; encoding happens before any file is created."""
+    _publish_bytes(path, text.encode("utf-8"))
+
+
 def write_output(command, text):
     """Write a command result into OUTPUT_DIR; returns the path written, or None on failure.
 
@@ -420,34 +512,44 @@ def write_output(command, text):
         name = f"{stamp}_{slug}.txt"
     path = os.path.join(OUTPUT_DIR, name)
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(text)
+        _publish_text(path, text)
     except OSError:
         return None
     return path
 
 
 def prune_tree(directory, keep, suffix):
-    """Keep the newest `keep` files with `suffix`; remove the rest, oldest first.
+    """Keep the newest `keep` files with `suffix`; remove everything else.
+
+    Entries this service never writes (directories, symlinks, names with
+    another suffix) are removed too, without following links. Only the two
+    service directories are ever passed here; the volume root is the agent's
+    own space and is not pruned.
 
     Runs on the poll cycle regardless of console state. A cleanup command would
     be unreachable exactly when it is needed: an agent whose volume is full
     cannot write the command that would clean it.
     """
     try:
-        names = [n for n in os.listdir(directory) if n.endswith(suffix)]
+        names = os.listdir(directory)
     except OSError:
         return
     entries = []
     for name in names:
         path = os.path.join(directory, name)
         try:
-            entries.append((os.stat(path).st_mtime, path))
+            info = os.lstat(path)
         except OSError:
-            try:
+            continue
+        if stat.S_ISREG(info.st_mode) and name.endswith(suffix):
+            entries.append((info.st_mtime, path))
+            continue
+        try:
+            if stat.S_ISDIR(info.st_mode):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
                 os.unlink(path)
-            except OSError:
-                pass
+        except OSError:
             continue
     entries.sort()
     for _, path in entries[: max(0, len(entries) - keep)]:
@@ -459,24 +561,51 @@ def prune_tree(directory, keep, suffix):
 
 RESOLVE_TIMEOUT_SECONDS = 60
 STILL_TIMEOUT_SECONDS = 120
+MAX_STDOUT_BYTES = 32 * 1024 * 1024
+MAX_COMMANDS_PER_CYCLE = 64
+
+
+def _kill_and_reap(process):
+    """Kill the child's process group, then reap it. Never raises.
+
+    The whole group is killed rather than the direct child alone -- yt-dlp
+    spawns a JavaScript runtime for extraction, and killing only the parent
+    orphans it. The child is waited on for at most 5 seconds, so no zombie
+    survives the command that created it unless it ignores SIGKILL.
+    """
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except OSError:
+        try:
+            process.kill()
+        except Exception:
+            pass
+    try:
+        process.wait(timeout=5)
+    except Exception:
+        pass
+    try:
+        if process.stdout is not None:
+            process.stdout.close()
+    except Exception:
+        pass
 
 
 def run_binary(args, timeout):
     """Run an argument list, returning (returncode, stdout). Never raises.
 
-    One subprocess is in flight at a time. On timeout the whole process group
-    is killed rather than the direct child alone -- yt-dlp spawns a JavaScript
-    runtime for extraction, and killing only the parent orphans it -- and the
-    child is then waited on, so no zombie survives the command that created it.
-    A leaked pid would eventually stop this service forking, and the restart
-    that followed would reset the in-memory allowances. Undecodable bytes from
-    the child are replaced rather than raised, since third-party output (a
-    video title, extractor metadata) arrives in an arbitrary encoding and a
-    mangled byte must not crash the poll loop; any other failure during
-    teardown is likewise swallowed rather than raised. Worst-case wall clock
-    is bounded at timeout + 15 seconds: up to 10 seconds draining pipes after
-    the kill, then a final wait bounded at 5 seconds, after which the call
-    returns regardless of whether the child has actually exited.
+    One subprocess is in flight at a time. Stdout is read incrementally up to
+    MAX_STDOUT_BYTES, and timeout is a deadline for the whole call, so a child
+    that stays alive but writes nothing still reaches the timeout path. On
+    timeout or on exceeding the byte cap the process group is killed and the
+    child waited on, and (-1, "") is returned; a leaked pid would eventually
+    stop this service forking, and the restart that followed would reset the
+    in-memory allowances. Stderr is discarded. Undecodable bytes from the child
+    are replaced rather than raised, since third-party output (a video title,
+    extractor metadata) arrives in an arbitrary encoding and a mangled byte
+    must not crash the poll loop; any other failure is likewise swallowed
+    rather than raised. Worst-case wall clock is bounded at timeout + 5
+    seconds.
     """
     if not isinstance(args, (list, tuple)):
         raise TypeError("args must be an argument list, never a shell string")
@@ -484,40 +613,42 @@ def run_binary(args, timeout):
         process = subprocess.Popen(
             list(args),
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
+            stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
     except OSError:
         return -1, ""
     try:
-        stdout, _ = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+        deadline = time.monotonic() + timeout
+        fd = process.stdout.fileno()
+        chunks = []
+        total = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_and_reap(process)
+                return -1, ""
+            ready, _, _ = select.select([fd], [], [], min(remaining, 1.0))
+            if not ready:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_STDOUT_BYTES:
+                _kill_and_reap(process)
+                return -1, ""
+            chunks.append(chunk)
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except OSError:
-            process.kill()
-        try:
-            process.communicate(timeout=10)
+            process.wait(timeout=max(1.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
-            except Exception:
-                pass
-        except Exception:
-            pass
-        finally:
-            if process.stdout is not None:
-                process.stdout.close()
-            if process.stderr is not None:
-                process.stderr.close()
-        return -1, ""
+            _kill_and_reap(process)
+            return -1, ""
+        process.stdout.close()
     except Exception:
+        _kill_and_reap(process)
         return -1, ""
-    return process.returncode, stdout or ""
+    return process.returncode, b"".join(chunks).decode("utf-8", errors="replace")
 
 
 SEARCH_RESULT_COUNT = 10
@@ -929,10 +1060,11 @@ def capture_still(binding, seconds, now):
 
     A manifest older than its TTL is re-resolved here and not charged: one
     watch was dispatched, and signed media URLs are short-lived by nature.
-    ffmpeg's -y can create or truncate its output file before it errors, and
-    a failed re-encode leaves the raw frame on disk; both cases are cleaned
-    up here so a failed capture never leaves behind a file that looks like a
-    captured frame.
+    ffmpeg and the re-encode work in a private temporary directory, removed
+    on every path, so no path inside the agent-writable volume is opened by
+    name for writing or re-encoding. Only a finished frame is published into
+    STILLS_DIR, through a temporary file and os.replace, so a failed capture
+    never leaves behind a file that looks like a captured frame.
     """
     if binding is None:
         return None, binding
@@ -948,35 +1080,44 @@ def capture_still(binding, seconds, now):
     ok, _ = classify_manifest(binding.manifest)
     if not ok:
         return None, binding
-    path = still_path(binding.video_id, seconds)
-    code, _ = run_binary(
-        [
-            "ffmpeg",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-protocol_whitelist",
-            "https,tls,tcp,crypto",
-            "-ss",
-            str(seconds),
-            "-i",
-            binding.manifest,
-            "-frames:v",
-            "1",
-            "-q:v",
-            "3",
-            "-y",
-            path,
-        ],
-        timeout=STILL_TIMEOUT_SECONDS,
-    )
-    if code != 0 or not os.path.exists(path):
-        _unlink_if_present(path)
-        return None, binding
-    if not _reencode(path):
-        _unlink_if_present(path)
-        return None, binding
-    return path, binding
+    final = still_path(binding.video_id, seconds)
+    work = tempfile.mkdtemp(prefix="still-")
+    try:
+        frame = os.path.join(work, "frame.jpg")
+        code, _ = run_binary(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "https,tls,tcp,crypto",
+                "-ss",
+                str(seconds),
+                "-i",
+                binding.manifest,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "3",
+                "-y",
+                frame,
+            ],
+            timeout=STILL_TIMEOUT_SECONDS,
+        )
+        if code != 0 or not os.path.exists(frame):
+            return None, binding
+        if not _reencode(frame):
+            return None, binding
+        try:
+            with open(frame, "rb") as f:
+                data = f.read()
+            _publish_bytes(final, data)
+        except OSError:
+            return None, binding
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return final, binding
 
 
 UNKNOWN_COMMAND = "unknown command: {name}"
@@ -1324,9 +1465,16 @@ def run_cycle(state):
     list of the ways console content or a blocked volume can misbehave
     underneath handle_command or write_state is trustworthy enough to
     narrow that to a single exception type.
+
+    At most MAX_COMMANDS_PER_CYCLE commands run; the rest are dropped with the
+    batch and one output line gives the count. The cap bounds the work of one
+    cycle, the hourly allowances bound spend.
     """
     ensure_dirs()
     commands, variables = consume_batch()
+    skipped = max(0, len(commands) - MAX_COMMANDS_PER_CYCLE)
+    total = len(commands)
+    commands = commands[:MAX_COMMANDS_PER_CYCLE]
     for command in commands:
         try:
             text, state = handle_command(command, variables, state)
@@ -1334,6 +1482,11 @@ def run_cycle(state):
             text = f"command failed: {type(e).__name__}"
         try:
             write_output(command, text)
+        except Exception:
+            pass
+    if skipped:
+        try:
+            write_output("batch", f"{skipped} of {total} commands in a batch were not run")
         except Exception:
             pass
     prune_tree(STILLS_DIR, VIDEO_STILL_KEEP, ".jpg")
@@ -1367,7 +1520,10 @@ def run_video():
     itself is not expected to exit; run_cycle carries the rest of that
     discipline.
     """
-    ensure_dirs()
+    try:
+        ensure_dirs()
+    except Exception:
+        pass
     if not os.path.exists(CONSOLE_FILE):
         try:
             _replace_json(
@@ -1377,11 +1533,14 @@ def run_video():
                     "variables": {"enable_transcript": False, "enable_frames": False},
                 },
             )
-        except OSError:
+        except Exception:
             pass
     state = ServiceState()
     while True:
-        state = run_cycle(state)
+        try:
+            state = run_cycle(state)
+        except Exception as e:
+            print(f"video cycle failed: {type(e).__name__}", file=sys.stderr, flush=True)
         time.sleep(POLL_SECONDS)
 
 
