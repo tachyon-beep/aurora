@@ -42,6 +42,7 @@ ERROR_BODY_READ_MAX = 64 * 1024
 ERROR_MESSAGE_MAX = 2048
 ERROR_TYPE_MAX = 256
 ERROR_REASON_MAX = 64
+ERROR_PLAIN_TEXT_MAX = 512
 ERROR_LOG_MAX = 4096
 REDIRECT_LOG_MAX = 512
 REASONING_DELTA_FIELDS = ("reasoning", "reasoning_content")
@@ -271,13 +272,20 @@ def _capped_text(value, limit):
 def _error_fields(status, body):
     """The reduced error object for an upstream error body."""
     error = {"message": "upstream error", "code": status}
+    if 300 <= status < 400 or len(body) >= ERROR_BODY_READ_MAX:
+        return error
     text = body.decode("utf-8", errors="replace")
     try:
         parsed = json.loads(text)
     except (ValueError, RecursionError):
-        parsed = None
-        if text.strip():
-            error["message"] = _capped_text(text, ERROR_MESSAGE_MAX)
+        plain = text.strip()
+        if (
+            plain
+            and plain[0] not in "{["
+            and len(plain.encode("utf-8")) <= ERROR_PLAIN_TEXT_MAX
+            and "<" not in plain
+        ):
+            error["message"] = plain
         return error
     if not isinstance(parsed, dict):
         return error
@@ -294,7 +302,9 @@ def _error_fields(status, body):
             break
     if isinstance(inner.get("type"), str):
         error["type"] = _capped_text(inner["type"], ERROR_TYPE_MAX)
-    reason = inner.get("code") if "code" in inner else parsed.get("code")
+    reason = inner.get("code")
+    if not isinstance(reason, str):
+        reason = parsed.get("code")
     if isinstance(reason, str):
         error["reason"] = _capped_text(reason, ERROR_REASON_MAX)
     return error

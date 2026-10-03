@@ -1320,6 +1320,10 @@ def test_a_model_error_message_keeps_the_model_swap_path(live_upstream):
         (400, b'{"error": {"message": 5}}', "invalid_request"),
         (400, b"[1, 2]", "invalid_request"),
         (503, b"", "transient"),
+        (402, b"<html>payment required acct-9</html>", "transient"),
+        (400, b"plain words " * 60, "invalid_request"),
+        (500, b"<html>Error. Ray ID: acct-9 cf-ray</html>", "transient"),
+        (400, b'{"error": {"message": "truncated acct-9", "metadata": ', "invalid_request"),
     ],
 )
 def test_an_unparseable_error_relays_the_fixed_body(live_upstream, status, body, expected):
@@ -1331,18 +1335,29 @@ def test_an_unparseable_error_relays_the_fixed_body(live_upstream, status, body,
     assert _classify_relayed(response) == expected
 
 
-def test_a_redirect_is_refused_not_followed_and_not_relayed(live_upstream, capsys):
+@pytest.mark.parametrize("status", [301, 302, 307])
+@pytest.mark.parametrize("shape", ["html", "text", "json"])
+def test_a_redirect_is_refused_not_followed_and_not_relayed(
+    live_upstream, transcripts, capsys, status, shape
+):
     final = _StubUpstream(200, [], b'{"choices": []}')
     try:
-        location = final.url + "/chat/completions"
-        _, path = live_upstream(302, [("Location", location)], b"")
+        location = final.url + "/final"
+        body = {
+            "html": f'<a href="{location}">Moved</a>'.encode(),
+            "text": f"Redirecting to {location}".encode(),
+            "json": json.dumps({"message": f"moved to {location}"}).encode(),
+        }[shape]
+        _, path = live_upstream(status, [("Location", location)], body)
         response = _post(path, {"model": "m", "messages": []})
     finally:
         final.close()
-    assert response.status_code == 302
-    assert response.json() == {"error": {"message": "upstream error", "code": 302}}
+    assert response.status_code == status
+    assert response.json() == {"error": {"message": "upstream error", "code": status}}
     assert "location" not in {k.lower() for k in response.headers}
-    assert b"127.0.0.1" not in response.content
+    relayed = response.content + repr(dict(response.headers)).encode()
+    assert b"127.0.0.1" not in relayed and b"/final" not in relayed
+    assert location not in (transcripts / "transcript.jsonl").read_text()
     assert final.requests == 0
     assert final.auth_seen == []
     assert location in capsys.readouterr().err
@@ -1363,13 +1378,19 @@ def test_error_message_and_body_are_capped(live_upstream):
     _, path = live_upstream(400, [], huge.encode())
     response = _post(path, {"model": "m", "messages": []})
     assert len(response.json()["error"]["message"]) == proxy.ERROR_MESSAGE_MAX
-    # a body past the read cap is cut before parsing, so it is not valid JSON
-    # and relays as capped text
+    # a body past the read cap is cut before parsing and gets the fixed body
     over = b'{"error": {"message": "x"}, "pad": "' + b"p" * (proxy.ERROR_BODY_READ_MAX + 10) + b'"}'
     _, path = live_upstream(400, [], over)
     response = _post(path, {"model": "m", "messages": []})
-    message = response.json()["error"]["message"]
-    assert message.startswith('{"error"') and len(message) == proxy.ERROR_MESSAGE_MAX
+    assert response.json() == {"error": {"message": "upstream error", "code": 400}}
+    _assert_no_leak(response)
+
+
+def test_a_non_string_error_code_falls_through_to_a_top_level_reason(live_upstream):
+    body = b'{"error": {"message": "m", "code": 402}, "code": "insufficient_quota"}'
+    _, path = live_upstream(400, [], body)
+    error = _post(path, {"model": "m", "messages": []}).json()["error"]
+    assert error["reason"] == "insufficient_quota"
 
 
 def test_the_stderr_copy_of_an_error_body_is_capped(live_upstream, capsys):
