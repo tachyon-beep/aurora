@@ -394,7 +394,12 @@ function fieldBlock(heading, key, name, my, top) {
       if (res.pages > 1) text += page === 1 ? ` · page 1 of ${res.pages}` : ` · pages 1–${page} of ${res.pages}`;
       meta.textContent = text;
       const done = page >= res.pages;
-      if (mark && more.contains(document.activeElement)) mark.focus();
+      // Focus on Load more (or a first page's Retry) moves before the control can be
+      // hidden: to the marker of the page appended, or, when the field ended on the page
+      // it already shows, to the field's own heading beside it, scrolled into view.
+      const focused = more.contains(document.activeElement);
+      if (mark && focused) mark.focus();
+      else if (done && focused) h.focus();
       more.hidden = done;
       more.textContent = `Load more · page ${page + 1} of ${res.pages}`;
       return true;
