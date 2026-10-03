@@ -331,7 +331,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    the licence. It carries no suggested use, and it is deliberately phrased as the negation of the
    `/build` sentence beside it — `persist` stays on the banned-anchor list, so the lifecycle is a
    stated fact and never a theme. `tests/test_build_garden.py` pins both documents byte-for-byte
-   with the `/build` figure injected, and enforces the banned anchors; naming any *other* volume
+   with their derived figures (the `/build` capacity and the container's cpu, memory, process and working-tree limits) injected, and enforces the banned anchors; naming any *other* volume
    needs its own decision.
 
 ## The genesis tool surface

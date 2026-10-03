@@ -7,6 +7,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
+import build_compose  # noqa: E402
 import build_garden  # noqa: E402
 
 
@@ -19,6 +20,37 @@ def injected_build_image(tmp_path_factory: pytest.TempPathFactory, monkeypatch: 
         handle.truncate(5 * 2**30)
     monkeypatch.setenv("AURORA_BUILD_IMG", str(image))
     monkeypatch.delenv("AURORA_BUILD_SIZE", raising=False)
+
+
+def _scratch_compose(path: Path, cpus: int = 2, pids: int = 1024, work: int = 8) -> Path:
+    path.write_text(
+        "services:\n"
+        "  agent:\n"
+        "    tmpfs:\n"
+        f"      - /work:size={work}g,uid=1000,gid=1000\n"
+        f"    pids_limit: {pids}\n"
+        f"    cpus: {cpus}\n"
+        "  recorder:\n"
+        "    image: x\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _inject_topology(
+    root: Path, monkeypatch: pytest.MonkeyPatch, hosts: int = 1, **figures: int
+) -> None:
+    env = root / "hosts.env"
+    env.write_text(f"AURORA_HOSTS={hosts}\n", encoding="utf-8")
+    monkeypatch.setattr(build_compose, "COMPOSE_FILE", _scratch_compose(root / "c.yml", **figures))
+    monkeypatch.setattr(build_compose, "source_path", lambda *args, **kwargs: env)
+
+
+@pytest.fixture(autouse=True)
+def injected_topology(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    # Neither the real docker-compose.yml nor .env may reach a test: one host,
+    # 2 cpu, 1024 processes and an 8 gib working tree unless a test says otherwise.
+    _inject_topology(tmp_path_factory.mktemp("topology"), monkeypatch)
 
 
 BANNED_ANCHORS = (
@@ -232,7 +264,7 @@ def test_generation_failure_preserves_existing_destination(
     (destination / "previous.txt").write_bytes(b"previous garden\n")
     before = _contents(destination)
 
-    def fail_write(staging: Path, requirements_path: Path, build_gib: int | None) -> None:
+    def fail_write(*args: Any) -> None:
         raise OSError("generation failed")
 
     monkeypatch.setattr(build_garden, "_write_documents", fail_write)
@@ -385,3 +417,73 @@ def test_capacity_rejects_unparseable_size(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError):
         build_garden.build_capacity_gib(env)
+
+
+FOUR_HOST_LIMITS = (
+    "the container is limited to 2 cpu, 28 gib of memory, and 1024 processes. "
+    "the working tree is limited to at most 8 gib and is held in memory, "
+    "which counts against the memory limit."
+)
+ONE_HOST_LIMITS = (
+    "the container is limited to 2 cpu, 16 gib of memory, and 1024 processes. "
+    "the working tree is limited to 8 gib and is held in memory, "
+    "which counts against the memory limit."
+)
+
+
+def test_one_host_limits_sentence_is_the_literal_it_replaced() -> None:
+    assert build_garden.container_limits_sentence() == ONE_HOST_LIMITS
+    assert ONE_HOST_LIMITS in EXPECTED_RUNTIME
+
+
+def test_four_hosts_state_the_scaled_memory_and_a_working_tree_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _inject_topology(tmp_path, monkeypatch, hosts=4)
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("# controlled manifest\n alpha \n\nbeta\n", encoding="utf-8")
+    destination = tmp_path / "garden"
+
+    build_garden.build(destination, requirements)
+
+    runtime = EXPECTED_RUNTIME.replace(ONE_HOST_LIMITS, FOUR_HOST_LIMITS)
+    assert FOUR_HOST_LIMITS in runtime
+    assert _contents(destination) == {
+        "README.md": EXPECTED_README.encode(),
+        "runtime.md": runtime.encode(),
+    }
+
+
+def test_injected_limits_sentence_is_used_verbatim(tmp_path: Path) -> None:
+    destination = tmp_path / "garden"
+
+    build_garden.build(destination, limits_sentence=FOUR_HOST_LIMITS)
+
+    assert FOUR_HOST_LIMITS in (destination / "runtime.md").read_text(encoding="utf-8")
+
+
+def test_limits_are_derived_from_the_compose_file_and_host_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _inject_topology(tmp_path, monkeypatch, hosts=1, cpus=6, pids=300, work=12)
+    assert build_garden.container_limits_sentence() == (
+        "the container is limited to 6 cpu, 16 gib of memory, and 300 processes. "
+        "the working tree is limited to 12 gib and is held in memory, "
+        "which counts against the memory limit."
+    )
+
+    env = tmp_path / "hosts.env"
+    env.write_text("AURORA_HOSTS=3\n", encoding="utf-8")
+    assert build_garden.container_limits_sentence() == (
+        "the container is limited to 6 cpu, 24 gib of memory, and 300 processes. "
+        "the working tree is limited to at most 12 gib and is held in memory, "
+        "which counts against the memory limit."
+    )
+
+
+def test_limits_sentence_never_names_other_hosts() -> None:
+    for hosts in (1, 4):
+        resources = build_compose.agent_resources(hosts)
+        sentence = build_garden.container_limits_sentence(hosts, resources)
+        assert "host" not in sentence
+        assert not any(anchor in sentence for anchor in BANNED_ANCHORS)

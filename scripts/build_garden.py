@@ -7,6 +7,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import build_compose  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DEST = REPO_ROOT / "garden_export"
@@ -59,12 +62,38 @@ def build_capacity_gib(environ: "os._Environ[str] | dict[str, str] | None" = Non
     return _size_bytes(env.get("AURORA_BUILD_SIZE") or BUILD_SIZE_DEFAULT) // GIB
 
 
+def container_limits_sentence(
+    hosts: int | None = None, resources: "build_compose.AgentResources | None" = None
+) -> str:
+    """Return the sentence stating the container's limits and working-tree size.
+
+    The figures come from build_compose.agent_resources at the configured host
+    count. The garden is one file read by every host, so above one host the
+    working tree is stated as a bound that holds for all of them: host 1's size.
+    """
+    if hosts is None:
+        hosts = build_compose.host_count()
+    if resources is None:
+        resources = build_compose.agent_resources(hosts)
+    bound = "at most " if hosts > 1 else ""
+    return (
+        f"the container is limited to {resources.cpus} cpu, {resources.mem_gib} gib of memory, "
+        f"and {resources.pids_limit} processes. the working tree is limited to {bound}"
+        f"{resources.host1_work_gib} gib and is held in memory, which counts against the "
+        "memory limit."
+    )
+
+
 def render_runtime(
-    requirements_path: Path = REQUIREMENTS_PATH, build_gib: int | None = None
+    requirements_path: Path = REQUIREMENTS_PATH,
+    build_gib: int | None = None,
+    limits_sentence: str | None = None,
 ) -> str:
     """Render the factual runtime inventory."""
     if build_gib is None:
         build_gib = build_capacity_gib()
+    if limits_sentence is None:
+        limits_sentence = container_limits_sentence()
     requirements = "\n".join(f"- {name}" for name in requirement_names(requirements_path))
     return f"""# runtime
 
@@ -80,7 +109,7 @@ a local rust crate registry is present; cargo resolves against it. common lisp s
 
 git and posix shell facilities are installed.
 
-the container is limited to 2 cpu, 16 gib of memory, and 1024 processes. the working tree is limited to 8 gib and is held in memory, which counts against the memory limit.
+{limits_sentence}
 
 the root filesystem is read-only. a writable location exists at /build with {build_gib} gib of capacity. its contents are cleared when a session ends.
 
@@ -104,12 +133,17 @@ filesystem locations can differ in ownership, mutability, and lifecycle.
 """
 
 
-def _write_documents(staging: Path, requirements_path: Path, build_gib: int | None = None) -> None:
+def _write_documents(
+    staging: Path,
+    requirements_path: Path,
+    build_gib: int | None = None,
+    limits_sentence: str | None = None,
+) -> None:
     """Write the complete garden into a staging directory."""
     staging.mkdir()
     (staging / "README.md").write_text(README_TEXT, encoding="utf-8")
     (staging / "runtime.md").write_text(
-        render_runtime(requirements_path, build_gib), encoding="utf-8"
+        render_runtime(requirements_path, build_gib, limits_sentence), encoding="utf-8"
     )
 
 
@@ -130,6 +164,7 @@ def build(
     dest: Path = DEFAULT_DEST,
     requirements_path: Path = REQUIREMENTS_PATH,
     build_gib: int | None = None,
+    limits_sentence: str | None = None,
 ) -> None:
     """Build and publish a complete garden while preserving any prior garden."""
     dest = Path(dest)
@@ -142,7 +177,7 @@ def build(
     ) as temporary:
         build_root = Path(temporary)
         staging = build_root / "staging"
-        _write_documents(staging, Path(requirements_path), build_gib)
+        _write_documents(staging, Path(requirements_path), build_gib, limits_sentence)
 
         try:
             if dest.exists():
