@@ -440,3 +440,340 @@ rulings log in the repo.
   each `AGENT_CONSOLE_FILE` matches its host's mount; each generated viewer has its own network;
   and every generated service is hardened.
 - **The claim-to-test map: of 71 discrete claims, 45 are enforced STRONG, 16 WEAK and 10 by convention only** (lists in `aurora-a84da58baa`).
+
+---
+
+## Addendum: fixes on branch review-fixes-2026-10-03 (2026-10-03)
+
+The findings above were fixed on branch `review-fixes-2026-10-03`, cut from `03088d7`, against
+the plan `docs/superpowers/plans/2026-10-03-review-fixes.md`. The plan ran as 16 tasks, each
+implemented, reviewed and, where the review asked, fixed and re-reviewed. A final whole-branch
+review returned "ready to merge after fixes", and a final fix wave applied those fixes. This
+addendum is sourced from the execution ledger, which is gitignored and local to the workspace,
+and from `git log 03088d7..HEAD`; it is the durable copy of what the ledger recorded.
+
+At the end of the final fix wave the suite is **2238 passed, 1 skipped**, with no warnings
+(`pytest --ignore=tests/test_container_smoke.py`). `ruff check` and `ruff format --check` are
+clean, and `agent.py` is byte-identical to `agent_stock.py`. As in the review itself, no Docker
+command was run and no live stack was probed. The open deploy-time facts are listed in the plan's
+Deployment section and summarised in A.6.
+
+### A.1 What the branch fixed
+
+The filigree column gives each issue's tracker state when this addendum was written. A closure
+reads "fixed on branch (not yet merged)" (see A.7).
+
+| finding | outcome | commits | filigree |
+|---|---|---|---|
+| R1 recorder crash-loop | **fixed.** The console reader follows the hostile-input contract (pinned non-following open, `S_ISREG`, capped read, `RecursionError`, non-finite JSON), and `proxy.main` has a poll-fault barrier. A stream whose serve thread fails to start is retried. | `ea29f15`, `0522c92` | `aurora-85d756ffcf` closed |
+| R2 diode crash-loop and ceiling reset | **fixed.** Readers and every numeric coercion are hardened, there is a per-cycle fault barrier, and spend stamps update the shared history in place, so a fault after a stamp cannot return the allowance. `console.json` is read and cleared in one step. The counters stay process-local (ruling 2). | `bf228b8`, `bdfc8ad`, `b417632` | `aurora-ae219885a0` closed |
+| R3 no hardened reader | **fixed, per service.** Each reader implements one written contract instead of a shared module (ruling 1). `_read_agent_file` and `_reject_float` have one source text in the recorder, diode, pump and video, pinned by `tests/test_hostile_reader_identity.py`. One hostile corpus (`tests/hostile_inputs.py`) and a hang guard exercise every reader. | `ea29f15`..`65072ae`, `83059da` | `aurora-b1d298faf0` closed |
+| R4 stage tombstone reads | **fixed.** Tombstone and sense-status reads go through descriptor-pinned opens. `tests/test_stage_open_guard.py` fails on any file-opening call in `stage/` outside a short allow-list. `contained_file` was not made private. | `21ee6cc`, `83059da` | `aurora-0026755ff3` closed |
+| R5 entrypoint seeding | **fixed.** Console seeding is best-effort, and a failure writes one warning to the container log. | `c5427d2` | `aurora-ba6399792b` closed |
+| R6 per-host URL/key fallback | **fixed.** `recorder_streams._resolve_pair` resolves each upstream as a (URL, key) pair. The generator emits `HOST_*` placeholders beside unchained globals. The recorder warns at startup about a host URL without its key and about a host key without its URL. | `d36e21c`, `79995bd`, `83059da` | `aurora-7dc06dc05b` **verifying** (not closed) |
+| R7 F3 at every host | **fixed, digest pin open.** Each stage console runs as its own service (`stage_console`, `stage_console_n`), alone on a console network that cloudflared never joins; `STAGE_ROLE` selects the role. cloudflared gains `read_only`, `cap_drop: [ALL]`, `tmpfs /tmp`, `no-new-privileges` and `CLOUDFLARED_IMAGE`, still defaulting to `:latest`. | `6d96e0e`, `109e0f9`, `8e41142`, `b24d0af`, `346ccb3`, `8f9a524` | `aurora-4ecbe0c925` closed |
+| R8 D1 volume quotas | **open.** Not in scope; an operator decision (ruling 7). | — | `aurora-3b91aa1bbd` open |
+| R9 untested credential claim | **fixed.** Tests pin the dummy key, the exact `/opt/agent` COPY line, `/state`, the recorder field, the generated services, the voice and the deferral claims. 18 of 18 applied mutations were caught; two voice mutations were not run (A.4). | `a800b31` | `aurora-a84da58baa` closed |
+| R10 F7/F8 error relay | **fixed.** The relayed error is reduced to message, status code, type and reason, and headers are allow-listed on both the error and success paths. Redirects are refused, not followed. Plain text is relayed only when it is at most 512 bytes and contains no `<` and no `{`. The raw body goes to the recorder's stderr, capped at 4 KiB, and `repr(e)` is key-redacted. | `e341e3b`, `6828a08`, `826c29b`, `83059da` | `aurora-bc6e982d44` closed |
+| R11 telemetry mirror freeze | **fixed.** The mirror skips sockets and FIFOs. | `1c0c230` | `aurora-6e4d15d0a8` closed |
+| R12 `overview.py` | **fixed.** It validates Host, makes forced commentary a rate-limited POST, refuses redirects and pairs its key with its URL. Refresh stays viewer-driven, and failed retries are throttled. | `b2171a7`, `2c02d26` | `aurora-88ddadce67` closed |
+| R13 video bounds | **fixed.** Batches are capped (`MAX_COMMANDS_PER_CYCLE = 64`), and so is subprocess stdout. Writes go through temporary files. Directory work is anchored to non-following descriptors, scans are bounded, and pruning removes unexpected entries in `output/` and `stills/`. `check_rate_limit` updates the caller's history in place. | `ce62355`, `65072ae`, `83059da` | `aurora-4d758b237d` closed |
+| R14 stage public port | **fixed.** A bounded request semaphore answers 503 without starting a thread, handlers time out after 10 s, the stream snapshot is cached (stale-while-revalidate, with a bounded cold wait), and so are blog renders. | `9c27c17`, `7479062`, `83059da` | `aurora-ceacc98b05` closed |
+| R15 doc drift | **fixed.** | `28521de`, `ce5530e` | `aurora-c6f5c875b0` **in progress** (not closed) |
+| R16 false `/build` size | **fixed.** The garden states the capacity of the deployed `volumes/build.img` (or `AURORA_BUILD_SIZE`), and the test pins the document with the figure injected. | `b8f0acc` | `aurora-fbe5e00f00` closed |
+| stale: event-log fold rescans | **fixed.** The fold is incremental from a saved offset and verifies the retained tail before trusting it. It rebuilds on an inode change, a shrink or a tail mismatch, and drops its cache entry on a merge fault. | `63f9782`, `b3eccc1` | `aurora-b8ba932540` closed |
+| diode read-then-clear window | **fixed by Task 2.** `consume_batch` is the single read-and-clear. | `bf228b8` | `aurora-6e074f0210` **still triage** (not closed) |
+
+R17 and R18 were deferred to the operator (ruling 7) and are listed in A.5.
+
+### A.2 Prior-audit status after the branch
+
+| finding | status after the branch | evidence |
+|---|---|---|
+| F1 check-then-open | **fixed, regression closed** | R4: `21ee6cc`; the AST guard pins it |
+| F2 DNS rebinding | **unchanged**: open, honestly documented | not in the branch's scope |
+| F3 cloudflared / console | **fixed by the console split; digest pin still open** | R7. The hardening keys are untested against the live cloudflared image. |
+| F5 red tests | **fixed** | 2238 passed, 1 skipped |
+| F6 permissive stream ceiling | **mitigated** (unchanged) | `.env.example` now states the ×N aggregate (`d36e21c`) |
+| F7 / F8 error relay | **fixed** | R10 |
+| D1 host-disk exhaustion | **still open** (operator decision) | R8 |
+| `/build` wipe on a bind mount | **unchanged** | `entrypoint.sh:4-5` still warns and proceeds; the branch changed only its console-seed lines |
+
+### A.3 Rulings made during execution
+
+The plan named no separate spec, so where `CLAUDE.md` and the issue texts were silent the
+controller ruled. These are every ruling in the ledger, in order, quoted as recorded. Where the
+ledger did not state the cost of being wrong, the entry says so. Rulings 1-8 were made before
+execution, 9-21 settled the plan review's conflicts, 22-33 were made during the tasks, and 34-35
+at the final review.
+
+1. *(pre-flight)* per-service hardened readers to a common contract plus a shared test corpus, not a
+   shared cross-image module — each service is its own image and CLAUDE.md asks to keep file
+   boundaries; a shared module would need new COPY lines in four Dockerfiles and could land in
+   /opt/agent (agent-visible) **Cost if wrong:** readers drift again; mitigated by
+   tests/hostile_inputs.py exercising every reader. (Deviates from aurora-b1d298faf0's proposal.)
+2. *(pre-flight)* diode and video hourly counters stay process-local; the fix is that no agent input
+   can crash either process — persisting them on /diode or /video would put them on an
+   agent-writable volume and break "published state is never read back" **Cost if wrong:** an
+   operator restart still resets the window (accepted, as for video today). (Deviates from
+   aurora-ae219885a0's framing.)
+3. *(pre-flight)* F3 is fixed by splitting the console into its own service (stage_console) on a
+   console network, not by binding to an interface IP — Docker port publishing with multiple
+   networks is fragile **Cost if wrong:** one more container per host.
+4. *(pre-flight)* no cloudflared digest is pinned; the image becomes
+   ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest} with hardening keys — no digest can be
+   verified offline and pulling is an outward side effect **Cost if wrong:** still unpinned until
+   the operator sets it (added to the decisions list). Hardening keys (read_only, cap_drop) are
+   untested against the live cloudflared and need an operator smoke test.
+5. *(pre-flight)* the /video root is not pruned; only output/ and stills/ (including unexpected
+   entries) — the root is the agent's own space **Cost if wrong:** the agent can fill its own volume
+   (bounded by D1, deferred).
+6. *(pre-flight)* aurora-a84da58baa items 5 (verify host 2) and 6 (docker-skip visibility/CI) are
+   not in Task 15 — both need Docker or CI that is not in scope **Cost if wrong:** generated-host
+   runtime checks remain manual.
+7. *(pre-flight)* deferred to the operator decisions pass, not implemented: D1 volume quotas (data
+   migration and retention of the external record), R17 multi-host commons (key and tmpfs policy),
+   R18 publishing switch, the prompt edit, the .weft text, agent.py docstrings (done/compact), Q2
+   proxy.py in /opt/agent, Q4 401/403, the reasoning_effort "minimal" mismatch, the cloudflared
+   digest, and the hard-coded 8 gib/16 gib garden figures (same class as Task 13). **Cost if wrong**
+   (not stated in the ledger; added here): each deferred item stays as it stood at `03088d7` until
+   the operator decides, so the risks the review names for them (R8, R17, R18, Q2, Q4 and the §5
+   text defects) remain live in the meantime.
+8. *(pre-flight)* the per-host pair resolves in proxy.py through HOST_* env vars — compose
+   interpolation cannot express "host key only when host URL set" **Cost if wrong:** an extra env
+   indirection in the recorder.
+9. *(plan review, C1)* Task 6 keeps a stderr diagnostic (`|| echo "warning: could not seed the llm
+   console" >&2`) rather than `2>/dev/null || true` — without it the failure mode is "streams off,
+   nothing anywhere says why"; entrypoint stderr reaches the container log, not the agent **Cost if
+   wrong:** one extra line in the container log.
+10. *(plan review, C2)* per-host console networks (`console` for host 1, `console_n` for each
+    further host), not one shared `console` — matches the generator's `viewer_n` pattern, needs no
+    new rationale in CLAUDE.md, and each console is the sole occupant of its network **Cost if
+    wrong:** N networks instead of one (still under Docker's default address pool at 8 hosts).
+11. *(plan review, C3)* Task 9 relays `error.message` only (`{"error": {"message": <capped 2 KiB>,
+    "code": <status>, "type": <str if present>}}`), never the parsed upstream object —
+    `chassis.classify_error` reads `status_code` and `str(exc)`; openai 2.41.0 builds that string as
+    `f"Error code: {status} - {parsed body dict}"` (`_base_client.py:416-425`), which contains the
+    relayed `error.message`, so 402/exhaustion classification survives (corrected by re-review D5;
+    the test builds the exception through the SDK's status-error factory, not by hand); OpenRouter's
+    `error.metadata` is the F7 payload **Cost if wrong:** a provider field the chassis would have
+    wanted is dropped (none known).
+12. *(plan review, C4)* Task 12 is kept, with the in-place-rotation guard (verify retained bytes
+    before trusting the offset) mandatory; it is the explicit cut-line of group C — three reviewers
+    converged on the same cheap guard, and the fold shortens the snapshot build Task 14's 503
+    cascade depends on **Cost if wrong:** one function, independently revertible; dropped outright
+    if the live build-time/append-rate check shows the full fold is cheap.
+13. *(plan review, C5)* a "Deployment (operator steps; not executed by this plan)" section is in the
+    plan; the no-docker constraint stands — the constraint forbids running docker, not describing
+    what the rebuild implies; the plan is what the operator reads before deploying **Cost if
+    wrong:** none; the section executes nothing.
+14. *(plan review, C6)* Q4 (401/403 chassis classification) stays deferred; Task 7 names the
+    consequence, adds a recorder startup warning, and the Deployment section carries the `.env` grep
+    — a wrong operator key already reaches 401 today; Task 7 makes "no key" explicit rather than
+    creating the path **Cost if wrong:** a misconfigured host walks the tier ladder every
+    incarnation until the operator reads the warning. Human to confirm it stays deferred.
+15. *(plan review, C7)* Task 2 splits absent from unreadable. Absent `console.json`: keep the
+    diode's recreate of `{"commands": [], "variables": {}}`. Unreadable, over cap, or non-regular:
+    never rewrite; return `([], {})`, one output line, reason in `state.json` — recreating an absent
+    file loses nothing and changing it is a visible world change; rewriting an unreadable file
+    destroys the agent's variables silently, which in multi-host reads as a sibling attack **Cost if
+    wrong:** a hostile file persists across cycles (harmless once the barrier is in place).
+16. *(plan review, C8)* `MAX_COMMANDS_PER_CYCLE = 64`, above the summed default allowances
+    (`DEFAULT_VIDEO_LIMIT + DEFAULT_STILL_LIMIT + DEFAULT_TEXT_LIMIT = 1 + 20 + 20 = 41`, confirmed
+    from `video.py:169-171`, closing synthesis gap 6) — the cap bounds per-cycle work, not spend;
+    the hourly allowances already bound spend; the output line names how many commands were dropped
+    **Cost if wrong:** a batch over 64 truncates with a factual line saying so.
+17. *(plan review, C9)* Task 14 releases the request semaphore only in an overridden
+    `process_request_thread`'s `finally`, never in `shutdown_request` —
+    `ThreadingMixIn.process_request_thread` calls `shutdown_request` in its own `finally`, and the
+    503 fast path reaches it without having acquired, so `BoundedSemaphore.release` would raise
+    `ValueError` out of the accept loop **Cost if wrong:** none found.
+18. *(plan review, C10)* the AF_UNIX `sun_path` length and sandbox `PermissionError` cases in Task
+    10 are blocking, not a note — cheap to state (`monkeypatch.chdir` + relative bind, or
+    `pytest.skip`), and a test that fails on path length blocks the branch like any other **Cost if
+    wrong:** a skipped test on an exotic sandbox.
+19. *(plan review, controller, form left open by synthesis 1e)* the shared `_read_agent_file(path,
+    cap)` helper returns a tuple, `(data, None)` on success and `(None, "<factual reason>")` on
+    refusal, not a module-local exception; the reasons are four distinct strings — over cap, not a
+    regular file, unreadable, and absent (`errno.ENOENT` from the pinned open; a dangling symlink
+    counts as absent) — so Task 2 can key its recreate on absent alone (re-review D3) — it matches
+    pump's existing `(None, reason)` shape, lets Task 1 wrap it into its factual error strings, and
+    keeps the identity test to one function body per module (an exception form would need an
+    identically defined class in four files) **Cost if wrong:** four small helpers to re-shape
+    together.
+20. *(plan review, controller, attribution, W15)* the plan says "end every commit message with the
+    Co-Authored-By attribution line your session's harness provides" and hard-codes no model name —
+    `git log` shows mixed attributions **Cost if wrong:** none.
+21. *(plan review, controller, Task 9 item 6)* the success-path header allow-list (`proxy.py:557`)
+    is in Task 9 as a should-fix with an escape hatch (name the header the client depends on in the
+    commit, leave the path unchanged) — the same leak exists on the success path **Cost if wrong:**
+    deferred by the implementer with a stated reason, carried below.
+22. *(Task 1, review)* two Minor findings (multi-line poll-fault print; hostile_inputs mkdtemp leak)
+    were put into fix round 1 — the brief says "one line" and Tasks 2-4 reuse hostile_inputs **Cost
+    if wrong:** a slightly larger fix diff.
+23. *(Task 2, review)* the global contract gains "parse_float rejects non-finite" and "spend stamps
+    survive faults" (commit after bf228b8) — the review showed both are contract gaps, not Task 2
+    specifics **Cost if wrong:** Tasks 3/4 carry slightly more text.
+24. *(Task 2, review)* Task 2 fix round 1 also applies parse_float to recorder_streams.load_console
+    and adds a `1e999` case to tests/hostile_inputs.py — same contract, one-line change, and the
+    corpus is shared **Cost if wrong:** Task 2 touches a Task 1 file (recorder tests re-run).
+25. *(Task 2, review)* Minor 5 (a directory at HELP.md stops state.json) and Minor 7 (_snapshot
+    returns None for FIFO/dir/symlink, so the byte-identity assertion proves nothing) join fix round
+    1 — 5 hides console_error, a robustness gap of the class this task closes; 7 is a test that
+    asserts nothing (Important by the rubric) **Cost if wrong:** a larger fix diff.
+26. *(Task 4, review)* fix round 1 also includes the pre-existing large-directory OOM
+    (prune_tree/newest_names list every name; around 1M entries OOMs 512m and resets the
+    allowances), a real-handle_command stamp-survival test, the 0600 mode regression and stale
+    docstrings — the OOM is this task's own objective (no agent input resets allowances) and the
+    diode lesson makes the real-path stamp test load-bearing **Cost if wrong:** a larger fix diff.
+27. *(Task 4, fix round)* _replace_bytes uses a dir_fd random-name O_CREAT|O_EXCL|O_NOFOLLOW loop
+    rather than tempfile.mkstemp — mkstemp cannot take dir_fd and the loop keeps its guarantees
+    **Cost if wrong:** none known.
+28. *(Task 5, deferred minor)* Task 5: minor (deferred, plan-mandated): allow-list entries
+    ("data","open_contained") and ("data","_read_capped") exempt functions with no open( call,
+    loosening the guard. Ruling: drop both in the final fix wave — the brief listed them by mistake
+    **Cost if wrong:** none (the guard still passes without them). *Superseded by 34.*
+29. *(Task 7, review)* a host key without its host URL is silently ignored (plan-mandated), which
+    means that host spends the global key. Add a stderr warning ("host key configured without an
+    upstream") in the final fix wave; the plan now has an extended pre-deploy grep and a Task 16
+    CLAUDE.md sentence about the pairs **Cost if wrong:** an operator surprise at deploy. *Applied
+    in `83059da`.*
+30. *(Task 9, review round 1, plan scope)* the relay also carries top-level string
+    message/detail/error (and a non-JSON body's text) with a 2 KiB cap, plus `reason` = a string
+    error.code capped at 64; code stays the HTTP status — the brief's message-only reduction turned
+    non-OpenRouter exhaustion and model errors (detail "Insufficient credits", code
+    "insufficient_quota", vLLM top-level message) from transient/model into invalid_request
+    (tombstone instead of pause), and CLAUDE.md calls that classification load-bearing **Cost if
+    wrong:** slightly more upstream text reaches the agent (capped, no metadata).
+31. *(Task 9, review round 1)* repr(e) on the generic exception path is key-redacted before stderr
+    (operator log hygiene; reviewer probe showed a newline-bearing key appears in repr) **Cost if
+    wrong:** none.
+32. *(Task 9, review round 2; narrows 30)* non-JSON text is relayed only if it is at most 512 bytes
+    after strip and contains no "<"; HTML pages and long text get the fixed body — HTML error pages
+    carry host names, ray IDs and egress IPs (F7/F8 class) **Cost if wrong:** HTML-only exhaustion
+    pages lose transient classification (tombstone instead of pause). *Widened in the final fix wave
+    (`83059da`): the text must also contain no `{`.*
+33. *(Task 14, review)* fix round 1 also covers shutdown() in finally, explicit daemon_threads=True,
+    refusal security headers, blog key + ino/ctime, and a timeout on the cold-cache wait falling
+    back to the empty snapshot — all cheap; the cold wait otherwise holds a permit indefinitely
+    (spec-mandated shape, refined) **Cost if wrong:** on the first slow build a viewer may see an
+    empty snapshot for one poll.
+34. *(final review)* correct the earlier Task 5 ruling — keep ("data","open_contained") on the
+    allow-list, drop only ("data","_read_capped") — the final reviewer showed open_contained calls
+    os.open, which the guard matches (the earlier "cost if wrong: none" was false) **Cost if
+    wrong:** none (the guard test confirms). *Applied in `83059da`.*
+35. *(final review)* the final fix wave also writes an Addendum to docs/code-review-2026-10-03.md
+    (rulings, open items, decisions queue, deploy checklist), so the ledger content outlives the
+    workspace **Cost if wrong:** a longer review document.
+
+### A.4 Findings left open, and deferred minors
+
+None of these blocks the merge. The final review triaged each as "leave". They are condensed from
+the ledger, grouped by task.
+
+**Not verified.** Task 15's reviewer could not run two of its voice-test mutations, because the
+reviewer's session blocked them: adding "annoying" to a `chassis.py` string, and adding "!" to a
+tool parameter description. The controller did not run them on the reviewer's behalf. Whether
+`tests/` catches those two mutations is therefore unverified.
+
+**Out of scope, raised for the final review:**
+- With `/diode/output` a regular file, a cycle that reports a console problem or runs a command
+  raises before the guarded writers. `state.json` is then never written, and the problem line
+  repeats every cycle (`diode.py:1627-1628`; present before the branch).
+- A 304 from the upstream relays a fixed body with a 304 status. h11 discards the body, which
+  could desync a kept-alive HTTP/1.1 connection (predates the branch; unrealistic for a POST).
+- The watchdog's tier-1 and tier-2 `git` calls ignore return codes, so a corrupted `.git` makes
+  them silent no-ops until tier 3.
+- `blind_eternities.txt` is a voiced text behind a hidden command, and invariant 2 does not list
+  it among its exceptions.
+
+**Deferred minors by task:**
+
+| task | items |
+|---|---|
+| 1 recorder | A dead `elif name == "empty"` branch. `test_specific_reasons` lacks the empty-file reason. There is no helper-level symlink-to-device ("unreadable") case. A rename and the import order in `test_recorder_streams.py`. |
+| 2 diode | The `consume_batch` docstring overstates "left for the next cycle". A mid-batch fault drops the rest of a cleared batch (at-most-once, as before). The `_run_cycles` test sets no `fetch_budget`, so `SPEECH_HOURLY_MAX` is not the binding ceiling there. The first line of `check_rate_limit`'s docstring still says "new_history". Test nits in `test_diode_hostile.py` and `test_diode.py`. `b417632` cites pre-fix line numbers. |
+| 3 pump | The FIFO-at-`state.json.tmp` test never creates the FIFO. The head-drop FIFO test never reaches the head-drop branch. `append_log` prints one stdout line per drained line when the log path is hostile (unbounded; dedupe per path). |
+| 4 video | The opens-nothing-by-name test matches only a literal `open(`. There is no cap-path grandchild test. One assertion uses a process-global `os.waitpid(-1)`. A root skip in the blocked-output test. `select.select` raises `ValueError` (caught) for fd >= 1024. `_replace_bytes` keeps the setuid, setgid and sticky bits. The boundedness tests forbid only `os.listdir`. `MAX_PRUNE_REMOVALS_PER_CYCLE` applies per call, giving 10,000 per cycle. Unremovable entries are revisited every cycle, at about 6 µs each (latency only). The factual `HELP.md` sentence on foreign entries in `output/` and `stills/` is an operator decision. |
+| 5 stage guard | The guard works per function. `os.open`, `fdopen` and aliased imports are not matched. The swap tests lack a positive control. The guard test uses `open(path).read()` without a context manager. |
+| 6 entrypoint | The guard test is structural (it counts `\|\|`). `cp -r /opt/agent` into a fresh tmpfs at `entrypoint.sh:18` and `:42` is unguarded, but it is not agent-reachable at start. |
+| 7 upstream pair | The `test_multi_host` global-pair assertions are not per-recorder. The `models.json` file itself is not exercised. An obscure `StopIteration` stub. A 109-character docstring line in `recorder_streams.py`. (The untested STREAM half of the warning was covered in the final fix wave.) |
+| 8 `overview.py` | The redirect test is indirect. IPv6, mixed-case and trailing-dot Host values are untested (exact match rejects them). The status assertions accept 421 or 403. HEAD and other verbs reach 501 without the Host check. |
+| 9 error relay | The redirect target is not logged when `Location` is missing or has a disallowed scheme (still refused). A dead clause in `passthrough_headers`. Mid-file imports in `test_proxy.py`. `retry-after-ms` and `x-should-retry` are no longer relayed on the error path; the SDK falls back to `retry-after`. |
+| 10 telemetry | The `mkfifo` branch catches only `PermissionError`. The failure-line test stubs `OSError` only. There is no direct `_mirror_ignore` unit test. |
+| 11 console split | The tunnel-neighbour predicate is written out three times. The hardening-equality tests compare only against `stage`. A stale test name. |
+| 12 event fold | When both attempts see a change, the valid work state is discarded and the next poll rebuilds. The key order of `closes` depends on the hash seed. 296 fuzz steps were skipped on same-size, same-tick cache-key collisions (predates). No streaming on rebuild: peak memory roughly doubles on a 16 MiB rebuild, which fits in 256m. |
+| 13 garden figure | The Python size parser accepts `10g`, `10GB` and `10GiB`, which `numfmt` rejects and `fallocate` reads as decimal. It rejects `1.5G`. Flooring can yield "0 gib" under 1 GiB. An unparseable size raises a traceback. Whole-GiB flooring is the plan's choice, and the operator may rule otherwise. The figure goes stale if the image is resized without regenerating. `verify_container.sh` does not check the garden's figures live. |
+| 14 stage port | The 10 s timeout applies per socket operation, so a trickling client can hold a permit; the 8091 loopback bind and cloudflared's buffering mitigate this. |
+| 15 claim pins | The chassis voice check covers every string constant, docstrings included, so it is brittle (`!` matches `!=` and `!r`). |
+| 16 docs | Long lines in `CLAUDE.md`, and an awkward multi-host sentence near its line 67. |
+| final fix wave | The new stream-role test runs `start_refreshers` with `summary = None` but cannot fail if the `if summary is not None` guard is removed, because the call sits inside `try/except Exception`. |
+
+**Information gaps carried from the plan review:**
+- Real 402 and 429 bodies from the configured providers would settle the relay shape
+  empirically.
+- CI sandbox capabilities (`mkfifo`, AF_UNIX bind) are unknown. Those tests skip on
+  `PermissionError` rather than fail.
+
+### A.5 Decisions queue for the operator
+
+From §7, unchanged by the branch:
+
+| id | decision |
+|---|---|
+| Q1 | The prompt edit: the false observer line, the exhaustion sentence, the provenance clause and the typos (§5). |
+| Q2 | `proxy.py` and `recorder_streams.py` in `/opt/agent`: move them out, or record a deliberate exception. |
+| Q3 | `.weft` entries seeded as open tasks. |
+| Q4 | 401/403 policy: pause like 402, or tombstone. |
+| Q5 | Public publishing switch (`aurora-2499b23c7b`, R18). |
+| Q6 | Restating invariant 2 as "true, complete, unassigned", with a no-falsified-claim test. |
+| Q7 | Reconciling the audience-polls spec with multi-host before it is built. |
+
+Carried over from execution:
+
+| item | why it is queued |
+|---|---|
+| cloudflared digest pin | Ruling 4: no digest could be verified offline. Set `CLOUDFLARED_IMAGE` to a digest-pinned reference, and smoke-test the hardening keys. |
+| hard-coded `8 gib` / `16 gib` garden figures | The same class as R16: stated in `runtime.md` from compose, not derived from it. |
+| Task 15's exact `/opt/agent` COPY pin | It couples to Q2. If the recorder sources move out, that test changes with them. |
+| Task 7 makes the no-key 401 path visible | It bears on Q4. A host URL without its key sends no real key. The 401 that follows is `invalid_request`, which tombstones and walks the tier ladder on every incarnation. The startup warning names it, and ruling 14 asks for confirmation that Q4 stays deferred. |
+| D1 volume quotas | R8, `aurora-3b91aa1bbd`. Needs decisions on data migration and transcript retention. |
+| R17 multi-host commons | `aurora-301cf85148`: per-host keys, and `/workN` tmpfs sizing against the shared `mem_limit`. |
+| R18 publishing switch | `aurora-2499b23c7b` (Q5). |
+| `agent.py` `done` / `compact` docstrings | Accuracy (§5), held back because docstrings shape the agent's world. |
+| `reasoning_effort: minimal` | The recorder README lists it, but `chassis.py` does not accept it. |
+
+### A.6 Deploy checklist
+
+The full steps are in the plan's **Deployment** section. In short:
+
+- **Groups A and B each end the running lineage.** Each rebuilds the `aurora-harness` image
+  (`proxy.py`, `recorder_streams.py`, `watchdog.py`, `entrypoint.sh`, `pump.py`), which recreates
+  the agent container. Deploy each at a lineage boundary you choose.
+- **Task 13 can end it too, conditionally.** `prepare_host.sh` regenerates `garden_export/`,
+  which `Dockerfile:44` copies. If the deployed `/build` figure differs from the current export,
+  the image changes and the agent container is recreated, in group C as well. The same holds on
+  rollback.
+- **Sequence, apply and roll back:** `sh scripts/prepare_host.sh`, then `docker compose build`,
+  then `docker compose up -d --remove-orphans`. On rollback, `--remove-orphans` removes the
+  orphaned `stage_console*`, which otherwise holds 8092.
+- **Pre-deploy checks:**
+  - `curl -sI` every configured base URL's `/api/v1/chat/completions`, and confirm none answers
+    a 3xx. A redirect is now refused, which classifies as transient: exit 44, paused.
+  - Grep `.env` for `HOSTn_*_API_KEY` without its `HOSTn_*_BASE_URL`, and the reverse.
+  - Render the garden runtime document and diff it against `garden_export/runtime.md`, in the
+    environment `prepare_host.sh` will run in. Any difference means the agent container will be
+    recreated.
+  - Smoke-test cloudflared under `read_only`, `cap_drop: [ALL]` and `tmpfs /tmp` on a scratch
+    project name.
+- **Error bodies:** since Task 9 the raw upstream error body goes to the recorder's stderr
+  (`docker logs`, capped at 4 KiB), not to the transcript or the viewer.
+
+### A.7 Note on the tracker
+
+The closures above say "fixed on branch (not yet merged)", so they assume the branch is merged.
+If it is not, those issues should be reopened. Three issues do not match the code on the branch:
+- `aurora-7dc06dc05b` (R6) is still **verifying**.
+- `aurora-c6f5c875b0` (R15) is still **in progress**.
+- `aurora-6e074f0210` (diode read-then-clear) is still **triage**, although `bf228b8` closed the
+  window.
