@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 import json
 import os
@@ -58,6 +59,11 @@ PROMPT_CAP = 160
 LIVES_CAP = 200
 LIFE_KINDS = ("declared", "harness", "unknown")
 AUDIO_MAX_BYTES = 4_000_000
+HISTORY_LIVE_DEFAULT_BYTES = 8 * 2**20
+HISTORY_LIVE_MIN_BYTES = 2**10
+HISTORY_LIVE_MAX_BYTES = 32 * 2**20
+HISTORY_LINE_MAX_BYTES = 64 * 2**20
+HISTORY_READ_CHUNK = 64 * 1024
 
 SECURITY_HEADERS = {
     "Cache-Control": "no-store",
@@ -248,6 +254,8 @@ class ConsoleHandler(_BaseHandler):
             self._handle_download(query)
         elif route == "/api/diff":
             self._handle_diff()
+        elif route == "/api/history/live":
+            self._handle_history_live(parse_qs(parsed.query, keep_blank_values=True))
         else:
             self._send(404, json.dumps({"error": "not found"}))
 
@@ -304,6 +312,52 @@ class ConsoleHandler(_BaseHandler):
         text = browse.unified_diff_text(stock, current, "agent_stock.py", "agent.py")
         self._send(200, json.dumps({"diff": text}))
 
+    def _handle_history_live(self, query):
+        """Complete live-transcript lines from a byte offset, for the history indexer.
+
+        The size, the first line's digest and the bytes all come from the one
+        descriptor open_contained returns, so a rotation between two requests is
+        seen as a changed head rather than read across. The end of the range is
+        found by a scan that holds one chunk at a time, and the range is then
+        streamed, so a long line is never held whole in the stage's memory.
+        """
+        offset = _non_negative_int(query.get("offset", [""])[0])
+        limit = _non_negative_int(query.get("max", [str(HISTORY_LIVE_DEFAULT_BYTES)])[0])
+        if offset is None or limit is None:
+            self._send(400, json.dumps({"error": "offset and max must be integers of 0 or more"}))
+            return
+        limit = min(max(limit, HISTORY_LIVE_MIN_BYTES), HISTORY_LIVE_MAX_BYTES)
+        path = transcript_path()
+        handle = data.open_contained(TRANSCRIPT_DIR, path)
+        if handle is None:
+            error = "not found" if os.path.lexists(path) else "no live file"
+            self._send(404, json.dumps({"error": error}))
+            return
+        try:
+            size = os.fstat(handle.fileno()).st_size
+            head = _live_head(handle, size)
+            end = _live_end(handle, offset, limit, size)
+        except OSError:
+            handle.close()
+            self._send(404, json.dumps({"error": "not found"}))
+            return
+        if end is None:
+            handle.close()
+            self._send(413, json.dumps({"error": "line too long", "offset": offset}))
+            return
+        extra = {
+            "X-Live-Size": str(size),
+            "X-Live-Head": head or "none",
+            "X-Live-Offset": str(offset),
+            "X-Live-Next": str(end),
+        }
+        if end == offset:
+            handle.close()
+            self._send(200, b"", content_type="application/octet-stream", extra=extra)
+            return
+        handle.seek(offset)
+        self._stream_handle(handle, end - offset, "application/octet-stream", extra)
+
     def _work_dir(self):
         return os.path.join(TELEMETRY_DIR, "work")
 
@@ -342,6 +396,81 @@ class ConsoleHandler(_BaseHandler):
             self._send(404, json.dumps({"error": "not found"}))
             return
         self._send(200, json.dumps(record))
+
+
+def _non_negative_int(value):
+    """value as an integer when it is ASCII digits only, else None."""
+    if not value or not value.isascii() or not value.isdigit():
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def _live_head(handle, size):
+    """The SHA-256 hex of the first complete line, without its newline, or None.
+
+    Hashed a chunk at a time, so a long first line is never held in memory, and only
+    over the first HISTORY_LINE_MAX_BYTES: a first line that needs more, newline
+    included, can never be served, and gives None as a line not yet ended does.
+    """
+    handle.seek(0)
+    digest = hashlib.sha256()
+    read = 0
+    end = min(size, HISTORY_LINE_MAX_BYTES)
+    while read < end:
+        block = handle.read(min(HISTORY_READ_CHUNK, end - read))
+        if not block:
+            return None
+        cut = block.find(b"\n")
+        if cut >= 0:
+            digest.update(block[:cut])
+            return digest.hexdigest()
+        digest.update(block)
+        read += len(block)
+    return None
+
+
+def _live_end(handle, offset, limit, size):
+    """Where the complete lines from offset end, or None for a line over the limit.
+
+    The end is the last newline within limit bytes; when there is none, it is the
+    newline that ends the first line, which may lie beyond limit. A first line that
+    needs more than HISTORY_LINE_MAX_BYTES, newline included, gives None, and one not
+    yet ended gives offset, so a partial last line is held back until it is complete.
+    Only one chunk is held at a time.
+    """
+    if offset >= size:
+        return offset
+    handle.seek(offset)
+    window = min(limit, size - offset)
+    read = 0
+    last = None
+    while read < window:
+        block = handle.read(min(HISTORY_READ_CHUNK, window - read))
+        if not block:
+            return offset if last is None else last
+        cut = block.rfind(b"\n")
+        if cut >= 0:
+            last = offset + read + cut + 1
+        read += len(block)
+    if last is not None:
+        return last
+    while True:
+        if read >= HISTORY_LINE_MAX_BYTES:
+            return None
+        if offset + read >= size:
+            return offset
+        block = handle.read(min(HISTORY_READ_CHUNK, size - offset - read))
+        if not block:
+            return offset
+        cut = block.find(b"\n")
+        if cut >= 0:
+            if read + cut + 1 > HISTORY_LINE_MAX_BYTES:
+                return None
+            return offset + read + cut + 1
+        read += len(block)
 
 
 def transcript_path():

@@ -422,8 +422,17 @@ class Commentator:
             req = urllib.request.Request(
                 url, data=json.dumps(body).encode("utf-8"), headers=headers
             )
-            with open_model_request(req, 240) as response:
-                data = json.loads(response.read().decode("utf-8"))
+            try:
+                with open_model_request(req, 240) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                if not 300 <= exc.code < 400:
+                    raise
+                exc.close()
+                raise RuntimeError(
+                    f"the commentary endpoint answered HTTP {exc.code}, a redirect,"
+                    " which is not followed"
+                ) from None
             text = (data["choices"][0]["message"].get("content") or "").strip()
             if not text:
                 usage = json.dumps(data.get("usage") or {})[:200]
@@ -601,10 +610,15 @@ function tabs(){
     b.onclick = () => { active = b.dataset.t; tabs(); render(); });
 }
 
+function historyLink(n){
+  return '<a href="http://127.0.0.1:8098/history?host='+n+'" target="_blank">Agent history &#8599;</a>';
+}
+
 function strip(n){
   const s = stats[n]||{};
   if(!s.up) return '<div class="strip"><div><div class="k">host '+n+'</div>'
-    + '<div class="v warn">unreachable</div></div></div>';
+    + '<div class="v warn">unreachable</div></div>'
+    + '<div style="margin-left:auto;align-self:center">'+historyLink(n)+'</div></div>';
   const f = (k,v,w) => '<div><div class="k">'+k+'</div><div class="v '+(w||"")+'">'+v+'</div></div>';
   return '<div class="strip">'
     + f("model", esc(s.model||"?"))
@@ -616,7 +630,8 @@ function strip(n){
     + f("tokens/hr", num(s.tokens_window))
     + '<div style="margin-left:auto;align-self:center">'
     + '<a href="http://127.0.0.1:'+s.stream_port+'/" target="_blank">stage &#8599;</a> &nbsp; '
-    + '<a href="http://127.0.0.1:'+s.viewer_port+'/" target="_blank">viewer &#8599;</a></div></div>';
+    + '<a href="http://127.0.0.1:'+s.viewer_port+'/" target="_blank">viewer &#8599;</a> &nbsp; '
+    + historyLink(n) + '</div></div>';
 }
 
 function blockHtml(b){

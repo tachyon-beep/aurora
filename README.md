@@ -276,6 +276,7 @@ read-only with every capability dropped; the default image is pinned to a digest
 | `scripts/overview.py` | A host-side page showing every host at once, with a model commentary tab; reads only each stage's loopback stream API and is shipped into no image. |
 | `video.py` / `sense.py` | The video and sense services. |
 | `scripts/verify_container.sh` | Verifies containment invariants against a running stack. |
+| `scripts/history.py` / `aurora_history/` | The agent history page, an operator tool run on the host (not shipped into any image). |
 | `site/` | The project landing page, deployed to GitHub Pages by `.github/workflows/pages.yml`. |
 | `tests/` | Test suite (not shipped into any image). |
 | `docs/` | Design specs and implementation plans. |
@@ -293,6 +294,41 @@ A local virtualenv is used for tests and linting (the containers themselves need
 
 The harness code is standard-library-first; the only third-party dependencies are the agent's model
 client and a small set of curated packages baked into the image.
+
+### Agent history page
+
+```bash
+python scripts/history.py                      # http://127.0.0.1:8098/history
+python scripts/history.py --enable-summaries   # also write a summary of each ended life
+python scripts/history.py --summaries status   # or retry / resume; starts nothing
+python scripts/history.py --demo /tmp/history-demo
+```
+
+`scripts/history.py` serves the agent history page: any life of any host, read as a stream of
+turns, tool calls and self-edits, with every recorded entry available as evidence on demand. When
+summaries are enabled, it also writes an AI summary of each ended life that cites the entries it
+rests on. Each host tab of `scripts/overview.py` links to it.
+
+It runs on the host, not in the stack. It reads each host's stage console with
+`HOSTn_STAGE_CONSOLE_TOKEN` (or `STAGE_CONSOLE_TOKEN`), and it holds those tokens and the optional
+summary key, all read from `.env`. The summary model is the stage's summary model, falling back to
+the pump's. The page writes only under `$XDG_STATE_HOME/aurora-history`, mounts no volume, and is
+shipped into no image. Summaries are written when a life ends, so they need the service running at
+that time: run it as a long-lived operator service, not only while the page is open. `--demo DIR`
+serves fixture data and uses no console, no `.env` and no model; it writes into `DIR`, building the
+fixture there when `DIR` is empty or missing and keeping its index under `DIR/state`.
+
+Storage: each host's index lives in its own folder under the state directory. Every transcript
+archive the page reads is kept there decompressed, so that showing an entry is a seek; with the
+recorder's default rotation that is about 128 MiB per archive, and the copies are never pruned.
+
+Summary budget: at most 200 model requests in any 24 hours, counted per host. Every host's
+summaries go to the one summary key, so N hosts can make N × 200 requests a day on it.
+
+The live file is read through a console route that is new in the stage. Until the stage image is
+rebuilt (`docker compose build stage`) and the stage container recreated, the page still indexes
+archives and tombstones, but it reports the host's console as unreachable, with the live step named
+in the detail (`live: … does not serve the live file`).
 
 ---
 
