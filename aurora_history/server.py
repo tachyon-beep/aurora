@@ -28,9 +28,15 @@ from aurora_history.worker import Worker
 BIND = "127.0.0.1"
 DEFAULT_PORT = 8098
 SITE_DIR = Path(__file__).resolve().parent / "site"
+JS = "text/javascript; charset=utf-8"
 STATIC = {
     "/history": ("index.html", "text/html; charset=utf-8"),
-    "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/static/app.js": ("app.js", JS),
+    "/static/dom.js": ("dom.js", JS),
+    "/static/stream.js": ("stream.js", JS),
+    "/static/header.js": ("header.js", JS),
+    "/static/navigator.js": ("navigator.js", JS),
+    "/static/keyboard.js": ("keyboard.js", JS),
     "/static/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 SECURITY_HEADERS = {

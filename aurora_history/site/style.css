@@ -164,11 +164,11 @@ input::placeholder { color: var(--paper-dim); }
 .lane.think { grid-area: think; } .lane.say { grid-area: say; } .lane.acts { grid-area: acts; }
 @container stream (min-width: 1240px) {
   .tb-b { grid-template-columns: minmax(0, 72ch) minmax(300px, 62ch); grid-template-areas: "think say" "think acts"; grid-template-rows: auto 1fr; column-gap: 56px; row-gap: 12px; }
-  .tb-b.noreason { grid-template-columns: minmax(0, 72ch) minmax(300px, 62ch); grid-template-areas: "think acts" "say acts"; }
+  .tb-b.noreason { grid-template-areas: "think think" "say say" ". acts"; grid-template-rows: auto auto 1fr; row-gap: 4px; }
 }
 @container stream (min-width: 1540px) {
   .tb-b { grid-template-columns: minmax(0, 68ch) minmax(0, 52ch) minmax(300px, 720px); grid-template-areas: "think say acts"; grid-template-rows: auto; column-gap: 40px; }
-  .tb-b.noreason { grid-template-columns: minmax(0, 72ch) minmax(300px, 720px); grid-template-areas: "think acts" "say acts"; grid-template-rows: auto 1fr; row-gap: 4px; }
+  .tb-b.noreason { grid-template-areas: "think think acts" "say say acts"; grid-template-rows: auto 1fr; row-gap: 4px; }
 }
 .lane .k { margin-bottom: 6px; display: block; }
 .lane.think .k { color: var(--think); }
