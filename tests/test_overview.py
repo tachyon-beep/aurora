@@ -100,7 +100,7 @@ def test_accepted_request_logs_nothing(server, capsys):
 def test_get_never_forces_and_query_is_ignored(server):
     status, _ = request(server, "GET", "/api/commentary?force=1")
     assert status == 200
-    assert server.calls == []
+    assert server.calls == [False]
 
 
 def test_post_refresh_and_rate_limit(server):
@@ -224,3 +224,79 @@ def test_prompt_names_actual_host_count(count):
     prompt = overview.build_prompt(count)
     assert "Four" not in prompt
     assert str(count) in prompt.split("inside ONE")[0]
+
+
+def test_busy_generation_returns_409_and_keeps_slot(server, monkeypatch):
+    results = iter([False, True])
+    monkeypatch.setattr(
+        server.RequestHandlerClass.commentator,
+        "maybe_refresh",
+        lambda force=False: server.calls.append(force) or next(results),
+    )
+    assert request(server, "POST", "/api/commentary/refresh")[0] == 409
+    assert request(server, "POST", "/api/commentary/refresh")[0] == 200
+    assert request(server, "POST", "/api/commentary/refresh")[0] == 429
+
+
+def test_failed_generation_retry_is_throttled(monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(overview, "monotonic", clock)
+    started = []
+
+    class Inline:
+        def __init__(self, target, daemon=None):
+            self.target = target
+
+        def start(self):
+            started.append(1)
+            self.target()
+
+    monkeypatch.setattr(overview.threading, "Thread", Inline)
+    monkeypatch.setattr(overview, "summary_endpoint", lambda: ("https://u/chat", "k", "m"))
+    monkeypatch.setattr(overview, "_digest", lambda count: "digest")
+    model_calls = []
+
+    def failing(request, timeout):
+        model_calls.append(1)
+        raise OSError("down")
+
+    monkeypatch.setattr(overview, "open_model_request", failing)
+    commentator = overview.Commentator(1)
+    assert commentator.maybe_refresh() is True
+    assert commentator.snapshot()["error"]
+    clock.now += overview.COMMENTARY_INTERVAL - 1
+    assert commentator.maybe_refresh() is False
+    assert len(model_calls) == 1
+    clock.now += 1
+    assert commentator.maybe_refresh() is True
+    assert len(model_calls) == 2
+
+
+def test_main_starts_no_background_refresh_thread(monkeypatch):
+    threads = []
+    refreshes = []
+    monkeypatch.setattr(overview.threading, "Thread", lambda *a, **k: threads.append(k))
+    monkeypatch.setattr(overview, "summary_endpoint", lambda: None)
+    monkeypatch.setattr(
+        overview.Commentator, "maybe_refresh", lambda self, force=False: refreshes.append(force)
+    )
+
+    class FakeServer:
+        def __init__(self, *args):
+            pass
+
+        def serve_forever(self):
+            pass
+
+        def server_close(self):
+            pass
+
+    monkeypatch.setattr(overview, "ThreadingHTTPServer", FakeServer)
+    saved = (overview.Handler.hosts, overview.Handler.commentator)
+    try:
+        overview.main(["--port", "0", "--hosts", "2"])
+    finally:
+        overview.Handler.hosts, overview.Handler.commentator = saved
+    assert threads == []
+    assert refreshes == [False]
+    assert not hasattr(overview, "_refresh_loop")

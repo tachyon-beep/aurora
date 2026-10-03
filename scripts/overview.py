@@ -363,6 +363,7 @@ class Commentator:
         self.count = count
         self.lock = threading.Lock()
         self.last_forced = None
+        self.last_attempt = None
         self.state = {"text": "", "generated_at": None, "model": None, "error": None, "busy": False}
 
     def snapshot(self):
@@ -374,23 +375,30 @@ class Commentator:
         with self.lock:
             if self.state["busy"]:
                 return False
-            age = time.time() - (self.state["generated_at"] or 0)
-            if not force and self.state["text"] and age < COMMENTARY_INTERVAL:
+            now = monotonic()
+            last = self.last_attempt
+            if not force and last is not None and now - last < COMMENTARY_INTERVAL:
                 return False
+            self.last_attempt = now
             self.state["busy"] = True
         threading.Thread(target=self._generate, daemon=True).start()
         return True
 
     def try_forced_refresh(self):
-        """Force a generation unless one ran within FORCE_REFRESH_INTERVAL seconds."""
+        """Force a generation; "limited", "busy" or "started".
+
+        The interval slot is spent only when a generation actually started.
+        """
         with self.lock:
             now = monotonic()
             last = self.last_forced
             if last is not None and now - last < FORCE_REFRESH_INTERVAL:
-                return False
+                return "limited"
+        if not self.maybe_refresh(force=True):
+            return "busy"
+        with self.lock:
             self.last_forced = now
-        self.maybe_refresh(force=True)
-        return True
+        return "started"
 
     def _generate(self):
         endpoint = summary_endpoint()
@@ -746,6 +754,8 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def do_POST(self):
+        """Forced regeneration: 200 started, 429 within a minute of the last,
+        409 when a generation is already running (the slot is not spent)."""
         if not self._check_host():
             return
         route = urllib.parse.urlparse(self.path).path
@@ -756,8 +766,12 @@ class Handler(BaseHTTPRequestHandler):
         if origin is not None and origin not in self._allowed_origins():
             self._reject(403, "origin", origin)
             return
-        if not self.commentator.try_forced_refresh():
+        outcome = self.commentator.try_forced_refresh()
+        if outcome == "limited":
             self._send(429, "text/plain", b"refresh limited to one per minute")
+            return
+        if outcome == "busy":
+            self._send(409, "text/plain", b"a generation is already running")
             return
         self._json(self.commentator.snapshot())
 
@@ -777,6 +791,7 @@ class Handler(BaseHTTPRequestHandler):
                 n = 1
             self._json(fetch_transcript(min(max(1, n), self.hosts)))
         elif route == "/api/commentary":
+            self.commentator.maybe_refresh()
             self._json(self.commentator.snapshot())
         elif route == "/favicon.ico":
             self._send(204, "image/x-icon", b"")
@@ -799,13 +814,6 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def _refresh_loop(commentator):
-    """Keep the cached commentary current; GET requests only ever read it."""
-    while True:
-        commentator.maybe_refresh()
-        time.sleep(COMMENTARY_INTERVAL / 6)
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description="One page showing every Aurora host.")
     parser.add_argument(
@@ -821,7 +829,7 @@ def main(argv=None):
     print(f"aurora overview: {Handler.hosts} host(s)")
     print(f"  commentator: {endpoint[2] if endpoint else 'not configured'}")
     print(f"  http://127.0.0.1:{args.port}/")
-    threading.Thread(target=_refresh_loop, args=(Handler.commentator,), daemon=True).start()
+    Handler.commentator.maybe_refresh()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
