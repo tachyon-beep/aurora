@@ -50,11 +50,18 @@ file.
 - Open with `os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)`.
 - `fstat` the descriptor and require `stat.S_ISREG`.
 - Read at most `cap + 1` bytes and refuse when larger.
-- Parse JSON with `parse_constant` rejecting `Infinity`, `-Infinity` and `NaN`.
+- Parse JSON with `parse_constant` rejecting `Infinity`, `-Infinity` and `NaN`, **and** `parse_float`
+  rejecting any non-finite result (Python parses `1e999` as `inf` without calling
+  `parse_constant`). A service that writes the parsed document back must never write a
+  non-finite number.
 - Treat `ValueError`, `RecursionError`, `OverflowError`, `UnicodeDecodeError` and `OSError` as
   "unreadable", which degrades to the documented fallback and never raises.
 - Every numeric coercion of agent JSON (`int()`, `float()`) must also handle `OverflowError` and
   non-finite floats.
+- **Spend stamps survive faults.** A rate-limit or budget stamp recorded for an operation that
+  has been (or is about to be) performed must survive any exception raised after it, in the same
+  cycle. Mutate the shared history in place; never return it as the only channel. A barrier that
+  drops a stamp turns a crash loop into unbounded spend.
 - Each service's poll cycle has a fault barrier: `try/except Exception` around the whole cycle,
   which logs one line to stderr and sleeps. A cycle fault never ends the process.
   The cycle's sleep sits **outside** the `except` scope (after the `try/except`, or in a
