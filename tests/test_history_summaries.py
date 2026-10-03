@@ -3,14 +3,16 @@ import io
 import json
 import os
 import re
+import threading
 import urllib.error
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
-from aurora_history import config, summaries
+from aurora_history import config, sources, summaries
 from aurora_history.fixtures import INSTRUCTION_TEXT, LIVE_NAME, NOTES, build_fixture
 from aurora_history.indexer import Indexer
 from aurora_history.sources import DirectorySource
@@ -629,6 +631,72 @@ def test_demo_writer_output_validates(host):
     assert UNCLEAR.match(output["paragraphs"][-1][0]["text"])
 
 
+def _serve_opener(monkeypatch, urlopen) -> list:
+    """Send HttpWriter's requests to urlopen; returns the handlers its opener was built with."""
+    handlers = []
+
+    class Opener:
+        def open(self, request, timeout):
+            return urlopen(request, timeout)
+
+    def build_opener(*given):
+        handlers.extend(given)
+        return Opener()
+
+    monkeypatch.setattr(summaries.urllib.request, "build_opener", build_opener)
+    return handlers
+
+
+class _Recorder(BaseHTTPRequestHandler):
+    """Answers every request with the server's reply, recording each request's headers."""
+
+    def do_POST(self):
+        self.server.seen.append(dict(self.headers))
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        status, headers, body = self.server.reply
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST
+
+    def log_message(self, *args):
+        pass
+
+
+@contextmanager
+def _recorder(status: int, headers: dict | None = None, body: bytes = b""):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
+    server.seen, server.reply = [], (status, headers or {}, body)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server, f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_http_writer_refuses_redirects_and_never_carries_the_key_on(status):
+    reply = json.dumps({"choices": [{"message": {"content": "elsewhere"}}]}).encode("utf-8")
+    with _recorder(200, body=reply) as (elsewhere, target):
+        with _recorder(status, {"Location": target}) as (endpoint, url):
+            with pytest.raises(WriterError) as info:
+                HttpWriter(url, KEY, "m-1", 10.0).complete([{"role": "user", "content": "x"}])
+
+            assert len(endpoint.seen) == 1
+            assert endpoint.seen[0]["Authorization"] == f"Bearer {KEY}"
+            assert elsewhere.seen == []
+    message = str(info.value)
+    assert str(status) in message and "redirect" in message
+    assert KEY not in message and "127.0.0.1" not in message and "http" not in message
+    assert info.value.__cause__ is None and info.value.__context__ is None
+
+
 class _Response:
     def __init__(self, body: bytes):
         self.body = body
@@ -658,10 +726,11 @@ def test_http_writer_posts_chat_completions_without_response_format(monkeypatch)
         reply = {"choices": [{"message": {"role": "assistant", "content": '{"paragraphs": []}'}}]}
         return _Response(json.dumps(reply).encode("utf-8"))
 
-    monkeypatch.setattr(summaries.urllib.request, "urlopen", urlopen)
+    handlers = _serve_opener(monkeypatch, urlopen)
     writer = HttpWriter(URL, KEY, "m-1", 30.0)
 
     assert writer.complete([{"role": "user", "content": "x"}]) == '{"paragraphs": []}'
+    assert sources.NoRedirect in handlers
     assert seen["url"] == URL
     assert seen["auth"] == f"Bearer {KEY}"
     assert seen["timeout"] == 30.0
@@ -688,7 +757,7 @@ def test_http_writer_failures_never_carry_endpoint_or_key(monkeypatch, failure):
             return _Response(failure)
         raise failure
 
-    monkeypatch.setattr(summaries.urllib.request, "urlopen", urlopen)
+    _serve_opener(monkeypatch, urlopen)
 
     with pytest.raises(WriterError) as info:
         HttpWriter(URL, KEY, "m-1", 30.0).complete([{"role": "user", "content": "x"}])
@@ -707,7 +776,7 @@ def test_http_writer_reads_at_most_four_mebibytes(monkeypatch):
         responses.append(_Response(body))
         return responses[-1]
 
-    monkeypatch.setattr(summaries.urllib.request, "urlopen", urlopen)
+    _serve_opener(monkeypatch, urlopen)
 
     with pytest.raises(WriterError) as info:
         HttpWriter(URL, KEY, "m-1", 30.0).complete([{"role": "user", "content": "x"}])
@@ -723,7 +792,7 @@ def test_http_writer_closes_the_error_response(monkeypatch):
         raised.append(urllib.error.HTTPError(URL, 401, "unauthorized", {}, body))
         raise raised[-1]
 
-    monkeypatch.setattr(summaries.urllib.request, "urlopen", urlopen)
+    _serve_opener(monkeypatch, urlopen)
 
     with pytest.raises(WriterError, match="HTTP 401"):
         HttpWriter(URL, KEY, "m-1", 30.0).complete([{"role": "user", "content": "x"}])

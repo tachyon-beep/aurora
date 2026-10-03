@@ -301,8 +301,11 @@ class DirectorySource:
             return f.read(TOMBSTONE_MAX_BYTES)
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Refuses every redirect, so the token header is never carried to another address."""
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses every redirect, so a credential header is never carried to another address.
+
+    A refused redirect is raised as the HTTPError of its 3xx status.
+    """
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -363,7 +366,7 @@ class ConsoleSource:
         self.port = int(port)
         self.timeout = timeout
         self._token = token
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect)
         self._listed: dict[str, TombstoneInfo] = {}
         self._relisted: dict[str, TombstoneInfo] | None = None
         self._not_regular: dict[str, TombstoneInfo] = {}

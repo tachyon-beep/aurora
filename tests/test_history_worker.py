@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import pytest
 
-from aurora_history import config, summaries
+from aurora_history import config
 from aurora_history import worker as worker_module
 from aurora_history.store import SCHEMA_VERSION, Store
 from aurora_history.summaries import NOTES_PROMPT, SYSTEM_PROMPT, TEMPLATE, HttpWriter
@@ -27,6 +27,7 @@ from tests.test_history_summaries import (
     _materials,
     _placed_keys,
     _rows,
+    _serve_opener,
     _source_write,
     _tombstone,
 )
@@ -92,7 +93,7 @@ def test_worker_failure_stores_no_endpoint_or_key(monkeypatch, host):
     def urlopen(request, timeout):
         raise urllib.error.URLError(f"cannot reach {URL} with {KEY}")
 
-    monkeypatch.setattr(summaries.urllib.request, "urlopen", urlopen)
+    _serve_opener(monkeypatch, urlopen)
     host.index()
     worker = host.worker(HttpWriter(URL, KEY, "m-1", 30.0))
 

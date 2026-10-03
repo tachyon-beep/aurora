@@ -19,6 +19,7 @@ from aurora_history.sources import ConsoleSource, DirectorySource
 from aurora_history.store import Store
 from aurora_history.summaries import DemoWriter, HttpWriter
 from aurora_history.worker import jobs_status
+from tests.test_history_summaries import _recorder
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "history.py"
@@ -295,3 +296,24 @@ def test_overview_links_history():
 
     assert f"http://127.0.0.1:{DEFAULT_PORT}/history?host='+n+'" in page
     assert ">Agent history &#8599;</a>" in page
+
+
+@pytest.mark.parametrize("status", [302, 307])
+def test_overview_commentator_refuses_redirects(monkeypatch, status):
+    """The commentator holds the same summary key as the history page's writer, so it
+    never follows a redirect that would carry the key to another address."""
+    overview = config.overview_module()
+    reply = json.dumps({"choices": [{"message": {"content": "elsewhere"}}]}).encode("utf-8")
+    with _recorder(200, body=reply) as (elsewhere, target):
+        with _recorder(status, {"Location": target}) as (endpoint, url):
+            monkeypatch.setattr(overview, "summary_endpoint", lambda: (url, KEY, "m-1"))
+            monkeypatch.setattr(overview, "_digest", lambda count: "digest")
+            commentator = overview.Commentator(1)
+            commentator._generate()
+            state = commentator.snapshot()
+
+            assert endpoint.seen[0]["Authorization"] == f"Bearer {KEY}"
+            assert elsewhere.seen == []
+    assert state["text"] == "" and str(status) in state["error"]
+    assert "redirect" in state["error"]
+    assert KEY not in state["error"] and "127.0.0.1" not in state["error"]

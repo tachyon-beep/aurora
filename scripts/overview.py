@@ -326,6 +326,13 @@ idle or stuck, say so plainly.
 """
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses every redirect, so the summary key is only ever sent to its own endpoint."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class Commentator:
     """Generates commentary on a timer, and serves the last one it produced."""
 
@@ -370,8 +377,18 @@ class Commentator:
             req = urllib.request.Request(
                 url, data=json.dumps(body).encode("utf-8"), headers=headers
             )
-            with urllib.request.urlopen(req, timeout=240) as response:
-                data = json.loads(response.read().decode("utf-8"))
+            try:
+                opener = urllib.request.build_opener(_NoRedirect)
+                with opener.open(req, timeout=240) as response:
+                    data = json.loads(response.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                if not 300 <= exc.code < 400:
+                    raise
+                exc.close()
+                raise RuntimeError(
+                    f"the commentary endpoint answered HTTP {exc.code}, a redirect,"
+                    " which is not followed"
+                ) from None
             text = (data["choices"][0]["message"].get("content") or "").strip()
             if not text:
                 usage = json.dumps(data.get("usage") or {})[:200]

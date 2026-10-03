@@ -24,6 +24,7 @@ from typing import Protocol
 
 from aurora_history.indexer import _arguments, _source_argument
 from aurora_history.observe import AMBIGUOUS, NEW
+from aurora_history.sources import NoRedirect
 
 TEMPLATE = "life-accomplishment/1"
 ACCOMPLISHED = re.compile(r"^It accomplished .+\.$")
@@ -759,13 +760,18 @@ class WriterError(Exception):
 
 
 class HttpWriter:
-    """An OpenAI-compatible chat completions endpoint, called through urllib."""
+    """An OpenAI-compatible chat completions endpoint, called through urllib.
+
+    Redirects are refused, so the key is only ever sent to the configured endpoint; a
+    redirect is a failed request like any other error status.
+    """
 
     def __init__(self, url: str, key: str, model: str, timeout: float = 240.0):
         self._url = url
         self._key = key or ""
         self.model = model
         self.timeout = timeout
+        self._opener = urllib.request.build_opener(NoRedirect)
 
     def __repr__(self) -> str:
         return f"HttpWriter(model={self.model!r})"
@@ -782,10 +788,12 @@ class HttpWriter:
             request = urllib.request.Request(
                 self._url, data=json.dumps(body).encode("utf-8"), headers=headers
             )
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with self._opener.open(request, timeout=self.timeout) as response:
                 raw = response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
             error = f"HTTP {exc.code}"
+            if 300 <= exc.code < 400:
+                error += ": the endpoint answered with a redirect, which is not followed"
             exc.close()
         except Exception as exc:
             reason = getattr(exc, "reason", None)
