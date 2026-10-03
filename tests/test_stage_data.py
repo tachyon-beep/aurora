@@ -1463,9 +1463,27 @@ def test_lineage_falls_back_to_a_turn_the_note_does_name(tmp_path):
     assert out[0]["turns_lived"] == 63
 
 
-def _fresh_fold(path):
-    data._event_fold_state.pop(path, None)
-    return data._event_fold(path)
+def _full_fold_of_copy(path, tmp_path):
+    """A from-scratch fold of a copy, leaving the live path's cache entry alone."""
+    import shutil
+
+    copy = str(tmp_path / "copy.jsonl")
+    shutil.copyfile(path, copy)
+    try:
+        return data._event_fold(copy)
+    finally:
+        data._event_fold_state.pop(copy, None)
+
+
+def _stream_lanes_of_copy(path, tmp_path, now):
+    import shutil
+
+    copy = str(tmp_path / "lanes-copy.jsonl")
+    shutil.copyfile(path, copy)
+    try:
+        return data.stream_lanes(copy, now=now)
+    finally:
+        data._event_fold_state.pop(copy, None)
 
 
 def _incremental_events(now):
@@ -1505,9 +1523,8 @@ def test_event_fold_incremental_matches_full_fold_across_chunks(tmp_path):
         with open(path, "ab") as f:
             f.write(payload[start:stop])
         incremental = data._event_fold(path)
-        full = _fresh_fold(path)
-        assert incremental == full
-    assert data.stream_lanes(path, now=now) == data.stream_lanes(path, now=now)
+        assert incremental == _full_fold_of_copy(path, tmp_path)
+    assert data.stream_lanes(path, now=now) == _stream_lanes_of_copy(path, tmp_path, now)
     assert data._event_fold(path)["closes"]["core"][0] == (now - 85, now - 80)
 
 
@@ -1544,7 +1561,7 @@ def test_event_fold_survives_in_place_truncation_that_regrows_past_the_offset(tm
 
     incremental = data._event_fold(path)
 
-    assert incremental == _fresh_fold(path)
+    assert incremental == _full_fold_of_copy(path, tmp_path)
     assert set(incremental["lanes"]) == {"other0", "other1"}
 
 
@@ -1573,3 +1590,43 @@ def test_event_fold_does_not_reparse_the_unchanged_prefix(tmp_path, monkeypatch)
     data._event_fold(path)
 
     assert [real_loads(text)["event"] for text in parsed] == ["close", "unbind"]
+
+
+def test_event_fold_tolerates_non_finite_token_counts_without_growing(tmp_path):
+    now = 1_000_000.0
+    path = tmp_path / "events.jsonl"
+    stamp = _event_stamp(now - 10)
+    path.write_text(
+        '{"timestamp": "%s", "event": "close", "stream": "core", "id": "a", "status": 200,'
+        ' "usage": {"total_tokens": 1e999}}\n'
+        '{"timestamp": "%s", "event": "close", "stream": "core", "id": "b", "status": 200,'
+        ' "usage": {"total_tokens": "abc"}}\n' % (stamp, stamp),
+        encoding="utf-8",
+    )
+    sizes = []
+    for _ in range(4):
+        fold = data._event_fold(str(path))
+        sizes.append(len(fold["closes"]["core"][0]))
+    assert sizes == [2, 2, 2, 2]
+    assert fold["closes"]["core"][2] == (0, 0, 0)
+    assert fold == _full_fold_of_copy(str(path), tmp_path)
+
+
+def test_event_fold_drops_cached_state_when_a_merge_raises(tmp_path, monkeypatch):
+    path = tmp_path / "events.jsonl"
+    path.write_text('{"event": "bind", "stream": "aux"}\n', encoding="utf-8")
+    data._event_fold(str(path))
+    with open(path, "a", encoding="utf-8") as f:
+        f.write('{"event": "bind", "stream": "other"}\n')
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("merge failed")
+
+    monkeypatch.setattr(data, "_apply_event_lines", boom)
+    try:
+        data._event_fold(str(path))
+    except RuntimeError:
+        pass
+    assert str(path) not in data._event_fold_state
+    monkeypatch.undo()
+    assert set(data._event_fold(str(path))["lanes"]) == {"aux", "other"}

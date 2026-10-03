@@ -3,6 +3,7 @@ import datetime
 import difflib
 import glob
 import json
+import math
 import os
 import re
 import stat
@@ -1051,7 +1052,9 @@ def _apply_event_lines(state, lines):
                 total = usage.get("total_tokens") if isinstance(usage, dict) else None
                 tokens = (
                     int(total)
-                    if isinstance(total, (int, float)) and not isinstance(total, bool)
+                    if isinstance(total, (int, float))
+                    and not isinstance(total, bool)
+                    and math.isfinite(total)
                     else 0
                 )
                 closes.setdefault(name, []).append((epoch, is_error, tokens))
@@ -1107,7 +1110,11 @@ def _event_fold(path):
                 _event_fold_state.pop(path, None)
                 cached = None
                 continue
-            _apply_event_lines(work, lines)
+            try:
+                _apply_event_lines(work, lines)
+            except BaseException:
+                _event_fold_state.pop(path, None)
+                raise
             after = _event_file_version(path)
             if after is None:
                 _event_fold_state.pop(path, None)
