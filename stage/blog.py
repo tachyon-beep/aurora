@@ -11,6 +11,8 @@ import hashlib
 import html
 import os
 import re
+import time
+from collections import OrderedDict
 
 from stage.data import contained_file, open_contained
 
@@ -18,6 +20,11 @@ POST_READ_BYTES = 65_536
 POSTS_MAX = 1000
 POSTS_PER_PAGE = 10
 SLUG_MAX = 64
+POST_CACHE_MAX = 64
+POST_CACHE_TTL = 300.0
+
+_clock = time.monotonic
+_post_cache = OrderedDict()
 
 # Every class excludes its own closer and is length-capped, so no opener rescans past the next closer.
 _URL = r"[^\s()]{1,2048}(?:\([^\s()]{0,256}\)[^\s()]{0,2048})?"
@@ -368,9 +375,41 @@ def read_post(diode_dir, name):
         return None
     try:
         with handle as f:
+            st = os.fstat(f.fileno())
+            key = (diode_dir, name, st.st_mtime_ns, st.st_size)
+            cached = _cached_post(key)
+            if cached is not None:
+                return cached
             raw = f.read(POST_READ_BYTES + 1)
     except OSError:
         return None
+    post = _render_post(name, raw)
+    _store_post(key, post)
+    return dict(post)
+
+
+def _cached_post(key):
+    """A copy of the rendered post cached under key while it is fresh, else None."""
+    entry = _post_cache.get(key)
+    if entry is None:
+        return None
+    if _clock() - entry[1] >= POST_CACHE_TTL:
+        _post_cache.pop(key, None)
+        return None
+    return dict(entry[0])
+
+
+def _store_post(key, post):
+    _post_cache.pop(key, None)
+    _post_cache[key] = (post, _clock())
+    while len(_post_cache) > POST_CACHE_MAX:
+        try:
+            _post_cache.popitem(last=False)
+        except KeyError:
+            break
+
+
+def _render_post(name, raw):
     truncated = len(raw) > POST_READ_BYTES
     text = raw[:POST_READ_BYTES].decode("utf-8", "replace")
     epoch = _stamp_epoch(name)

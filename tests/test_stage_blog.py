@@ -377,3 +377,38 @@ def test_read_post_with_an_undecodable_filename_still_renders(tmp_path):
 )
 def test_paginate(total, page, expected):
     assert blog.paginate(total, page) == expected
+
+
+def test_post_is_rerendered_after_its_mtime_changes(tmp_path, monkeypatch):
+    diode = tmp_path / "diode"
+    (diode / "blog").mkdir(parents=True)
+    path = diode / "blog" / "20260817_120000_000000.md"
+    path.write_text("# One\n", encoding="utf-8")
+    calls = []
+    real = blog.render_markdown
+    monkeypatch.setattr(blog, "render_markdown", lambda *a, **k: calls.append(1) or real(*a, **k))
+    first = blog.read_post(str(diode), "20260817_120000_000000")
+    again = blog.read_post(str(diode), "20260817_120000_000000")
+    assert first == again and len(calls) == 1
+    path.write_text("# Two\n", encoding="utf-8")
+    os.utime(path, ns=(1, 1))
+    changed = blog.read_post(str(diode), "20260817_120000_000000")
+    assert len(calls) == 2 and changed["title"] == "Two"
+
+
+def test_post_cache_evicts_the_oldest_insertion(monkeypatch):
+    monkeypatch.setattr(blog, "POST_CACHE_MAX", 64)
+    for i in range(65):
+        blog._store_post(("d", f"n{i}", 1, 1), {"name": f"n{i}"})
+    assert len(blog._post_cache) == 64
+    assert ("d", "n0", 1, 1) not in blog._post_cache
+    assert ("d", "n64", 1, 1) in blog._post_cache
+
+
+def test_cached_post_expires_with_the_clock(monkeypatch):
+    now = [10.0]
+    monkeypatch.setattr(blog, "_clock", lambda: now[0])
+    blog._store_post(("d", "n", 1, 1), {"name": "n"})
+    assert blog._cached_post(("d", "n", 1, 1)) == {"name": "n"}
+    now[0] += blog.POST_CACHE_TTL + 1
+    assert blog._cached_post(("d", "n", 1, 1)) is None

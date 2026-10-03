@@ -1,7 +1,9 @@
 import http.client
 import json
 import os
+import socket
 import threading
+import time
 import types
 from urllib.parse import quote
 
@@ -1618,3 +1620,172 @@ def test_the_console_role_needs_no_summary_module(monkeypatch):
 
     assert served == [server.CONSOLE_PORT]
     assert refreshed == []
+
+
+class _StubSocket:
+    def __init__(self):
+        self.sent = b""
+        self.closed = False
+
+    def settimeout(self, value):
+        pass
+
+    def sendall(self, data):
+        self.sent += data
+
+    def shutdown(self, how):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+def _bounded_server(monkeypatch, size):
+    monkeypatch.setattr(server, "MAX_IN_FLIGHT_REQUESTS", size)
+    httpd = server.make_server(0, server.StreamHandler)
+    return httpd
+
+
+def test_handlers_carry_a_socket_timeout():
+    assert server._BaseHandler.timeout == 10
+    assert server.StreamHandler.timeout == 10
+    assert server.ConsoleHandler.timeout == 10
+
+
+def test_full_semaphore_answers_503_without_a_thread(monkeypatch):
+    httpd = _bounded_server(monkeypatch, 1)
+    try:
+        assert httpd._permits.acquire(blocking=False)
+        started = []
+        monkeypatch.setattr(threading.Thread, "start", lambda self: started.append(self))
+        sock = _StubSocket()
+        httpd.process_request(sock, ("127.0.0.1", 1))
+        assert sock.sent.startswith(b"HTTP/1.1 503 ")
+        assert sock.closed
+        assert started == []
+        httpd.shutdown_request(sock)
+        assert httpd._permits.acquire(blocking=False) is False
+        httpd._permits.release()
+    finally:
+        httpd.server_close()
+
+
+def test_failed_thread_start_returns_the_permit(monkeypatch):
+    httpd = _bounded_server(monkeypatch, 2)
+    try:
+        calls = []
+        real_shutdown = httpd.shutdown_request
+        monkeypatch.setattr(
+            httpd, "shutdown_request", lambda r: (calls.append(r), real_shutdown(r))
+        )
+
+        def boom(self):
+            raise RuntimeError("can't start new thread")
+
+        monkeypatch.setattr(threading.Thread, "start", boom)
+        sock = _StubSocket()
+        httpd.process_request(sock, ("127.0.0.1", 1))
+        assert calls == [sock]
+        assert httpd._permits._value == 2
+    finally:
+        httpd.server_close()
+
+
+def test_permit_is_returned_after_handle_error_and_runs_to_the_end(monkeypatch):
+    httpd = _bounded_server(monkeypatch, 2)
+    try:
+        monkeypatch.setattr(httpd, "finish_request", lambda r, a: 1 / 0)
+        monkeypatch.setattr(httpd, "handle_error", lambda r, a: None)
+        sock = _StubSocket()
+        assert httpd._permits.acquire(blocking=False)
+        httpd.process_request_thread(sock, ("127.0.0.1", 1))
+        assert httpd._permits._value == 2
+        assert sock.closed
+    finally:
+        httpd.server_close()
+
+
+def test_cap_is_enforced_over_a_real_socket(monkeypatch):
+    httpd = _bounded_server(monkeypatch, 1)
+    monkeypatch.setattr(server._BaseHandler, "timeout", 3)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    port = httpd.server_address[1]
+    idle = socket.create_connection(("127.0.0.1", port), timeout=3)
+    try:
+        deadline = time.monotonic() + 3
+        while httpd._permits._value != 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert httpd._permits._value == 0
+        probe = socket.create_connection(("127.0.0.1", port), timeout=3)
+        try:
+            assert probe.recv(64).startswith(b"HTTP/1.1 503")
+        finally:
+            probe.close()
+        httpd.shutdown()
+        assert httpd._permits._value == 0
+    finally:
+        idle.close()
+        httpd.server_close()
+
+
+def test_snapshot_builds_once_within_the_window(monkeypatch):
+    now = [100.0]
+    builds = []
+    monkeypatch.setattr(server, "_clock", lambda: now[0])
+    monkeypatch.setattr(server, "stream_snapshot", lambda: builds.append(1) or {"n": len(builds)})
+    assert server.cached_stream_snapshot() == {"n": 1}
+    now[0] += 0.5
+    assert server.cached_stream_snapshot() == {"n": 1}
+    now[0] += 0.6
+    assert server.cached_stream_snapshot() == {"n": 2}
+
+
+def test_request_during_a_build_gets_the_cached_snapshot(monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr(server, "_clock", lambda: now[0])
+    monkeypatch.setattr(server, "stream_snapshot", lambda: {"n": 1})
+    assert server.cached_stream_snapshot() == {"n": 1}
+    now[0] += 5
+    assert server._snapshot_lock.acquire(blocking=False)
+    try:
+        result = []
+        t = threading.Thread(
+            target=lambda: result.append(server.cached_stream_snapshot()), daemon=True
+        )
+        t.start()
+        t.join(2)
+        assert not t.is_alive()
+        assert result == [{"n": 1}]
+    finally:
+        server._snapshot_lock.release()
+
+
+def test_first_request_waits_for_the_single_build(monkeypatch):
+    gate = threading.Event()
+    entered = threading.Event()
+    builds = []
+
+    def slow():
+        builds.append(1)
+        entered.set()
+        gate.wait(5)
+        return {"n": len(builds)}
+
+    monkeypatch.setattr(server, "stream_snapshot", slow)
+    results = []
+    threads = [
+        threading.Thread(
+            target=lambda: results.append(server.cached_stream_snapshot()), daemon=True
+        )
+        for _ in range(2)
+    ]
+    threads[0].start()
+    assert entered.wait(2)
+    threads[1].start()
+    time.sleep(0.1)
+    gate.set()
+    for t in threads:
+        t.join(3)
+        assert not t.is_alive()
+    assert results == [{"n": 1}, {"n": 1}]
+    assert builds == [1]

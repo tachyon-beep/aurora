@@ -94,7 +94,26 @@ def console_token():
     return os.environ.get("STAGE_CONSOLE_TOKEN", "")
 
 
+HANDLER_TIMEOUT_SECONDS = 10
+MAX_IN_FLIGHT_REQUESTS = 32
+SNAPSHOT_TTL_SECONDS = 1.0
+
+_REFUSAL = (
+    b"HTTP/1.1 503 Service Unavailable\r\n"
+    b"Content-Type: text/plain; charset=utf-8\r\n"
+    b"Content-Length: 5\r\n"
+    b"Retry-After: 1\r\n"
+    b"Connection: close\r\n\r\nbusy\n"
+)
+
+_clock = time.monotonic
+_snapshot_lock = threading.Lock()
+_snapshot_cache = None
+
+
 class _BaseHandler(BaseHTTPRequestHandler):
+    timeout = HANDLER_TIMEOUT_SECONDS
+
     def log_message(self, format, *args):
         pass
 
@@ -1092,6 +1111,32 @@ def stream_snapshot():
         return _empty_snapshot(now)
 
 
+def cached_stream_snapshot():
+    """The stream snapshot, rebuilt at most once per SNAPSHOT_TTL_SECONDS.
+
+    One build runs at a time. A caller that finds a build under way is given the
+    last snapshot at once; only when none exists yet does it wait for that build.
+    """
+    global _snapshot_cache
+    entry = _snapshot_cache
+    if entry is not None and _clock() - entry[1] < SNAPSHOT_TTL_SECONDS:
+        return entry[0]
+    if not _snapshot_lock.acquire(blocking=False):
+        entry = _snapshot_cache
+        if entry is not None:
+            return entry[0]
+        _snapshot_lock.acquire()
+    try:
+        entry = _snapshot_cache
+        if entry is not None and _clock() - entry[1] < SNAPSHOT_TTL_SECONDS:
+            return entry[0]
+        snapshot = stream_snapshot()
+        _snapshot_cache = (snapshot, _clock())
+        return snapshot
+    finally:
+        _snapshot_lock.release()
+
+
 def blog_response(query):
     """(status, html) for the blog page; query is the parsed query dict."""
     raw = (query.get("page") or ["1"])[0]
@@ -1135,7 +1180,7 @@ class StreamHandler(_BaseHandler):
         elif route == "/sense":
             self._send(200, sense_page.SENSE_PAGE_HTML, content_type="text/html; charset=utf-8")
         elif route == "/api/stream":
-            self._send(200, json.dumps(stream_snapshot()))
+            self._send(200, json.dumps(cached_stream_snapshot()))
         elif route == "/api/sense":
             self._send(200, json.dumps(sense_snapshot()))
         elif route == "/api/lineage":
@@ -1195,9 +1240,46 @@ class StreamHandler(_BaseHandler):
         self._send_contained(SENSE_DIR, target, "image/jpeg", max_bytes=sensecam.FRAME_MAX_BYTES)
 
 
+class _BoundedServer(ThreadingHTTPServer):
+    """A threading server that holds at most MAX_IN_FLIGHT_REQUESTS handler threads.
+
+    The permit is taken before the thread exists and returned only when the
+    thread's work ends, so the cap bounds threads rather than handlers.
+    """
+
+    def __init__(self, *args, **kwargs):
+        self._permits = threading.BoundedSemaphore(MAX_IN_FLIGHT_REQUESTS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._permits.acquire(blocking=False):
+            self._refuse(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception as exc:
+            self._permits.release()
+            print(f"stage: could not start a request thread: {exc!r}", file=sys.stderr, flush=True)
+            self.shutdown_request(request)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._permits.release()
+
+    def _refuse(self, request):
+        try:
+            request.settimeout(1.0)
+            request.sendall(_REFUSAL)
+        except OSError:
+            pass
+        self.shutdown_request(request)
+
+
 def make_server(port, handler):
-    """A threading HTTP server bound to all interfaces on the given port."""
-    return ThreadingHTTPServer(("0.0.0.0", port), handler)
+    """A bounded threading HTTP server bound to all interfaces on the given port."""
+    return _BoundedServer(("0.0.0.0", port), handler)
 
 
 def stage_role():
