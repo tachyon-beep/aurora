@@ -1095,6 +1095,8 @@ text verbatim wherever the two touch the same sentence.
   selects the host pair, and its key may be empty, which sends no real key. A host key without a
   host URL is ignored.
 - **Multi-host paragraph.**
+  - Name the per-host console split from Task 11: each further host gets `stage_console_n` on a
+    `console_n` network of its own (like `viewer_n`), and cloudflared joins none of them.
   - Add one factual sentence: any host can connect to any host's `core.sock` and rewrite any
     `/llm/consoleN`, because all hosts share one container.
   - Replace "under the same operator-side ceilings" with wording that admits that the `HOSTn_STREAM_*`
