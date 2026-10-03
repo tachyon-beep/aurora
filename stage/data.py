@@ -952,11 +952,44 @@ def diode_activity(diode_dir, limit=8, deaths=None, incarnation=None):
 INFLIGHT_MAX_AGE = 600
 
 
-def _event_lines(path):
-    """Yield the recorder event log in file order without loading it into memory."""
+EVENT_TAIL_BYTES = 256
+
+
+class _EventLogChanged(Exception):
+    """The bytes already folded are no longer the file's leading bytes."""
+
+
+def _event_lines(path, offset=0, end=None, tail=b""):
+    """Yield complete lines of the recorder event log as bytes, file order.
+
+    Reading starts at `offset` and stops at `end` (the size the caller
+    observed); a trailing line without its newline is never yielded. When
+    `tail` is given it must equal the bytes that end at `offset`, both before
+    the lines are read and after the last one, else _EventLogChanged is
+    raised: an in-place truncation that regrew past `offset` is caught here.
+    """
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            yield from f
+        with open(path, "rb") as f:
+            if tail:
+                f.seek(offset - len(tail))
+                if f.read(len(tail)) != tail:
+                    raise _EventLogChanged
+            else:
+                f.seek(offset)
+            remaining = None if end is None else end - offset
+            consumed = 0
+            while remaining is None or consumed < remaining:
+                line = f.readline()
+                if not line.endswith(b"\n"):
+                    break
+                if remaining is not None and consumed + len(line) > remaining:
+                    break
+                consumed += len(line)
+                yield line
+            if tail:
+                f.seek(offset - len(tail))
+                if f.read(len(tail)) != tail:
+                    raise _EventLogChanged
     except OSError:
         return
 
@@ -970,13 +1003,22 @@ def _event_file_version(path):
     return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
-def _parse_event_fold(path):
-    """Fold one complete event-file version into durable and time-indexed state."""
-    lanes = {}
-    opens = {}
-    closes = {}
-    for text in _event_lines(path):
-        line = text.strip()
+def _new_event_state():
+    return {"lanes": {}, "opens": {}, "closes": {}, "indexed": {}, "offset": 0, "tail": b""}
+
+
+def _apply_event_lines(state, lines):
+    """Merge complete event lines into a fold state; returns the bytes consumed."""
+    lanes = state["lanes"]
+    opens = state["opens"]
+    closes = state["closes"]
+    touched = set()
+    consumed = 0
+    tail = state["tail"]
+    for raw in lines:
+        consumed += len(raw)
+        tail = (tail + raw)[-EVENT_TAIL_BYTES:]
+        line = raw.decode("utf-8", errors="replace").strip()
         if not line:
             continue
         try:
@@ -1013,8 +1055,9 @@ def _parse_event_fold(path):
                     else 0
                 )
                 closes.setdefault(name, []).append((epoch, is_error, tokens))
-    indexed_closes = {}
-    for name, entries in closes.items():
+                touched.add(name)
+    for name in touched:
+        entries = closes[name]
         entries.sort(key=lambda entry: entry[0])
         epochs = []
         error_prefix = [0]
@@ -1023,33 +1066,63 @@ def _parse_event_fold(path):
             epochs.append(epoch)
             error_prefix.append(error_prefix[-1] + int(is_error))
             token_prefix.append(token_prefix[-1] + tokens)
-        indexed_closes[name] = (tuple(epochs), tuple(error_prefix), tuple(token_prefix))
-    return {"lanes": lanes, "opens": opens, "closes": indexed_closes}
+        state["indexed"][name] = (tuple(epochs), tuple(error_prefix), tuple(token_prefix))
+    state["offset"] += consumed
+    state["tail"] = tail
+    return consumed
+
+
+def _snapshot_event_state(state):
+    """An immutable-by-convention view, so later folds never mutate what a reader holds."""
+    return {
+        "lanes": {name: dict(lane) for name, lane in state["lanes"].items()},
+        "opens": dict(state["opens"]),
+        "closes": dict(state["indexed"]),
+    }
 
 
 def _event_fold(path):
-    """Folded live-file state, refreshed only when identity or content changes."""
+    """Folded live-file state, parsing only the lines appended since the last call."""
+    empty = {"lanes": {}, "opens": {}, "closes": {}}
     with _event_state_lock:
         version = _event_file_version(path)
         if version is None:
             _event_fold_state.pop(path, None)
-            return {"lanes": {}, "opens": {}, "closes": {}}
+            return empty
         cached = _event_fold_state.get(path)
-        if cached is not None and cached[0] == version:
-            return cached[1]
-        fold = {"lanes": {}, "opens": {}, "closes": {}}
+        if cached is not None and cached["version"] == version:
+            return cached["snapshot"]
+        snapshot = empty
         for _attempt in range(2):
-            fold = _parse_event_fold(path)
+            dev, ino, size = version[0], version[1], version[2]
+            state = cached["state"] if cached is not None else None
+            if state is not None and (
+                cached["version"][:2] != (dev, ino) or size < state["offset"]
+            ):
+                state = None
+            work = state if state is not None else _new_event_state()
+            try:
+                lines = list(_event_lines(path, work["offset"], size, work["tail"]))
+            except _EventLogChanged:
+                _event_fold_state.pop(path, None)
+                cached = None
+                continue
+            _apply_event_lines(work, lines)
             after = _event_file_version(path)
-            if after == version:
-                _event_fold_state[path] = (version, fold)
-                return fold
             if after is None:
                 _event_fold_state.pop(path, None)
-                return {"lanes": {}, "opens": {}, "closes": {}}
+                return empty
+            snapshot = _snapshot_event_state(work)
+            if after == version:
+                _event_fold_state[path] = {"version": version, "state": work, "snapshot": snapshot}
+                return snapshot
+            if after[:2] != (dev, ino) or after[2] < work["offset"]:
+                cached = None
+            else:
+                cached = {"version": version, "state": work, "snapshot": snapshot}
             version = after
         _event_fold_state.pop(path, None)
-        return fold
+        return snapshot
 
 
 def _empty_lane(name):

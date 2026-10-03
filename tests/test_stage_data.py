@@ -1226,8 +1226,8 @@ def _count_event_lines(monkeypatch):
     original = data._event_lines
     count = {"lines": 0}
 
-    def counted(path):
-        for text in original(path):
+    def counted(*args, **kwargs):
+        for text in original(*args, **kwargs):
             count["lines"] += 1
             yield text
 
@@ -1461,3 +1461,115 @@ def test_lineage_falls_back_to_a_turn_the_note_does_name(tmp_path):
     (work / "tombstones" / "incarnation-1.txt").write_text("ended by done() at turn 63.")
     out = data.lineage(str(work), [], now=1786800000.0)
     assert out[0]["turns_lived"] == 63
+
+
+def _fresh_fold(path):
+    data._event_fold_state.pop(path, None)
+    return data._event_fold(path)
+
+
+def _incremental_events(now):
+    stamp = _event_stamp
+    return [
+        {"timestamp": stamp(now - 100), "event": "bind", "stream": "aux"},
+        {"timestamp": stamp(now - 90), "event": "open", "stream": "core", "id": "a"},
+        {
+            "timestamp": stamp(now - 80),
+            "event": "close",
+            "stream": "core",
+            "id": "a",
+            "status": 200,
+            "usage": {"total_tokens": 40},
+        },
+        {"timestamp": stamp(now - 70), "event": "open", "stream": "aux", "id": "b"},
+        {
+            "timestamp": stamp(now - 85),
+            "event": "close",
+            "stream": "core",
+            "id": "c",
+            "status": 500,
+            "usage": {"total_tokens": 7},
+        },
+        {"timestamp": stamp(now - 60), "event": "unbind", "stream": "aux"},
+    ]
+
+
+def test_event_fold_incremental_matches_full_fold_across_chunks(tmp_path):
+    now = 1_000_000.0
+    path = str(tmp_path / "events.jsonl")
+    lines = [json.dumps(e) + "\n" for e in _incremental_events(now)]
+    payload = "".join(lines).encode("utf-8")
+    cuts = [0, len(lines[0]) + 5, len(lines[0]) + len(lines[1]), len(payload) - 3, len(payload)]
+    open(path, "wb").close()
+    for start, stop in zip(cuts, cuts[1:]):
+        with open(path, "ab") as f:
+            f.write(payload[start:stop])
+        incremental = data._event_fold(path)
+        full = _fresh_fold(path)
+        assert incremental == full
+    assert data.stream_lanes(path, now=now) == data.stream_lanes(path, now=now)
+    assert data._event_fold(path)["closes"]["core"][0] == (now - 85, now - 80)
+
+
+def test_event_fold_holds_back_a_partial_trailing_line(tmp_path):
+    now = 1_000_000.0
+    path = tmp_path / "events.jsonl"
+    first = json.dumps({"timestamp": _event_stamp(now), "event": "bind", "stream": "aux"})
+    path.write_text(first + "\n" + '{"timestamp": "x", "event": "bi', encoding="utf-8")
+    fold = data._event_fold(str(path))
+    assert set(fold["lanes"]) == {"aux"}
+    assert data._event_fold_state[str(path)]["state"]["offset"] == len(first) + 1
+    with open(path, "a", encoding="utf-8") as f:
+        f.write('nd", "stream": "late"}\n')
+    assert set(data._event_fold(str(path))["lanes"]) == {"aux", "late"}
+
+
+def test_event_fold_survives_in_place_truncation_that_regrows_past_the_offset(tmp_path):
+    now = 1_000_000.0
+    path = str(tmp_path / "events.jsonl")
+    events = _incremental_events(now)
+    with open(path, "w", encoding="utf-8") as f:
+        for e in events[:3]:
+            f.write(json.dumps(e) + "\n")
+    data._event_fold(path)
+    inode = os.stat(path).st_ino
+    offset = data._event_fold_state[path]["state"]["offset"]
+    # Truncate in place and refill with different, larger content before the next fold.
+    replacement = [dict(e, stream="other" + str(i % 2)) for i, e in enumerate(events * 3)]
+    with open(path, "w", encoding="utf-8") as f:
+        for e in replacement:
+            f.write(json.dumps(e) + "\n")
+    assert os.stat(path).st_ino == inode
+    assert os.path.getsize(path) > offset
+
+    incremental = data._event_fold(path)
+
+    assert incremental == _fresh_fold(path)
+    assert set(incremental["lanes"]) == {"other0", "other1"}
+
+
+def test_event_fold_does_not_reparse_the_unchanged_prefix(tmp_path, monkeypatch):
+    now = 1_000_000.0
+    path = str(tmp_path / "events.jsonl")
+    events = _incremental_events(now)
+    with open(path, "w", encoding="utf-8") as f:
+        for e in events[:4]:
+            f.write(json.dumps(e) + "\n")
+    parsed = []
+    real_loads = json.loads
+
+    def counting_loads(text, *args, **kwargs):
+        parsed.append(text)
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(data.json, "loads", counting_loads)
+    data._event_fold(path)
+    assert len(parsed) == 4
+    with open(path, "a", encoding="utf-8") as f:
+        for e in events[4:]:
+            f.write(json.dumps(e) + "\n")
+    parsed.clear()
+
+    data._event_fold(path)
+
+    assert [real_loads(text)["event"] for text in parsed] == ["close", "unbind"]
