@@ -257,6 +257,7 @@ internet for OBS or viewers, run a Cloudflare Tunnel pointing at `http://localho
 | `scripts/build_garden.py` / `requirements-agent.txt` | Builds the two-document read-only garden and defines the lean package set installed in the harness image. |
 | `scripts/build_console_seed.py` | Builds the default llm console from the operator's stream allow lists and ceilings. |
 | `scripts/verify_container.sh` | Verifies containment invariants against a running stack. |
+| `scripts/history.py` / `aurora_history/` | The agent history page, an operator tool run on the host (not shipped into any image). |
 | `site/` | The project landing page, deployed to GitHub Pages by `.github/workflows/pages.yml`. |
 | `tests/` | Test suite (not shipped into any image). |
 | `docs/` | Design specs and implementation plans. |
@@ -274,6 +275,32 @@ A local virtualenv is used for tests and linting (the containers themselves need
 
 The harness code is standard-library-first; the only third-party dependencies are the agent's model
 client and a small set of curated packages baked into the image.
+
+### Agent history page
+
+```bash
+python scripts/history.py                      # http://127.0.0.1:8098/history
+python scripts/history.py --enable-summaries   # also write a summary of each ended life
+python scripts/history.py --summaries status   # or retry / resume; starts nothing
+python scripts/history.py --demo /tmp/history-demo
+```
+
+`scripts/history.py` serves the agent history page: any life of any host, read as a stream of
+turns, tool calls and self-edits, with every recorded entry available as evidence on demand. When
+summaries are enabled, it also writes an AI summary of each ended life that cites the entries it
+rests on. Each host tab of `scripts/overview.py` links to it.
+
+It runs on the host, not in the stack. It reads each host's stage console with
+`HOSTn_STAGE_CONSOLE_TOKEN` (or `STAGE_CONSOLE_TOKEN`), and it holds those tokens and the optional
+summary key, all read from `.env`. The summary model is the stage's summary model, falling back to
+the pump's. The page writes only under `$XDG_STATE_HOME/aurora-history`, mounts no volume, and is
+shipped into no image. Summaries are written when a life ends, so they need the service running at
+that time: run it as a long-lived operator service, not only while the page is open. `--demo DIR`
+serves fixture data and uses no console, no `.env` and no model.
+
+The live file is read through a console route that is new in the stage. Until the stage image is
+rebuilt (`docker compose build stage`) and the stage container recreated, the page indexes archives
+and tombstones but reports the live file as unavailable.
 
 ---
 
