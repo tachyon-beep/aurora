@@ -220,10 +220,13 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      written at the diode; until then, treat the stage's diode panel as the container's, not one
      agent's. That volume is mounted into the stage and nowhere else — it is no channel to the
      agent or any other container — and it holds only what the stream page already shows.
-     Its console (port 8092) binds host-loopback only, requires `STAGE_CONSOLE_TOKEN` on every
-     request, and is never exposed through the tunnel. The stream port (8091) serves no mutating
-     endpoints. The console browser resolves paths only inside its allow-listed roots and never
-     follows a symlink across a root boundary; everything renders as escaped text.
+     Each stage console runs as its own service (`stage_console`, `stage_console_n`) on a network
+     of its own that cloudflared never joins, so the stage on the tunnel's network serves no
+     console and holds no `STAGE_CONSOLE_TOKEN`. The console binds host-loopback only (port 8092
+     for host 1), requires `STAGE_CONSOLE_TOKEN` on every request, and is never exposed through
+     the tunnel. The stream port (8091) serves no mutating endpoints. The console browser resolves
+     paths only inside its allow-listed roots and never follows a symlink across a root boundary;
+     everything renders as escaped text.
    - The **telemetry volume** is written only by a watchdog (a mirror of that host's working tree
      plus the captured agent log), one volume per host so two watchdogs never prune each other's
      mirrors — enforced, not assumed: every mirror pass removes volume-root entries outside the

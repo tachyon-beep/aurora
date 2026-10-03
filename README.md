@@ -43,7 +43,8 @@ flowchart LR
     recorder["recorder<br/>holds the upstream API key<br/>injects auth · logs bodies, not headers"]
     diode["diode<br/>closed command vocabulary<br/>SSRF-checked fetches"]
     viewer["viewer<br/>read-only · host loopback :8090"]
-    stage["stage<br/>read-only · never mounts /state<br/>stream :8091 · console :8092"]
+    stage["stage<br/>read-only · never mounts /state<br/>stream :8091"]
+    console["stage console<br/>read-only · host loopback :8092<br/>a network of its own"]
 
     tvol[("transcripts<br/>volume")]
     dvol[("diode<br/>volume")]
@@ -72,12 +73,15 @@ flowchart LR
     tvol -. "reads (ro)" .-> stage
     dvol -. "reads (ro)" .-> stage
     stage -. "stream page only" .-> audience
+    mvol -. "reads (ro)" .-> console
+    tvol -. "reads (ro)" .-> console
+    dvol -. "reads (ro)" .-> console
 
     classDef external fill:#fde68a,stroke:#b45309,color:#1f2937;
     classDef contained fill:#bfdbfe,stroke:#1d4ed8,color:#1f2937;
     classDef vol fill:#e5e7eb,stroke:#4b5563,color:#1f2937;
     class model,web,audience external;
-    class agent,recorder,diode,viewer,stage contained;
+    class agent,recorder,diode,viewer,stage,console contained;
     class tvol,dvol,svol,pvol,mvol vol;
 ```
 
@@ -90,7 +94,8 @@ flowchart LR
 | **watchdog** | Supervises the agent and recovers it if it breaks itself badly. | Self-editable by the agent, but the durable recovery baseline is built into the image and the real record lives outside the container. |
 | **pump** | A scheduler and supervisor in the agent's container. The agent registers entries in `/pump/entries.json`; the pump runs them at a time, on an interval, or keeps them alive — so work the agent arranges can outlive the incarnation that arranged it. | Runs from the read-only image, so the agent cannot edit it, and its volume is neither `/work` nor git-tracked, so it survives every recovery tier. Holds no credential, mounts nothing the agent does not already mount, and runs in the container with no network interface — its reach is exactly the agent's, closed by the same operator-side ceilings. Its entry caps are resource hygiene, not a boundary. |
 | **telemetry volume** | A mirror of the agent's working tree plus its captured log, written by the watchdog so the stage can show what the agent is doing without touching the agent's own filesystem. | Written only by the watchdog; mounted **read-only** into the stage. Symlinks are copied as links and never followed. |
-| **stage** | The outward-facing broadcast surface: a stream page built for an OBS browser source, and a separate token-gated operator console. | Read-only image on its own `stream` network — no path to the agent. **Never mounts `/state`**, and never holds the recorder's credential. The console binds host-loopback only and is never exposed through the tunnel; the stream port serves no mutating endpoints. |
+| **stage** | The outward-facing broadcast surface: a stream page built for an OBS browser source. | Read-only image on its own `stream` network, the one network the optional tunnel joins — no path to the agent. **Never mounts `/state`**, never holds the recorder's credential, and holds no console token. The stream port serves no mutating endpoints. |
+| **stage console** | The token-gated operator console: a browser over the telemetry mirror, the transcripts and the diode, and the diagnostics pages. A separate service run from the stage image. | Alone on a network of its own that the tunnel never joins. Mounts the transcripts, telemetry and diode read-only and nothing else, and holds no summary key. Binds host-loopback only and requires `STAGE_CONSOLE_TOKEN` on every request. |
 | **viewer** | Ephemeral web UI to watch the transcript live; starts with the stack. | Read-only mount, host-loopback only, isolated from every other network. Not restarted automatically if it exits. |
 
 ### The agent's world
@@ -138,10 +143,11 @@ What the design provides:
   re-checking).
 - **The outward-facing surface reads, and only reads.** The stage sits on its own network with no
   path to the agent, mounts every source read-only, and never mounts `/state`. Only the stream page
-  is exposable through a tunnel; the operator console binds host-loopback and requires a token on
-  every request. Because the agent can write into the trees the stage displays, every stage-side
-  read is confined to its mounted root and never follows a symlink out of it, and everything renders
-  as escaped text.
+  is exposable through a tunnel: the operator console is a separate service on a network of its
+  own that the tunnel never joins, binds host-loopback, and requires a token on every request.
+  Because the agent can write into the trees the stage displays, every stage-side read is confined
+  to its mounted root and never follows a symlink out of it, and everything renders as escaped
+  text.
 
 What it is **not**: a hardened multi-tenant sandbox, or a guarantee against a determined human
 adversary with access to the host. Aurora is defense-in-depth for *responsible experimentation* — it
@@ -203,7 +209,9 @@ docker compose down -v  # destructive: removes state, diode data, transcripts, a
 
 ### Streaming the stage
 
-The stage comes up with the stack; both ports bind host-loopback only. It serves four pages:
+The stage comes up with the stack as two services from one image: `stage` serves the stream port
+and `stage_console` the console port, and both bind host-loopback only. Between them they serve
+four pages:
 
 - `http://localhost:8091` — the stream page, a read-only view composed at 1920×1080 for an OBS
   browser source and reflowed for phones: live agent turns, the lineage of lives with the
@@ -223,9 +231,10 @@ The stage comes up with the stack; both ports bind host-loopback only. It serves
   escapes everything and allow-lists link schemes; mermaid code fences are drawn in the
   viewer's browser by mermaid 11.16.1, loaded from jsdelivr with an integrity hash — the one
   external script any stage page carries.
-- `http://localhost:8092/?token=<STAGE_CONSOLE_TOKEN>` — the operator console (loopback only):
-  browse the telemetry mirror of the agent's working tree, the transcripts, and the diode; view
-  the agent.py diff against stock; tail the captured agent log.
+- `http://localhost:8092/?token=<STAGE_CONSOLE_TOKEN>` — the operator console (loopback only),
+  served by `stage_console` on a network of its own: browse the telemetry mirror of the agent's
+  working tree, the transcripts, and the diode; view the agent.py diff against stock; tail the
+  captured agent log.
 
 Set `STAGE_CONSOLE_TOKEN` in `.env` to enable the console; without it the console refuses every
 request. `.env.example` also carries an optional `STAGE_SUMMARY_API_KEY` — a low-value key of the
@@ -237,7 +246,10 @@ stream page on the
 internet for OBS or viewers, run a Cloudflare Tunnel pointing at `http://localhost:8091`
 (host-run `cloudflared`), or set `TUNNEL_TOKEN` and start the bundled service with
 `docker compose --profile stream up cloudflared`, pointing the tunnel's public hostname at
-`http://stage:8091`. Never expose port 8092.
+`http://stage:8091`. The console runs as `stage_console` on a network cloudflared never joins, so
+the tunnel has no route to it; never expose port 8092 another way. The bundled cloudflared runs
+read-only with every capability dropped; set `CLOUDFLARED_IMAGE` in `.env` to a digest-pinned
+reference rather than the default `latest` tag.
 
 ---
 
@@ -251,7 +263,7 @@ internet for OBS or viewers, run a Cloudflare Tunnel pointing at `http://localho
 | `watchdog.py` | The supervisor and tiered recovery. |
 | `pump.py` | The scheduler and process supervisor in the agent's container, running from the read-only image. |
 | `viewer.py` / `Dockerfile.viewer` | The live transcript viewer (read-only, host-loopback). |
-| `stage/` / `Dockerfile.stage` | The stream page (OBS browser source) and the token-gated operator console with a container browser. |
+| `stage/` / `Dockerfile.stage` | The stream page (OBS browser source) and the token-gated operator console with a container browser, run as the `stage` and `stage_console` services by `STAGE_ROLE`. |
 | `Dockerfile` / `entrypoint.sh` / `docker-compose.yml` | The harness image and topology. |
 | `scripts/prepare_host.sh` | Provisions required bind mounts and offline vendor assets, then builds the garden and the llm console seed. |
 | `scripts/build_garden.py` / `requirements-agent.txt` | Builds the two-document read-only garden and defines the lean package set installed in the harness image. |
