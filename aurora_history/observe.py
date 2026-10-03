@@ -26,7 +26,7 @@ RESPONSE = "response"
 
 @dataclass(frozen=True)
 class Observed:
-    """One message of a request; pos is its 0-based index in the request's messages."""
+    """One message of a request; pos is its 0-based index in Record.messages."""
 
     pos: int
     role: str
@@ -95,14 +95,19 @@ def _results_by_id(messages: list[dict], window: list[int]) -> dict[str, list[in
 
 
 def _anchor(prev: Record, messages: list[dict], window: list[int]) -> int | None:
-    """The previous reply's position, which can only be the last assistant message."""
+    """The previous reply's position, which can only be the last assistant message.
+
+    A reply without calls is matched by the content the chassis stores for it in the
+    history: the response text, else the reasoning, else the empty string.
+    """
     last = next((i for i in reversed(window) if _role(messages[i]) == "assistant"), None)
     if last is None:
         return None
     ids = _call_ids(messages[last])
     if prev.calls:
         return last if ids == {call.call_id for call in prev.calls} else None
-    if not ids and message_text(messages[last]) == prev.output:
+    stored = prev.output or prev.reasoning or ""
+    if not ids and message_text(messages[last]) == stored:
         return last
     return None
 
@@ -182,6 +187,7 @@ def observe(prev: Record | None, cur: Record) -> Observation:
                 differently(i, prev_rest[x])
             else:
                 status[i] = NEW
+        # An occurrence shown differently was still sent; only input occurrences count.
         not_sent_again = sum(
             1
             for x, j in enumerate(prev_rest)

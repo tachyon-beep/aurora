@@ -40,13 +40,15 @@ def _result(call_id, content, name="list_dir"):
     return {"role": "tool", "tool_call_id": call_id, "name": name, "content": content}
 
 
-def _record(messages, *call_ids, content=None, refused=False, name="list_dir"):
+def _record(messages, *call_ids, content=None, reasoning=None, refused=False, name="list_dir"):
     """A loop entry sending messages; its reply makes the given calls, or it is refused."""
     request = {"model": "m", "messages": messages, "tools": [_tool("list_dir")]}
     if refused:
         response = {"error": {"message": "Rate limit exceeded", "code": 429}}
     else:
         reply = {"role": "assistant", "content": content}
+        if reasoning is not None:
+            reply["reasoning_content"] = reasoning
         if call_ids:
             reply["tool_calls"] = _calls(call_ids, name)
         response = {"choices": [{"index": 0, "message": reply}]}
@@ -95,6 +97,30 @@ def test_reply_without_calls_anchors_by_content():
 
     assert _statuses(obs)[-2:] == ["response", "new"]
     assert (obs.new, obs.ambiguous, obs.not_sent_again) == (1, 0, 0)
+
+
+def test_reply_with_only_reasoning_anchors_by_stored_reasoning():
+    """The chassis stores content or reasoning or "" as the history message's content."""
+    window = [SYSTEM, USER, _assistant("c1"), _result("c1", LISTING)]
+    prev = _record(window, content="", reasoning="Nothing further to check.")
+    assert prev.output is None
+    cur = _record(window + [_assistant(content="Nothing further to check."), NOTICE])
+
+    obs = observe(prev, cur)
+
+    assert _statuses(obs)[-2:] == ["response", "new"]
+    assert (obs.new, obs.ambiguous, obs.not_sent_again) == (1, 0, 0)
+
+
+def test_reply_with_no_text_anchors_on_empty_content():
+    window = [SYSTEM, USER, _assistant("c1"), _result("c1", LISTING)]
+    prev = _record(window, content=None)
+    cur = _record(window + [_assistant(content=""), NOTICE])
+
+    obs = observe(prev, cur)
+
+    assert _statuses(obs)[-2:] == ["response", "new"]
+    assert (obs.new, obs.ambiguous) == (1, 0)
 
 
 def test_identical_retry_observes_nothing():
