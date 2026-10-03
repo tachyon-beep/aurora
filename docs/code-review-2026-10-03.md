@@ -777,3 +777,22 @@ If it is not, those issues should be reopened. Three issues do not match the cod
 - `aurora-c6f5c875b0` (R15) is still **in progress**.
 - `aurora-6e074f0210` (diode read-then-clear) is still **triage**, although `bf228b8` closed the
   window.
+
+### A.8 Operator decisions (2026-10-03)
+
+| id | decision | outcome |
+|----|----------|---------|
+| Q1 | the prompt edit | Minimal fix applied (true self-evaluator line, exhaustion sentence restored, provenance clause restored, typos fixed), with a softer closing line restored ("…record what you changed and why"). |
+| Q2 | recorder sources location | The recorder sources move out of `/opt/agent` to `/usr/local/lib/aurora` (Task 2). |
+| Q3 | the `.weft` entries | They stay open, with the false count and the typos fixed. |
+| Q4 | 401 and 403 handling | 401 pauses like 402 (transient, exit 44); 403 unchanged (Task 3). |
+| Q5 | blog publication | A stage-side `STAGE_PUBLISH_BLOG` switch, default on (Task 4). |
+| Q6 | invariant 2 | Restated as "true, complete, unassigned", with the voiced surfaces enumerated (prompts, `.weft`, `blind_eternities.txt`); there is no generic falsified-claim test, but the garden figures are derived instead (Task 6). |
+| Q7 | the polls spec | To be revised now (the draft is a separate document for operator review). |
+| cloudflared | image pin | Pinned to `cloudflare/cloudflared@sha256:072c067d25ccbe61d46e18f0d0723255f2bb5304f7317caa95b27031520ff92c` (pulled 2026-10-03; image created 2026-09-24; runs as uid 65532) (Task 2). |
+| garden figures | derivation | The cpu, memory, process and working-tree figures are derived from compose and the generator (Task 6). |
+| docstrings | `compact` and `done` | The `compact` docstring is fixed; `done` stays as it is (Task 3). |
+| `reasoning_effort: minimal` | chassis levels | Added to the chassis levels (Task 3). |
+| D1 | agent history page | Plan now, build after a deploy window; transcripts are kept forever and bounded by quota only (the plan is a separate document). |
+| R17 | further-host resources | Further hosts get a 4g working tree and the agent `mem_limit` gains 4g per further host; recorders warn when a further host's core key is the shared global (Task 5). |
+| follow-ups | tracker | `aurora-5bf0b06904` (`/diode/output` as a file) and `aurora-b1b9d5d218` (watchdog git return codes) filed; `aurora-6e074f0210` closed as an accepted residual. |

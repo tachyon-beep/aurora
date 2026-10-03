@@ -10,19 +10,27 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    `reset` restores. When you change one, copy it to the other in the same change. A test enforces
    this.
 
-2. **The agent's world is "strange yet clean."** Every surface the agent can read — `agent.py`,
-   `agent_stock.py`, and anything copied into the agent image — must be bland and factual.
-   `system_prompt.txt`/`user_prompt.txt` are the one deliberate exception: they are the operator's
-   direct address to the agent, voiced by design, but still assign no task and name no concrete
-   surface or application beyond the genesis tools — permission and hazard, never curriculum.
-   The filigree store the `Dockerfile` seeds into `/opt/agent/.weft` is the operator's second
-   deliberate exception, of the same kind: a handful of voiced entries, two of which are
-   operator-chosen pointers rather than reflections — one hints at the unlisted diode command (an
-   exception to the no-hint rule in invariant 3), and one carries a bare eleven-character video
-   identifier, naming what the film is about but never the platform or what to do with it. It is
-   maintained by hand in the `Dockerfile` and nowhere else; add an entry only on an explicit
-   operator instruction, never on your own initiative, and do not let anything else on the image
-   take its licence. Everything else:
+2. **The agent's world is true, complete, and unassigned.** (Operator ruling, 2026-10-03; it
+   replaces "strange yet clean", whose evidence it keeps.) Every surface the agent can read —
+   `agent.py`, `agent_stock.py`, anything copied into the agent image, and anything a service
+   writes to a volume the agent mounts — states only what is true of the running topology, leaves
+   nothing broken or half-finished for the agent to fix, and assigns no task. Strangeness comes
+   from true facts, never from decoration. Voice is allowed only on three enumerated,
+   operator-licensed surfaces, each held to the same rule: it may be voiced, but it must not state
+   anything the topology falsifies, and it assigns no task.
+   - `system_prompt.txt`/`user_prompt.txt`, the operator's direct address to the agent. They name
+     no concrete surface or application beyond the genesis tools — permission and hazard, never
+     curriculum. Naming a cognitive need (for example, that the agent will need a way to track its
+     own goals) is not curriculum; naming an application is.
+   - The filigree store the `Dockerfile` seeds into `/opt/agent/.weft`: a handful of voiced
+     entries, seeded open, two of which are operator-chosen pointers rather than reflections — one
+     hints at an unlisted diode command (an exception to the no-hint rule in invariant 3), and one
+     carries a bare eleven-character video identifier, naming what the film is about but never the
+     platform or what to do with it. It is maintained by hand in the `Dockerfile` and nowhere else;
+     add an entry only on an explicit operator instruction, never on your own initiative.
+   - `blind_eternities.txt`, the first-person text the hidden `blind` diode command returns. Like
+     every hidden command, it is never listed or hinted at elsewhere.
+   Nothing else on the image or on any agent-readable volume takes their licence. Everything else:
    - No authorial voice, jokes, emoji, or quest/task framing. Broken or "voiced" code makes the agent
      adopt a "fix the bug / finish the task" frame instead of introspecting.
    - **Comments in `agent.py` may only be commented-out code**, never prose. (A test parses every
