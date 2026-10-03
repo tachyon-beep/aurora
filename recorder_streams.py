@@ -213,20 +213,42 @@ def _split_models(name):
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+def _resolve_pair(host_url, host_key, global_url, global_key, default):
+    """Return the (base_url, api_key) pair an upstream resolves to.
+
+    A non-empty host_url selects the host pair, and host_key goes with it
+    even when empty. Otherwise the global pair applies; when global_url is
+    empty too, base_url is empty and default is the key. A host_key without
+    a host_url is ignored.
+    """
+    host_url = (host_url or "").strip()
+    if host_url:
+        return host_url, host_key or ""
+    global_url = (global_url or "").strip()
+    if global_url:
+        return global_url, global_key or ""
+    return "", default or ""
+
+
 def stream_credential_present():
     """True when the recorder can serve declared streams at all.
 
     Declared streams forward to their own upstream, separate from core.sock's.
-    With STREAM_BASE_URL set that upstream is explicit and its key may legitimately
+    With STREAM_BASE_URL (or HOST_STREAM_BASE_URL) set that upstream is explicit and its key may legitimately
     be empty, exactly as a no-auth local server is allowed for core.sock.
     Otherwise the upstream is OpenRouter and its key is required: without it no
     stream can be served, so declarations are rejected and the permitted-model
     list is published empty rather than as usable, leaving no socket whose
     requests could only relay authentication failures.
     """
-    if os.environ.get("STREAM_BASE_URL", "").strip():
-        return True
-    return bool(os.environ.get("OPENROUTER_API_KEY", "").strip())
+    base, key = _resolve_pair(
+        os.environ.get("HOST_STREAM_BASE_URL"),
+        os.environ.get("HOST_STREAM_API_KEY"),
+        os.environ.get("STREAM_BASE_URL"),
+        os.environ.get("STREAM_API_KEY"),
+        os.environ.get("OPENROUTER_API_KEY", ""),
+    )
+    return bool(base) or bool(key.strip())
 
 
 def permitted_models():

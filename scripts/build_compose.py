@@ -71,16 +71,20 @@ def _recorder(n: int) -> str:
     entrypoint: ["python", "/opt/agent/proxy.py"]
     environment:
       OPENROUTER_API_KEY: {fallback(n, "OPENROUTER_API_KEY")}
-      LLM_BASE_URL: {fallback(n, "LLM_BASE_URL")}
-      LLM_API_KEY: {fallback(n, "LLM_API_KEY")}
+      LLM_BASE_URL: ${{LLM_BASE_URL:-}}
+      LLM_API_KEY: ${{LLM_API_KEY:-}}
+      HOST_LLM_BASE_URL: ${{HOST{n}_LLM_BASE_URL:-}}
+      HOST_LLM_API_KEY: ${{HOST{n}_LLM_API_KEY:-}}
       STREAM_HOURLY_MAX: {fallback(n, "STREAM_HOURLY_MAX")}
       STREAM_TOKEN_HOURLY_MAX: {fallback(n, "STREAM_TOKEN_HOURLY_MAX")}
       STREAM_TOKEN_GLOBAL_HOURLY_MAX: {fallback(n, "STREAM_TOKEN_GLOBAL_HOURLY_MAX")}
       STREAM_REASONING_ALLOWANCE: {fallback(n, "STREAM_REASONING_ALLOWANCE")}
       STREAM_MODEL_ALLOW_TEXT: {fallback(n, "STREAM_MODEL_ALLOW_TEXT")}
       STREAM_MODEL_ALLOW_VISION: {fallback(n, "STREAM_MODEL_ALLOW_VISION")}
-      STREAM_BASE_URL: {fallback(n, "STREAM_BASE_URL")}
-      STREAM_API_KEY: {fallback(n, "STREAM_API_KEY")}
+      STREAM_BASE_URL: ${{STREAM_BASE_URL:-}}
+      STREAM_API_KEY: ${{STREAM_API_KEY:-}}
+      HOST_STREAM_BASE_URL: ${{HOST{n}_STREAM_BASE_URL:-}}
+      HOST_STREAM_API_KEY: ${{HOST{n}_STREAM_API_KEY:-}}
       STREAM_UPSTREAM_URL: {fallback(n, "STREAM_UPSTREAM_URL")}
       TRANSCRIPT_DIR: /transcripts
       AGENT_CONSOLE_FILE: /llm/console{n}/console.json

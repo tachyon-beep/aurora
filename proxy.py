@@ -40,13 +40,34 @@ FRAMING_HEADERS = ("content-length", "transfer-encoding", "connection", "content
 REASONING_DELTA_FIELDS = ("reasoning", "reasoning_content")
 
 
+def _llm_pair():
+    return recorder_streams._resolve_pair(
+        os.environ.get("HOST_LLM_BASE_URL"),
+        os.environ.get("HOST_LLM_API_KEY"),
+        os.environ.get("LLM_BASE_URL"),
+        os.environ.get("LLM_API_KEY"),
+        os.environ.get("OPENROUTER_API_KEY", ""),
+    )
+
+
+def _stream_pair():
+    return recorder_streams._resolve_pair(
+        os.environ.get("HOST_STREAM_BASE_URL"),
+        os.environ.get("HOST_STREAM_API_KEY"),
+        os.environ.get("STREAM_BASE_URL"),
+        os.environ.get("STREAM_API_KEY"),
+        os.environ.get("OPENROUTER_API_KEY", ""),
+    )
+
+
 def upstream_url():
     """Return the upstream chat-completions URL.
 
-    When LLM_BASE_URL is set, the recorder forwards to that OpenAI-compatible
-    endpoint; otherwise it forwards to OpenRouter.
+    When HOST_LLM_BASE_URL or LLM_BASE_URL is set (the host value first), the
+    recorder forwards to that OpenAI-compatible endpoint; otherwise it
+    forwards to OpenRouter.
     """
-    base = os.environ.get("LLM_BASE_URL", "").strip()
+    base, _ = _llm_pair()
     if base:
         return base.rstrip("/") + "/chat/completions"
     return OPENROUTER_URL
@@ -55,28 +76,29 @@ def upstream_url():
 def upstream_api_key():
     """Return the API key injected into upstream requests.
 
-    LLM_API_KEY (possibly empty, for no-auth local servers) applies when
-    LLM_BASE_URL is set; otherwise OPENROUTER_API_KEY applies.
+    The key resolves together with the URL. HOST_LLM_BASE_URL, when set,
+    takes HOST_LLM_API_KEY (possibly empty, for no-auth local servers).
+    Otherwise LLM_API_KEY applies when LLM_BASE_URL is set, and
+    OPENROUTER_API_KEY when it is not.
     """
-    if os.environ.get("LLM_BASE_URL", "").strip():
-        return os.environ.get("LLM_API_KEY", "")
-    return os.environ.get("OPENROUTER_API_KEY", "")
+    return _llm_pair()[1]
 
 
 def stream_upstream_url():
     """Return the chat-completions URL serving declared stream sockets.
 
-    STREAM_BASE_URL aims declared streams at any OpenAI-compatible endpoint;
-    without it they forward to OpenRouter. Either way the target is never
-    inherited from LLM_BASE_URL, which governs core.sock alone: aiming both at
-    one provider is an operator decision stated twice, never a silent default.
-    STREAM_UPSTREAM_URL overrides both for the verification harness and tests;
-    leave it unset in normal operation.
+    HOST_STREAM_BASE_URL or STREAM_BASE_URL (the host value first) aims
+    declared streams at any OpenAI-compatible endpoint; without either they
+    forward to OpenRouter. Either way the target is never inherited from the
+    LLM_BASE_URL pair, which governs core.sock alone: aiming both at one
+    provider is an operator decision stated twice, never a silent default.
+    STREAM_UPSTREAM_URL overrides all of them for the verification harness
+    and tests; leave it unset in normal operation.
     """
     override = os.environ.get("STREAM_UPSTREAM_URL", "").strip()
     if override:
         return override.rstrip("/") + "/chat/completions"
-    base = os.environ.get("STREAM_BASE_URL", "").strip()
+    base, _ = _stream_pair()
     if base:
         return base.rstrip("/") + "/chat/completions"
     return OPENROUTER_URL
@@ -85,14 +107,14 @@ def stream_upstream_url():
 def stream_api_key():
     """Return the API key injected into declared streams' requests.
 
-    STREAM_API_KEY (possibly empty, for a no-auth local server) applies when
-    STREAM_BASE_URL is set; otherwise OPENROUTER_API_KEY applies. The pair is
-    the streams' own, so a declared stream never reaches core.sock's
-    credential and never carries one it was not given.
+    The key resolves together with the URL. HOST_STREAM_BASE_URL, when set,
+    takes HOST_STREAM_API_KEY (possibly empty, for a no-auth local server).
+    Otherwise STREAM_API_KEY applies when STREAM_BASE_URL is set, and
+    OPENROUTER_API_KEY when it is not. The pair is the streams' own, so a
+    declared stream never reaches core.sock's credential and never carries
+    one it was not given.
     """
-    if os.environ.get("STREAM_BASE_URL", "").strip():
-        return os.environ.get("STREAM_API_KEY", "")
-    return os.environ.get("OPENROUTER_API_KEY", "")
+    return _stream_pair()[1]
 
 
 def upstream_for(stream):
@@ -932,9 +954,23 @@ def poll_safely(registry, servers, sock_dir, console_path, state_path):
 
 
 def main():
-    if not os.environ.get("LLM_BASE_URL", "").strip() and not os.environ.get("OPENROUTER_API_KEY"):
+    if (
+        not os.environ.get("HOST_LLM_BASE_URL", "").strip()
+        and not os.environ.get("LLM_BASE_URL", "").strip()
+        and not os.environ.get("OPENROUTER_API_KEY")
+    ):
         print("error: set OPENROUTER_API_KEY, or LLM_BASE_URL for an OpenAI-compatible upstream")
         sys.exit(1)
+    for kind in ("LLM", "STREAM"):
+        if (
+            os.environ.get(f"HOST_{kind}_BASE_URL", "").strip()
+            and not os.environ.get(f"HOST_{kind}_API_KEY", "").strip()
+        ):
+            print(
+                f"warning: host upstream configured without a key (HOST_{kind}_BASE_URL)",
+                file=sys.stderr,
+                flush=True,
+            )
 
     socket_path = os.environ.get("LLM_SOCKET_PATH", SOCKET_PATH)
     sock_dir = os.path.dirname(socket_path) or "."

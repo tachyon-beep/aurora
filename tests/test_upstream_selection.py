@@ -16,6 +16,10 @@ def clean_env(monkeypatch):
         "STREAM_UPSTREAM_URL",
         "STREAM_BASE_URL",
         "STREAM_API_KEY",
+        "HOST_LLM_BASE_URL",
+        "HOST_LLM_API_KEY",
+        "HOST_STREAM_BASE_URL",
+        "HOST_STREAM_API_KEY",
     ):
         monkeypatch.delenv(var, raising=False)
     # An empty value selects the direct upstream, which is what the existing
@@ -226,3 +230,97 @@ def test_wait_for_socket_returns_true_immediately_when_already_present(tmp_path)
     path.write_bytes(b"")
 
     assert chassis.wait_for_socket(str(path), timeout=0, sleep=lambda s: None) is True
+
+
+def _global_pairs(env):
+    env.setenv("LLM_BASE_URL", "https://core.example/v1")
+    env.setenv("LLM_API_KEY", "sk-core")
+    env.setenv("STREAM_BASE_URL", "https://stream.example/v1")
+    env.setenv("STREAM_API_KEY", "sk-stream")
+    env.setenv("OPENROUTER_API_KEY", "sk-or")
+
+
+def test_host_llm_pair_replaces_the_global_pair(clean_env):
+    _global_pairs(clean_env)
+    clean_env.setenv("HOST_LLM_BASE_URL", "https://host.example/v1/")
+    clean_env.setenv("HOST_LLM_API_KEY", "sk-host")
+    assert proxy.upstream_for("core") == ("https://host.example/v1/chat/completions", "sk-host")
+    assert proxy.upstream_for("aux") == ("https://stream.example/v1/chat/completions", "sk-stream")
+
+
+def test_host_llm_url_without_a_host_key_sends_no_key(clean_env):
+    _global_pairs(clean_env)
+    clean_env.setenv("HOST_LLM_BASE_URL", "https://host.example/v1")
+    assert proxy.upstream_for("core") == ("https://host.example/v1/chat/completions", "")
+
+
+def test_no_host_llm_url_uses_the_global_pair(clean_env):
+    _global_pairs(clean_env)
+    assert proxy.upstream_for("core") == ("https://core.example/v1/chat/completions", "sk-core")
+    clean_env.delenv("LLM_BASE_URL")
+    assert proxy.upstream_for("core") == (
+        "https://openrouter.ai/api/v1/chat/completions",
+        "sk-or",
+    )
+
+
+def test_host_llm_key_without_a_host_url_is_ignored(clean_env):
+    _global_pairs(clean_env)
+    clean_env.setenv("HOST_LLM_API_KEY", "sk-host")
+    assert proxy.upstream_for("core") == ("https://core.example/v1/chat/completions", "sk-core")
+
+
+def test_host_stream_pair_replaces_the_global_stream_pair(clean_env):
+    _global_pairs(clean_env)
+    clean_env.setenv("HOST_STREAM_BASE_URL", "https://hoststream.example/v1")
+    clean_env.setenv("HOST_STREAM_API_KEY", "sk-hs")
+    assert proxy.upstream_for("aux") == ("https://hoststream.example/v1/chat/completions", "sk-hs")
+    assert proxy.upstream_for("core") == ("https://core.example/v1/chat/completions", "sk-core")
+
+
+def test_host_stream_url_without_a_host_key_sends_no_key(clean_env):
+    _global_pairs(clean_env)
+    clean_env.setenv("HOST_STREAM_BASE_URL", "https://hoststream.example/v1")
+    assert proxy.upstream_for("aux") == ("https://hoststream.example/v1/chat/completions", "")
+
+
+def test_host_stream_key_without_a_host_url_is_ignored(clean_env):
+    _global_pairs(clean_env)
+    clean_env.setenv("HOST_STREAM_API_KEY", "sk-hs")
+    assert proxy.upstream_for("aux") == ("https://stream.example/v1/chat/completions", "sk-stream")
+
+
+def test_neither_kind_of_socket_carries_the_other_kinds_key(clean_env):
+    clean_env.setenv("HOST_LLM_BASE_URL", "https://host.example/v1")
+    clean_env.setenv("HOST_LLM_API_KEY", "sk-host-core")
+    clean_env.setenv("LLM_API_KEY", "sk-core")
+    assert proxy.upstream_for("aux")[1] == ""
+    clean_env.setenv("HOST_STREAM_BASE_URL", "https://hoststream.example/v1")
+    clean_env.setenv("HOST_STREAM_API_KEY", "sk-host-stream")
+    assert proxy.upstream_for("core")[1] == "sk-host-core"
+    assert proxy.upstream_for("aux")[1] == "sk-host-stream"
+
+
+def test_the_verify_override_still_wins_over_the_host_stream_url(clean_env):
+    clean_env.setenv("HOST_STREAM_BASE_URL", "https://hoststream.example/v1")
+    clean_env.setenv("STREAM_UPSTREAM_URL", "http://verify-stub:8199/v1/")
+    assert proxy.stream_upstream_url() == "http://verify-stub:8199/v1/chat/completions"
+
+
+def test_the_recorder_starts_on_the_host_pair_alone(clean_env, capsys):
+    clean_env.setenv("HOST_LLM_BASE_URL", "https://host.example/v1")
+    clean_env.setattr(proxy.os, "makedirs", lambda *a, **k: (_ for _ in ()).throw(StopIteration()))
+    with pytest.raises(StopIteration):
+        proxy.main()
+    err = capsys.readouterr()
+    assert "error: set" not in err.out
+    assert "host upstream configured without a key" in err.err
+
+
+def test_no_warning_when_the_host_pair_has_its_key(clean_env, capsys):
+    clean_env.setenv("HOST_LLM_BASE_URL", "https://host.example/v1")
+    clean_env.setenv("HOST_LLM_API_KEY", "sk-host")
+    clean_env.setattr(proxy.os, "makedirs", lambda *a, **k: (_ for _ in ()).throw(StopIteration()))
+    with pytest.raises(StopIteration):
+        proxy.main()
+    assert "without a key" not in capsys.readouterr().err

@@ -1341,3 +1341,33 @@ def test_the_openrouter_key_still_enables_streams_by_itself(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or")
 
     assert rs.stream_credential_present() is True
+
+
+def test_a_host_stream_url_alone_enables_streams(monkeypatch):
+    for name in ("OPENROUTER_API_KEY", "STREAM_BASE_URL", "HOST_STREAM_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOST_STREAM_BASE_URL", "http://host.docker.internal:5000/v1")
+
+    assert rs.stream_credential_present() is True
+
+
+def test_a_host_stream_url_alone_accepts_declarations_and_lists_models(monkeypatch):
+    for name in ("OPENROUTER_API_KEY", "STREAM_BASE_URL", "HOST_STREAM_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOST_STREAM_BASE_URL", "http://host.docker.internal:5000/v1")
+    monkeypatch.setenv("STREAM_MODEL_ALLOW_TEXT", "local-model")
+    monkeypatch.delenv("STREAM_MODEL_ALLOW_VISION", raising=False)
+
+    accepted, rejected = rs.evaluate_console({"aux": {"model": "local-model"}}, True)
+
+    assert "aux" in accepted
+    assert not rejected
+    assert rs.permitted_models() == ["local-model"]
+
+
+def test_a_host_stream_key_without_a_host_url_enables_nothing(monkeypatch):
+    for name in ("OPENROUTER_API_KEY", "STREAM_BASE_URL", "HOST_STREAM_BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOST_STREAM_API_KEY", "sk-host")
+
+    assert rs.stream_credential_present() is False

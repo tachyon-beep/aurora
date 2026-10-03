@@ -176,8 +176,10 @@ def test_the_second_recorder_carries_its_own_upstream_and_transcripts() -> None:
     text = build_compose.build_text(2)
     block = _override_block(text, "recorder_2")
 
-    assert "LLM_BASE_URL: ${HOST2_LLM_BASE_URL:-${LLM_BASE_URL:-}}" in block
-    assert "LLM_API_KEY: ${HOST2_LLM_API_KEY:-${LLM_API_KEY:-}}" in block
+    assert "      LLM_BASE_URL: ${LLM_BASE_URL:-}\n" in block
+    assert "      LLM_API_KEY: ${LLM_API_KEY:-}\n" in block
+    assert "      HOST_LLM_BASE_URL: ${HOST2_LLM_BASE_URL:-}\n" in block
+    assert "      HOST_LLM_API_KEY: ${HOST2_LLM_API_KEY:-}\n" in block
     assert "      - transcripts_2:/transcripts\n" in block
     assert "      - llm_sock_2:/llm/sock\n" in block
     assert "      - llm_console_2:/llm/console:ro\n" in block
@@ -618,7 +620,13 @@ def test_every_generated_recorder_carries_the_base_recorders_whole_environment()
     for name, body in _generated(services, "recorder"):
         keys = set(body.get("environment") or {})
         assert not base - keys, f"{name} is missing {sorted(base - keys)}"
-        assert keys - base == {"AGENT_CONSOLE_FILE"}, f"{name} adds {sorted(keys - base)}"
+        assert keys - base == {
+            "AGENT_CONSOLE_FILE",
+            "HOST_LLM_BASE_URL",
+            "HOST_LLM_API_KEY",
+            "HOST_STREAM_BASE_URL",
+            "HOST_STREAM_API_KEY",
+        }, f"{name} adds {sorted(keys - base)}"
         for ceiling in (
             "STREAM_HOURLY_MAX",
             "STREAM_TOKEN_HOURLY_MAX",
@@ -894,12 +902,17 @@ def test_a_single_host_declares_no_networks_of_its_own() -> None:
 
 def test_each_generated_recorder_carries_its_own_stream_upstream() -> None:
     # Declared streams may be aimed at any OpenAI-compatible endpoint, per
-    # host, and the key travels with the upstream that needs it.
+    # host. The URL and key resolve as a pair in the recorder, so the host
+    # values are passed beside the globals and never chained into them.
     text = build_compose.build_text(3)
 
     for n in (2, 3):
-        assert f"STREAM_BASE_URL: ${{HOST{n}_STREAM_BASE_URL:-${{STREAM_BASE_URL:-}}}}" in text
-        assert f"STREAM_API_KEY: ${{HOST{n}_STREAM_API_KEY:-${{STREAM_API_KEY:-}}}}" in text
+        assert "      STREAM_BASE_URL: ${STREAM_BASE_URL:-}\n" in text
+        assert "      STREAM_API_KEY: ${STREAM_API_KEY:-}\n" in text
+        assert f"      HOST_STREAM_BASE_URL: ${{HOST{n}_STREAM_BASE_URL:-}}\n" in text
+        assert f"      HOST_STREAM_API_KEY: ${{HOST{n}_STREAM_API_KEY:-}}\n" in text
+        assert f"${{HOST{n}_LLM_API_KEY:-${{" not in text
+        assert f"${{HOST{n}_STREAM_API_KEY:-${{" not in text
 
 
 def test_no_stream_credential_reaches_the_agent_service() -> None:
