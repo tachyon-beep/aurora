@@ -1,7 +1,9 @@
 import hashlib
 import http.client
 import json
+import socket
 import threading
+from http.server import ThreadingHTTPServer
 
 import pytest
 
@@ -12,10 +14,17 @@ LIVE = "agent_life_transcript.jsonl"
 
 
 def serve(handler):
-    """A server for handler on an ephemeral loopback port, and a function that stops it."""
-    httpd = server.make_server(0, handler)
+    """A server for handler on an ephemeral loopback port, and a function that stops it
+    and closes its socket; the function's ``address`` is the address it bound."""
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    return httpd.server_address[1], httpd.shutdown
+
+    def stop():
+        httpd.shutdown()
+        httpd.server_close()
+
+    stop.address = httpd.server_address
+    return httpd.server_address[1], stop
 
 
 @pytest.fixture()
@@ -253,3 +262,13 @@ def test_stream_port_does_not_serve_live_route(dirs):
             assert "x-live-head" not in headers
     finally:
         stop()
+
+
+def test_serve_binds_loopback_and_stop_releases_the_port():
+    port, stop = serve(server.StreamHandler)
+    assert stop.address == ("127.0.0.1", port)
+
+    stop()
+
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", port), timeout=2).close()
