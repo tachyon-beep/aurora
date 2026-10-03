@@ -214,10 +214,10 @@ def classify_error(exc):
     transient whatever status carries it, by 402 or by an EXHAUSTION_PHRASES
     message: the request is well formed and repairing it changes nothing.
     Any other status from 400 up to (but not including) 500, except 401, 402,
-    408 and 429, is a permanent request fault. 401 is transient: a missing, wrong,
-    or revoked key leaves the request blameless, so the lineage pauses instead
-    of repairing and ending. 402, 408, 429, 5xx, and missing status codes are
-    transient.
+    408 and 429, is a permanent request fault. 401 is transient: a missing,
+    wrong, or revoked key leaves the request blameless, so the process exits
+    44 and is held instead of repairing and ending. 402, 408, 429, 5xx, and
+    missing status codes are transient.
     """
     status = getattr(exc, "status_code", None)
     text = str(exc).lower()

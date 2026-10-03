@@ -324,9 +324,10 @@ def test_the_agent_service_does_not_restate_its_own_mounts() -> None:
 def test_the_agent_service_carries_only_a_memory_override() -> None:
     text = build_compose.build_text(4)
 
-    assert "    mem_limit: 28g\n" in _override_block(text, "agent")
-    assert "cpus:" not in text
-    assert "pids_limit: 1024" not in text
+    block = _override_block(text, "agent")
+    assert "    mem_limit: 28g\n" in block
+    assert "cpus:" not in block
+    assert "pids_limit: 1024" not in block
 
 
 @pytest.mark.parametrize(("count", "mem"), [(2, 20), (3, 24), (4, 28)])

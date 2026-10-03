@@ -481,6 +481,17 @@ def test_limits_are_derived_from_the_compose_file_and_host_count(
     )
 
 
+def test_limits_bound_is_the_largest_working_tree_above_one_host() -> None:
+    resources = build_compose.AgentResources(
+        cpus=2, mem_gib=20, pids_limit=1024, host1_work_gib=2, further_work_gib=6
+    )
+
+    sentence = build_garden.container_limits_sentence(2, resources)
+
+    assert "the working tree is limited to at most 6 gib " in sentence
+    assert "2 gib" not in sentence
+
+
 def test_limits_sentence_never_names_other_hosts() -> None:
     for hosts in (1, 4):
         resources = build_compose.agent_resources(hosts)

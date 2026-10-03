@@ -81,12 +81,13 @@ def agent_resources(count: int, compose: Path | None = None) -> AgentResources:
     memory and the further hosts' trees follow from the module constants. A
     value that cannot be found is an error rather than a default.
     """
-    block = _agent_service_text(compose or COMPOSE_FILE)
+    path = compose or COMPOSE_FILE
+    block = _agent_service_text(path)
 
     def found(pattern: str, what: str) -> int:
         match = re.search(pattern, block, re.MULTILINE)
         if match is None:
-            raise SystemExit(f"docker-compose.yml: agent {what} not found")
+            raise SystemExit(f"{path.name}: agent {what} not found")
         return int(match.group(1))
 
     cpus = found(r"^    cpus:\s*(\d+)\s*$", "cpus")

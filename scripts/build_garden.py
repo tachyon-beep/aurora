@@ -69,18 +69,23 @@ def container_limits_sentence(
 
     The figures come from build_compose.agent_resources at the configured host
     count. The garden is one file read by every host, so above one host the
-    working tree is stated as a bound that holds for all of them: host 1's size.
+    working tree is stated as a bound that holds for all of them: the largest
+    tree.
     """
     if hosts is None:
         hosts = build_compose.host_count()
     if resources is None:
         resources = build_compose.agent_resources(hosts)
-    bound = "at most " if hosts > 1 else ""
+    if hosts > 1:
+        bound = "at most "
+        work_gib = max(resources.host1_work_gib, resources.further_work_gib)
+    else:
+        bound = ""
+        work_gib = resources.host1_work_gib
     return (
         f"the container is limited to {resources.cpus} cpu, {resources.mem_gib} gib of memory, "
         f"and {resources.pids_limit} processes. the working tree is limited to {bound}"
-        f"{resources.host1_work_gib} gib and is held in memory, which counts against the "
-        "memory limit."
+        f"{work_gib} gib and is held in memory, which counts against the memory limit."
     )
 
 
