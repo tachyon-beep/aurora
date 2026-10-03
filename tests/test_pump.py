@@ -1079,3 +1079,136 @@ def test_stop_orphans_returns_the_names_it_stopped_and_skips_the_rest(tmp_path):
 def test_readme_states_that_a_prior_pumps_processes_are_stopped():
     assert "pid" in pump.README_TEXT
     assert "still running from an earlier start of the scheduler" in pump.README_TEXT
+
+
+# ---- hostile input ----
+
+import hostile_inputs  # noqa: E402
+
+
+def _state_doc(value):
+    return {"entries": {"one": {"running": False, "backoff_seconds": value}}}
+
+
+def _entries_doc(value):
+    return [{"name": "one", "mode": "interval", "command": ["true"], "every_seconds": value}]
+
+
+def _run_cases(tmp_path, cap, build_valid, read):
+    for case, path in hostile_inputs.hostile_cases(tmp_path, cap, build_valid):
+        if case == hostile_inputs.FIFO_CASE:
+            yield case, hostile_inputs.read_with_hang_guard(lambda p=path: read(p), path)
+        else:
+            yield case, read(path)
+
+
+def test_load_entries_survives_every_hostile_case(tmp_path):
+    results = dict(_run_cases(tmp_path, pump.ENTRIES_MAX_BYTES, _entries_doc, pump.load_entries))
+    for case, (entries, error) in results.items():
+        if case == "symlink_dangling":
+            assert (entries, error) == ([], None)
+        elif case == "huge_integer":
+            assert error is None
+            accepted, rejected = pump.evaluate_entries(entries)
+            assert accepted == [] and len(rejected) == 1
+        else:
+            assert entries is None and error, case
+
+
+def test_read_state_survives_every_hostile_case(tmp_path):
+    results = dict(_run_cases(tmp_path, pump.STATE_MAX_BYTES, _state_doc, pump.read_state))
+    assert results.pop("huge_integer") == _state_doc(10**399)
+    assert all(value == {} for value in results.values()), results
+
+
+def test_prepare_starts_over_every_hostile_state_file(tmp_path):
+    for case, path in hostile_inputs.hostile_cases(tmp_path, pump.STATE_MAX_BYTES, _state_doc):
+        directory = tmp_path / f"pump_{case}"
+        directory.mkdir()
+        target = directory / "state.json"
+        if case == hostile_inputs.FIFO_CASE:
+            os.mkfifo(target)
+        elif os.path.isdir(path) and not os.path.islink(path):
+            target.mkdir()
+        else:
+            os.symlink(path, target) if os.path.islink(path) else target.write_bytes(
+                pathlib.Path(path).read_bytes()
+            )
+        instance = pump.Pump(pump_dir=str(directory), sleep=lambda _s: None)
+        hostile_inputs.read_with_hang_guard(instance.prepare, str(target))
+        if case == "huge_integer":
+            assert instance.records["one"]["backoff"] == pump.BACKOFF_MAX
+        else:
+            assert instance.records == {}, case
+
+
+def test_hostile_state_naming_pid_one_or_self_sends_no_signal(tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr(os, "kill", lambda *a: sent.append(("kill", a)))
+    monkeypatch.setattr(os, "killpg", lambda *a: sent.append(("killpg", a)))
+    entries = {}
+    for name, pid in (("init", 1), ("self", os.getpid())):
+        _, ticks = pump.process_identity(pid)
+        entries[name] = {"running": True, "pid": pid, "process_start_ticks": ticks}
+    (tmp_path / "state.json").write_text(json.dumps({"entries": entries}), encoding="utf-8")
+    instance = pump.Pump(pump_dir=str(tmp_path), sleep=lambda _s: None)
+    instance.prepare()
+    assert sent == []
+
+
+def test_fifo_at_readme_does_not_block_prepare(tmp_path):
+    fifo = tmp_path / "README.md"
+    os.mkfifo(fifo)
+    instance = pump.Pump(pump_dir=str(tmp_path), sleep=lambda _s: None)
+    hostile_inputs.read_with_hang_guard(instance.prepare, str(fifo))
+    assert fifo.read_text(encoding="utf-8") == pump.README_TEXT
+
+
+def test_fifo_at_state_tmp_name_and_state_json_does_not_block_publish(tmp_path):
+    fifo = tmp_path / "state.json"
+    os.mkfifo(fifo)
+    instance = pump.Pump(pump_dir=str(tmp_path), sleep=lambda _s: None)
+    hostile_inputs.read_with_hang_guard(lambda: instance.publish(1_000_000.0), str(fifo))
+    assert json.loads(fifo.read_text(encoding="utf-8"))["entries_status"] == "ok"
+
+
+def test_fifo_at_log_path_does_not_block_append(tmp_path, capsys):
+    fifo = tmp_path / "one.log"
+    os.mkfifo(fifo)
+    hostile_inputs.read_with_hang_guard(
+        lambda: pump.append_log(str(fifo), b"data\n", max_bytes=100), str(fifo)
+    )
+    assert "log not written" in capsys.readouterr().out
+
+
+def test_symlink_at_log_path_is_not_followed(tmp_path, capsys):
+    target = tmp_path / "target"
+    target.write_text("keep", encoding="utf-8")
+    link = tmp_path / "one.log"
+    os.symlink(target, link)
+    pump.append_log(str(link), b"data\n", max_bytes=100)
+    assert target.read_text(encoding="utf-8") == "keep"
+    assert "log not written" in capsys.readouterr().out
+
+
+def test_head_drop_replaces_the_log_rather_than_rewriting_in_place(tmp_path):
+    path = tmp_path / "one.log"
+    path.write_bytes(b"A" * 150 + b"TAIL")
+    before = os.stat(path).st_ino
+    pump.append_log(str(path), b"NEW", max_bytes=100)
+    assert path.read_bytes() == (b"A" * 150 + b"TAIL")[-50:] + b"NEW"
+    assert os.stat(path).st_ino != before
+    assert [p.name for p in tmp_path.iterdir()] == ["one.log"]
+
+
+def test_head_drop_with_a_fifo_at_the_path_does_not_block(tmp_path):
+    fifo = tmp_path / "one.log"
+    os.mkfifo(fifo)
+    hostile_inputs.read_with_hang_guard(
+        lambda: pump.append_log(str(fifo), b"x" * 500, max_bytes=100), str(fifo)
+    )
+
+
+def test_write_state_leaves_no_temporary_files(tmp_path):
+    pump.write_state(str(tmp_path / "state.json"), {"a": 1})
+    assert [p.name for p in tmp_path.iterdir()] == ["state.json"]

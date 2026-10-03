@@ -1,9 +1,13 @@
 import datetime
+import errno
 import json
+import math
 import os
 import re
 import signal
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -15,6 +19,7 @@ LOG_DIR_NAME = "log"
 
 POLL_SECONDS = 5
 ENTRIES_MAX_BYTES = 262_144
+STATE_MAX_BYTES = 1_048_576
 LOG_MAX_BYTES = 1_000_000
 REPORTED_NAME_CAP = 80
 REPORTED_ERROR_CAP = 200
@@ -51,6 +56,95 @@ MAX_ENTRIES = 32
 MAX_CONCURRENT = 8
 
 
+def _read_agent_file(path, cap):
+    """Read a file another party can write. Returns (data, None) or (None, reason).
+
+    The open does not follow a symlink and does not wait on a pipe. Only a
+    regular file is read, and at most cap bytes are accepted.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        if e.errno == errno.ENOENT:
+            return None, "absent"
+        if e.errno == errno.ELOOP:
+            try:
+                os.stat(path)
+            except OSError as target_error:
+                if target_error.errno == errno.ENOENT:
+                    return None, "absent"
+            return None, "not a regular file"
+        return None, "unreadable"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None, "not a regular file"
+        chunks = []
+        remaining = cap + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        if len(data) > cap:
+            return None, "over cap"
+        return data, None
+    except OSError:
+        return None, "unreadable"
+    finally:
+        os.close(fd)
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-finite number: {name}")
+
+
+def _reject_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("non-finite number")
+    return value
+
+
+def _parse_agent_json(raw):
+    """Parse bytes from an agent-writable file. Raises ValueError when unusable."""
+    try:
+        return json.loads(
+            raw.decode("utf-8"), parse_constant=_reject_constant, parse_float=_reject_float
+        )
+    except (RecursionError, OverflowError) as e:
+        raise ValueError("unusable json") from e
+
+
+def _replace_file(path, write, binary=False):
+    """Write path through a temporary file in its directory and one os.replace.
+
+    A pipe or other file at path is replaced rather than opened, so nothing
+    blocks.
+    """
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except OSError:
+        mode = 0o644
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory)
+    try:
+        os.fchmod(fd, mode)
+        if binary:
+            with os.fdopen(fd, "wb") as f:
+                write(f)
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                write(f)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.remove(tmp)
+        except FileNotFoundError:
+            pass
+
+
 def _limit(name, default):
     """An integer operator limit from the environment, or the default."""
     raw = os.environ.get(name, "").strip()
@@ -82,11 +176,11 @@ def parse_timestamp(value):
         return None
     try:
         moment = datetime.datetime.fromisoformat(value.strip())
-    except ValueError:
+        if moment.tzinfo is None:
+            return None
+        return moment.timestamp()
+    except (ValueError, OverflowError, OSError):
         return None
-    if moment.tzinfo is None:
-        return None
-    return moment.timestamp()
 
 
 def format_timestamp(epoch):
@@ -219,17 +313,17 @@ def load_entries(path):
     factual reason, so the caller keeps its current schedule rather than
     tearing it down on a torn write.
     """
-    try:
-        with open(path, "rb") as f:
-            raw = f.read(ENTRIES_MAX_BYTES + 1)
-    except FileNotFoundError:
+    raw, reason = _read_agent_file(path, ENTRIES_MAX_BYTES)
+    if reason == "absent":
         return [], None
-    except OSError:
-        return None, "entries are not readable"
-    if len(raw) > ENTRIES_MAX_BYTES:
+    if reason == "over cap":
         return None, "entries are too large"
+    if reason == "not a regular file":
+        return None, "entries are not a regular file"
+    if reason is not None:
+        return None, "entries are not readable"
     try:
-        data = json.loads(raw)
+        data = _parse_agent_json(raw)
     except ValueError:
         return None, "entries are not valid json"
     if not isinstance(data, list):
@@ -350,15 +444,26 @@ def kill_step(entry, record, now):
 def append_log(path, data, max_bytes=LOG_MAX_BYTES):
     """Append bytes to a log file, dropping its head once it passes the cap."""
     try:
-        if os.path.exists(path) and os.path.getsize(path) > max_bytes:
-            with open(path, "rb") as f:
-                kept = f.read()[-max_bytes // 2 :]
-            with open(path, "wb") as f:
-                f.write(kept)
-        with open(path, "ab") as f:
-            f.write(data)
-    except OSError:
-        pass
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            info = None
+        if info is not None and stat.S_ISREG(info.st_mode) and info.st_size > max_bytes:
+            raw, reason = _read_agent_file(path, info.st_size)
+            if reason is None:
+                kept = raw[-max_bytes // 2 :]
+                _replace_file(path, lambda f: f.write(kept), binary=True)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "not a regular file")
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view) :]
+        finally:
+            os.close(fd)
+    except OSError as e:
+        print(f"log not written: {os.path.basename(path)}: {e.strerror or e}", flush=True)
 
 
 def _drain(stream, log_path, max_bytes=LOG_MAX_BYTES):
@@ -540,14 +645,10 @@ def write_readme(path):
 
     Returns True when a write happened.
     """
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            if f.read() == README_TEXT:
-                return False
-    except (OSError, ValueError):
-        pass
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(README_TEXT)
+    raw, reason = _read_agent_file(path, len(README_TEXT.encode("utf-8")))
+    if reason is None and raw == README_TEXT.encode("utf-8"):
+        return False
+    _replace_file(path, lambda f: f.write(README_TEXT))
     return True
 
 
@@ -588,10 +689,7 @@ def render_state(entries, records, rejected, status, now):
 
 def write_state(path, state):
     """Write the state document via a rename, so a reader never sees a torn file."""
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
-    os.replace(tmp, path)
+    _replace_file(path, lambda f: json.dump(state, f, indent=2))
 
 
 def restore_records(document):
@@ -646,16 +744,20 @@ def restore_processes(document):
         ticks = item.get("process_start_ticks")
         if not _integer(pid, 1, 2**31) or not _integer(ticks, 0, 2**63):
             continue
+        if pid == 1 or pid == os.getpid():
+            continue
         processes[name] = (pid, ticks)
     return processes
 
 
 def read_state(path):
     """The state document last written, or an empty one."""
+    raw, reason = _read_agent_file(path, STATE_MAX_BYTES)
+    if reason is not None:
+        return {}
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            document = json.load(f)
-    except (OSError, ValueError):
+        document = _parse_agent_json(raw)
+    except ValueError:
         return {}
     return document if isinstance(document, dict) else {}
 
