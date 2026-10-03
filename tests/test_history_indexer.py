@@ -226,6 +226,29 @@ def test_tombstone_change_creates_revision(host):
     assert row["present"] == 1
 
 
+def test_only_the_newest_three_revisions_keep_lives_and_placement(host):
+    indexer = host.indexer()
+    revisions = [indexer.cycle()["revision"]]
+    for n in range(1, 4):
+        _append(host.live, _extra(n))
+        revisions.append(indexer.cycle()["revision"])
+
+    assert revisions == [1, 2, 3, 4]
+    with closing(host.store.connect()) as conn:
+        assert host.store.revisions_kept(conn) == [2, 3, 4]
+        assert host.store.latest_revision(conn) == 4
+    assert _rows(host.store, "SELECT id FROM revisions ORDER BY id") == [
+        {"id": rev} for rev in revisions
+    ]
+    for table in ("lives", "placement"):
+        kept = _rows(host.store, f"SELECT DISTINCT rev FROM {table} ORDER BY rev")
+        assert [row["rev"] for row in kept] == [2, 3, 4]
+    for rev, entries in ((2, 29), (3, 30), (4, 31)):
+        assert len(_lives(host.store, rev)) == 5
+        placed = _rows(host.store, "SELECT seq FROM placement WHERE rev = ?", rev)
+        assert len(placed) == entries
+
+
 def test_rotation_remaps_keys_to_archive(host):
     indexer = host.indexer()
     indexer.cycle()
