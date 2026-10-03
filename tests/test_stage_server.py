@@ -2,6 +2,7 @@ import http.client
 import json
 import os
 import threading
+import types
 from urllib.parse import quote
 
 import pytest
@@ -1508,3 +1509,112 @@ def test_blog_route_returns_500_not_a_dropped_connection_when_rendering_raises(m
     assert status == 500
     assert b"could not be rendered" in body
     assert headers.get("Content-Security-Policy") == server.BLOG_CSP
+
+
+# ---------- STAGE_ROLE: which servers and refreshers main() starts ----------
+
+
+class _FakeServer:
+    def __init__(self, port, handler, served):
+        self.port = port
+        self.handler = handler
+        self._served = served
+
+    def serve_forever(self):
+        self._served.append(self.port)
+
+
+def _run_main(monkeypatch, role):
+    """Run main() under a STAGE_ROLE with no socket bound and no thread left behind.
+
+    Returns the (port, handler) pairs main() asked for, the ports it served in
+    the foreground, and the refreshers it started.
+    """
+    made, served, refreshed = [], [], []
+
+    def fake_make_server(port, handler):
+        made.append((port, handler))
+        return _FakeServer(port, handler, served)
+
+    class _Refresher:
+        def __init__(self, name):
+            self.name = name
+
+        def start_background_refresh(self, *args):
+            refreshed.append(self.name)
+
+    class _InlineThread:
+        def __init__(self, target, daemon=False):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    monkeypatch.setattr(server, "make_server", fake_make_server)
+    monkeypatch.setattr(server, "threading", types.SimpleNamespace(Thread=_InlineThread))
+    for name in ("summary", "commentary", "desk", "codewatch", "census", "moments"):
+        monkeypatch.setattr(server, name, _Refresher(name))
+    if role is None:
+        monkeypatch.delenv("STAGE_ROLE", raising=False)
+    else:
+        monkeypatch.setenv("STAGE_ROLE", role)
+    server.main()
+    return made, served, refreshed
+
+
+ALL_REFRESHERS = ["summary", "commentary", "desk", "codewatch", "census", "moments"]
+
+
+def test_the_stream_role_serves_the_stream_port_alone_and_starts_the_refreshers(monkeypatch):
+    made, served, refreshed = _run_main(monkeypatch, "stream")
+
+    assert made == [(server.STREAM_PORT, server.StreamHandler)]
+    assert served == [server.STREAM_PORT]
+    assert refreshed == ALL_REFRESHERS
+
+
+def test_the_console_role_serves_the_console_port_alone_and_starts_no_refresher(monkeypatch):
+    made, served, refreshed = _run_main(monkeypatch, "console")
+
+    assert made == [(server.CONSOLE_PORT, server.ConsoleHandler)]
+    assert served == [server.CONSOLE_PORT]
+    assert refreshed == []
+
+
+def test_the_both_role_serves_both_ports_and_starts_the_refreshers(monkeypatch):
+    made, served, refreshed = _run_main(monkeypatch, "both")
+
+    assert sorted(made, key=lambda pair: pair[0]) == sorted(
+        [(server.STREAM_PORT, server.StreamHandler), (server.CONSOLE_PORT, server.ConsoleHandler)],
+        key=lambda pair: pair[0],
+    )
+    assert sorted(served) == sorted([server.STREAM_PORT, server.CONSOLE_PORT])
+    assert refreshed == ALL_REFRESHERS
+
+
+@pytest.mark.parametrize("role", [None, "", "  "])
+def test_an_unset_role_serves_both_without_a_diagnostic(monkeypatch, capsys, role):
+    made, _, refreshed = _run_main(monkeypatch, role)
+
+    assert {port for port, _ in made} == {server.STREAM_PORT, server.CONSOLE_PORT}
+    assert refreshed == ALL_REFRESHERS
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("role", ["tunnel", "Console", "stream,console"])
+def test_an_unknown_role_serves_both_and_reports_one_line(monkeypatch, capsys, role):
+    made, _, refreshed = _run_main(monkeypatch, role)
+
+    assert {port for port, _ in made} == {server.STREAM_PORT, server.CONSOLE_PORT}
+    assert refreshed == ALL_REFRESHERS
+    err = capsys.readouterr().err
+    assert len(err.splitlines()) == 1
+    assert "STAGE_ROLE" in err and repr(role) in err
+
+
+def test_the_console_role_needs_no_summary_module(monkeypatch):
+    monkeypatch.setattr(server, "summary", None)
+    made, served, refreshed = _run_main(monkeypatch, "console")
+
+    assert served == [server.CONSOLE_PORT]
+    assert refreshed == []

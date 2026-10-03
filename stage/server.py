@@ -1,6 +1,7 @@
 import hmac
 import json
 import os
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,6 +37,7 @@ TELEMETRY_DIR = os.environ.get("TELEMETRY_DIR", "/telemetry")
 SENSE_DIR = os.environ.get("SENSE_DIR", "/sense")
 STREAM_PORT = int(os.environ.get("STREAM_PORT", "8091"))
 CONSOLE_PORT = int(os.environ.get("CONSOLE_PORT", "8092"))
+STAGE_ROLES = ("stream", "console", "both")
 
 DISPLAY_TURNS = 10
 DISPLAY_SUBCALLS = 3
@@ -1198,9 +1200,23 @@ def make_server(port, handler):
     return ThreadingHTTPServer(("0.0.0.0", port), handler)
 
 
-def main():
-    console = make_server(CONSOLE_PORT, ConsoleHandler)
-    threading.Thread(target=console.serve_forever, daemon=True).start()
+def stage_role():
+    """The part of the stage this process serves, read from STAGE_ROLE.
+
+    An unset or empty value is both; an unrecognised one is reported on stderr
+    and also serves both.
+    """
+    raw = os.environ.get("STAGE_ROLE", "").strip()
+    if not raw:
+        return "both"
+    if raw in STAGE_ROLES:
+        return raw
+    print(f"stage: unknown STAGE_ROLE {raw!r}, serving both", file=sys.stderr, flush=True)
+    return "both"
+
+
+def start_refreshers():
+    """Start the stream page's background refreshers, ignoring any that fail."""
     if summary is not None:
         try:
             summary.start_background_refresh(TELEMETRY_DIR, transcript_path())
@@ -1226,7 +1242,28 @@ def main():
         moments.start_background_refresh(transcript_path(), os.path.join(TELEMETRY_DIR, "work"))
     except Exception:
         pass
-    print(f"stage: stream on :{STREAM_PORT}, console on :{CONSOLE_PORT}")
+
+
+def main():
+    """Serve the role STAGE_ROLE names: stream, console or both.
+
+    stream serves STREAM_PORT and starts the background refreshers. console
+    serves CONSOLE_PORT alone and starts no refresher: its routes read the
+    mounted volumes on each request. both serves the two ports from one
+    process and is the default, so a local `python -m stage.server` behaves
+    as it always has.
+    """
+    role = stage_role()
+    if role == "console":
+        print(f"stage: console on :{CONSOLE_PORT}")
+        make_server(CONSOLE_PORT, ConsoleHandler).serve_forever()
+        return
+    if role == "both":
+        console = make_server(CONSOLE_PORT, ConsoleHandler)
+        threading.Thread(target=console.serve_forever, daemon=True).start()
+        print(f"stage: console on :{CONSOLE_PORT}")
+    start_refreshers()
+    print(f"stage: stream on :{STREAM_PORT}")
     make_server(STREAM_PORT, StreamHandler).serve_forever()
 
 
