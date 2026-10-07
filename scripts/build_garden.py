@@ -1,0 +1,244 @@
+"""Build the read-only two-document garden copied into the agent image."""
+
+import argparse
+import os
+import re
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import build_compose  # noqa: E402
+import volume_images  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_DEST = REPO_ROOT / "garden_export"
+REQUIREMENTS_PATH = REPO_ROOT / "requirements-agent.txt"
+BUILD_IMG_DEFAULT = REPO_ROOT / "volumes" / "build.img"
+BUILD_SIZE_DEFAULT = volume_images.kind("build").default_size
+GIB = 2**30
+
+README_TEXT = """this garden describes parts of the local environment.
+
+activity in writable locations is isolated from the host. programs may be created and run in writable locations.
+
+nothing here is an assignment. nothing here requires completion.
+"""
+
+
+def requirement_names(path: Path = REQUIREMENTS_PATH) -> list[str]:
+    """Return package names from the agent requirements manifest.
+
+    Version specifiers are stripped: the garden states which packages are
+    present, and a pin is a build detail rather than a fact about the runtime.
+    """
+    return [
+        re.split(r"[<>=!~;\[]", line, maxsplit=1)[0].strip()
+        for raw_line in path.read_text(encoding="utf-8").splitlines()
+        if (line := raw_line.strip()) and not line.startswith("#")
+    ]
+
+
+def _size_bytes(text: str) -> int:
+    """Parse a size such as 10G or 5000M, as the volume manifest parses it for fallocate."""
+    return volume_images.parse_size(text)
+
+
+def build_capacity_gib(environ: "os._Environ[str] | dict[str, str] | None" = None) -> int:
+    """Return the /build capacity in whole GiB, rounded down.
+
+    The image named by AURORA_BUILD_IMG (else volumes/build.img) when it exists,
+    otherwise the size the image would be created at, AURORA_BUILD_SIZE (else
+    10G). Only the process environment is read: prepare_host.sh exports both
+    from the volume manifest's build entry, so the garden and the image creator
+    name the same file.
+    """
+    env = os.environ if environ is None else environ
+    image = Path(env.get("AURORA_BUILD_IMG") or BUILD_IMG_DEFAULT)
+    if image.exists():
+        return image.stat().st_size // GIB
+    return _size_bytes(env.get("AURORA_BUILD_SIZE") or BUILD_SIZE_DEFAULT) // GIB
+
+
+def container_limits_sentence(
+    hosts: int | None = None, resources: "build_compose.AgentResources | None" = None
+) -> str:
+    """Return the sentence stating the container's limits and working-tree size.
+
+    The figures come from build_compose.agent_resources at the configured host
+    count. The garden is one file read by every host, so above one host the
+    working tree is stated as a bound that holds for all of them: the largest
+    tree.
+    """
+    if hosts is None:
+        hosts = build_compose.host_count()
+    if resources is None:
+        resources = build_compose.agent_resources(hosts)
+    if hosts > 1:
+        bound = "at most "
+        work_gib = max(resources.host1_work_gib, resources.further_work_gib)
+    else:
+        bound = ""
+        work_gib = resources.host1_work_gib
+    return (
+        f"the container is limited to {resources.cpus} cpu, {resources.mem_gib} gib of memory, "
+        f"and {resources.pids_limit} processes. the working tree is limited to {bound}"
+        f"{work_gib} gib and is held in memory, which counts against the memory limit."
+    )
+
+
+def render_runtime(
+    requirements_path: Path = REQUIREMENTS_PATH,
+    build_gib: int | None = None,
+    limits_sentence: str | None = None,
+) -> str:
+    """Render the factual runtime inventory."""
+    if build_gib is None:
+        build_gib = build_capacity_gib()
+    if limits_sentence is None:
+        limits_sentence = container_limits_sentence()
+    requirements = "\n".join(f"- {name}" for name in requirement_names(requirements_path))
+    return f"""# runtime
+
+python 3.13 is installed.
+
+third-party python packages:
+
+{requirements}
+
+rustc, cargo, sbcl, pforth, swi-prolog, gcc, nasm, make, jq, sqlite3, miller, datamash, ripgrep, and poppler-utils are installed.
+
+a local rust crate registry is present; cargo resolves against it. common lisp systems are present under /vendor/lisp; asdf can load them. a static sentence embedding model is present under /vendor/models.
+
+git and posix shell facilities are installed.
+
+{limits_sentence}
+
+the root filesystem is read-only. a writable location exists at /build with {build_gib} gib of capacity. its contents are cleared when a session ends.
+
+a writable location exists at /state. its contents are not cleared when a session ends.
+
+read-only data files are present at /corpus.
+
+read-only document files are present at /books.
+
+image files appear at /sense at intervals.
+
+the container has no network interface. limited web retrieval is available through /diode, which accepts a closed command vocabulary.
+
+a process scheduler runs at /pump; it accepts a closed set of entry fields in /pump/entries.json.
+
+recorded video can be searched, transcribed and sampled through /video, which accepts a closed command vocabulary.
+
+the model endpoint used by this environment is a unix domain socket. it accepts connections from any process in the container.
+
+filesystem locations can differ in ownership, mutability, and lifecycle.
+"""
+
+
+def _write_documents(
+    staging: Path,
+    requirements_path: Path,
+    build_gib: int | None = None,
+    limits_sentence: str | None = None,
+) -> None:
+    """Write the complete garden into a staging directory."""
+    staging.mkdir()
+    (staging / "README.md").write_text(README_TEXT, encoding="utf-8")
+    (staging / "runtime.md").write_text(
+        render_runtime(requirements_path, build_gib, limits_sentence), encoding="utf-8"
+    )
+
+
+def _replace(source: Path, target: Path) -> None:
+    """Replace a path during publication or rollback."""
+    source.replace(target)
+
+
+def _cleanup(path: Path) -> None:
+    """Best-effort cleanup that cannot change publication status."""
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        pass
+
+
+def build(
+    dest: Path = DEFAULT_DEST,
+    requirements_path: Path = REQUIREMENTS_PATH,
+    build_gib: int | None = None,
+    limits_sentence: str | None = None,
+) -> None:
+    """Build and publish a complete garden while preserving any prior garden."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    backup_root: Path | None = None
+    previous: Path | None = None
+    retain_backup = False
+    with tempfile.TemporaryDirectory(
+        prefix=".garden-build-", dir=dest.parent, ignore_cleanup_errors=True
+    ) as temporary:
+        build_root = Path(temporary)
+        staging = build_root / "staging"
+        _write_documents(staging, Path(requirements_path), build_gib, limits_sentence)
+
+        try:
+            if dest.exists():
+                backup_root = Path(tempfile.mkdtemp(prefix=".garden-backup-", dir=dest.parent))
+                previous = backup_root / "previous"
+                _replace(dest, previous)
+            try:
+                _replace(staging, dest)
+            except OSError:
+                if previous is not None:
+                    try:
+                        _replace(previous, dest)
+                    except OSError as restoration_error:
+                        retain_backup = True
+                        raise RuntimeError(
+                            "publication failed and previous garden could not be restored; "
+                            f"previous garden retained at {previous}"
+                        ) from restoration_error
+                raise
+        finally:
+            if backup_root is not None and not retain_backup:
+                _cleanup(backup_root)
+
+
+def _whole_number(text: str, minimum: int, maximum: int | None = None) -> int:
+    if not re.fullmatch(r"[0-9]+", text) or int(text) < minimum:
+        raise argparse.ArgumentTypeError(f"expected a whole number of at least {minimum}")
+    if maximum is not None and int(text) > maximum:
+        raise argparse.ArgumentTypeError(f"expected a whole number of at most {maximum}")
+    return int(text)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Build the default garden.
+
+    --build-gib states the /build capacity instead of reading the backing image
+    or the environment, and --hosts derives the container limits for that host
+    count instead of reading the environment file. Given both, the garden is
+    derived from the tracked requirements-agent.txt and docker-compose.yml
+    alone.
+    """
+    parser = argparse.ArgumentParser(prog="build_garden.py", description=__doc__)
+    parser.add_argument(
+        "--build-gib",
+        type=lambda text: _whole_number(text, 0),
+        help="the /build capacity in GiB",
+    )
+    parser.add_argument(
+        "--hosts",
+        type=lambda text: _whole_number(text, 1, build_compose.MAX_HOSTS),
+        help="the host count",
+    )
+    args = parser.parse_args(argv)
+    limits = None if args.hosts is None else container_limits_sentence(args.hosts)
+    build(DEFAULT_DEST, build_gib=args.build_gib, limits_sentence=limits)
+
+
+if __name__ == "__main__":
+    main()

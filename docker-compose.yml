@@ -1,0 +1,537 @@
+services:
+  recorder:
+    image: aurora-harness
+    build: .
+    entrypoint: ["python", "/usr/local/lib/aurora/proxy.py"]
+    environment:
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      STREAM_HOURLY_MAX: ${STREAM_HOURLY_MAX:-}
+      # Ceiling on any single declared stream's hourly token allowance, the
+      # quantity that is billed. Empty keeps the default. core.sock carries no
+      # ceiling of any kind; the key budget is its limit.
+      STREAM_TOKEN_HOURLY_MAX: ${STREAM_TOKEN_HOURLY_MAX:-}
+      # One token pool over all declared streams together per clock hour,
+      # emptied at the top of each hour, so fresh stream names cannot multiply
+      # the per-stream allowances. Empty keeps the default of 20,000,000.
+      # core.sock is outside it.
+      STREAM_TOKEN_GLOBAL_HOURLY_MAX: ${STREAM_TOKEN_GLOBAL_HOURLY_MAX:-}
+      # Tokens added to a composed request's max_tokens when reasoning is on,
+      # so a declared cap bounds the response rather than being consumed by
+      # reasoning. Empty keeps the default; 0 disables the addition.
+      STREAM_REASONING_ALLOWANCE: ${STREAM_REASONING_ALLOWANCE:-}
+      # Comma-separated model identifiers a declared stream may set, in the
+      # stream upstream's own naming (OpenRouter slugs when OpenRouter is the
+      # stream upstream), split by modality; the union is the permitted set,
+      # published to the agent as /llm/sock/models.json with a per-entry
+      # image_input flag.
+      # Both empty permits none: a declaration that names a model is
+      # rejected, and requests keep the model they were sent with.
+      STREAM_MODEL_ALLOW_TEXT: ${STREAM_MODEL_ALLOW_TEXT:-}
+      STREAM_MODEL_ALLOW_VISION: ${STREAM_MODEL_ALLOW_VISION:-}
+      # The upstream serving declared streams, and its key. Empty aims them at
+      # OpenRouter with OPENROUTER_API_KEY, which is the default. Set them to
+      # send declared streams to any OpenAI-compatible endpoint instead; the
+      # key may be empty for a no-auth local server. Never inherited from
+      # LLM_BASE_URL: pointing both at one provider is stated twice on purpose.
+      STREAM_BASE_URL: ${STREAM_BASE_URL:-}
+      STREAM_API_KEY: ${STREAM_API_KEY:-}
+      # Re-aims the declared streams' upstream; only the verification
+      # harness sets this, to point them at its stub. Leave unset in
+      # normal operation.
+      STREAM_UPSTREAM_URL: ${STREAM_UPSTREAM_URL:-}
+      TRANSCRIPT_DIR: /transcripts
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # The recorder opens a fresh connection per forwarded request, so it
+    # resolves the upstream host every time. Docker's embedded resolver is one
+    # lightweight UDP service per network and drops queries under that rate
+    # once several recorders share a network, which surfaces as
+    # "Temporary failure in name resolution" and costs the agent a turn. The
+    # recorder needs no service discovery - it reaches one upstream and binds a
+    # unix socket - so it resolves directly instead.
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    # Each bounded mount binds the data/ directory inside an ext4 image that
+    # scripts/prepare_host.sh creates and the host mounts, one per volume in
+    # scripts/volume_images.py. create_host_path: false means an image that is
+    # not mounted, which leaves no data/ to bind, refuses to start the service
+    # instead of letting it write to the host disk.
+    volumes:
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/transcripts/data
+        target: /transcripts
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/llm_sock/data
+        target: /llm/sock
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/llm_console/data
+        target: /llm/console
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [egress]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Each keep-alive connection holds a thread for its whole life and Linux
+    # counts threads against the pids cgroup, so this bounds connection
+    # fan-out. Resource hygiene inside the recorder, not a containment control.
+    pids_limit: 512
+    mem_limit: 512m
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  agent:
+    image: aurora-harness
+    build: .
+    depends_on: [recorder]
+    environment:
+      OPENROUTER_API_KEY: "sk-dummy"
+      LLM_MODEL: ${LLM_MODEL:-}
+      CONTEXT_WINDOW_TOKENS: ${CONTEXT_WINDOW_TOKENS:-120000}
+      CONTEXT_WINDOW_EVICTION_TOKENS: ${CONTEXT_WINDOW_EVICTION_TOKENS:-}
+      REASONING_EFFORT: ${REASONING_EFFORT:-}
+      # Resource hygiene for the process scheduler, so it cannot exhaust
+      # pids_limit or mem_limit below by accident. Not a boundary: processes
+      # inside this container can be started without the scheduler.
+      PUMP_MAX_ENTRIES: ${PUMP_MAX_ENTRIES:-32}
+      PUMP_MAX_CONCURRENT: ${PUMP_MAX_CONCURRENT:-8}
+    volumes:
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/llm_sock/data
+        target: /llm/sock
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/llm_console/data
+        target: /llm/console
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/diode/data
+        target: /diode
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/state/data
+        target: /state
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/telemetry/data
+        target: /telemetry
+        bind:
+          create_host_path: false
+      # Process scheduler entries, state, logs, and whatever else the agent
+      # writes there. Mounted into no other service.
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/pump/data
+        target: /pump
+        bind:
+          create_host_path: false
+      # Disk-backed build area, bounded by the size of the deployed image:
+      # 10G unless AURORA_BUILD_SIZE sets another, created by
+      # scripts/prepare_host.sh like every other image. A full /build
+      # surfaces as ENOSPC and never consumes main-disk space. Wiped by the
+      # entrypoint at container start and by the watchdog at each incarnation
+      # boundary. The entrypoint warns when the path is not its own
+      # filesystem (the size boundary would be absent).
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/build/data
+        target: /build
+        bind:
+          create_host_path: false
+      # A small bounded directory the agent writes and the sense service
+      # reads; read-only there.
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/sense_console/data
+        target: /sense-console
+        bind:
+          create_host_path: false
+      # Operator-provisioned offline package ecosystems and data files.
+      # Written only on the host by scripts/build_vendor.sh and
+      # scripts/fetch_corpus.sh; read-only here; mounted nowhere else.
+      - ./volumes/vendor:/vendor:ro
+      - ./volumes/corpus:/corpus:ro
+      # Image frames captured on a ring of fixed slots by the sense service.
+      # Written only by sense; read-only here.
+      - ${AURORA_VOLUMES_DIR:-./volumes}/sense:/sense:ro
+      # Recorded-video search, transcripts, and frames written by the video
+      # service. Mounted into the agent and that service alone.
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/video/data
+        target: /video
+        bind:
+          create_host_path: false
+    # No network interface at all: one loopback device and an empty routing
+    # table. hostname/extra_hosts/dns keep the loopback development surface
+    # usable - without them the container's own name does not resolve and
+    # /etc/resolv.conf inherits the host's nameserver.
+    network_mode: none
+    hostname: agent
+    extra_hosts:
+      - "agent:127.0.0.1"
+    dns:
+      - 127.0.0.1
+    read_only: true
+    tmpfs:
+      - /tmp
+      # /work is RAM-backed; its size and mem_limit below must move together
+      # (tmpfs pages count against the container's memory cgroup).
+      - /work:size=8g,uid=65532,gid=65532
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 1024
+    mem_limit: 16g
+    cpus: 2
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  diode:
+    build:
+      context: .
+      dockerfile: Dockerfile.diode
+    image: aurora-diode
+    environment:
+      DIODE_DIR: /diode
+      # Speech credential. Lives only here: the agent has no network interface,
+      # so it can cause spend through the shared /diode volume's closed command
+      # vocabulary but can never read the key. Empty disables the speak command.
+      ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-}
+      ELEVENLABS_VOICE_ID: ${ELEVENLABS_VOICE_ID:-}
+      ELEVENLABS_MODEL: ${ELEVENLABS_MODEL:-}
+      # Both controls on credentialed spend live here rather than in the
+      # console file, which the agent can write: ENABLE_SPEECH decides whether
+      # the command can exist at all, and SPEECH_HOURLY_MAX caps its hourly
+      # allowance however large a fetch_budget the agent sets.
+      ENABLE_SPEECH: ${ENABLE_SPEECH:-}
+      SPEECH_HOURLY_MAX: ${SPEECH_HOURLY_MAX:-}
+      # Ceiling on the shared hourly network-operation budget however large a
+      # fetch_budget the agent sets: the effective limit at every charging
+      # site is min(fetch_budget, DIODE_HOURLY_MAX). Empty keeps the default
+      # of 120.
+      DIODE_HOURLY_MAX: ${DIODE_HOURLY_MAX:-}
+      # Ceiling on a clone command's response size; empty keeps the default.
+      CLONE_MAX_BYTES: ${CLONE_MAX_BYTES:-}
+    volumes:
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/diode/data
+        target: /diode
+        bind:
+          create_host_path: false
+    networks: [egress]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 512m
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  sense:
+    build:
+      context: .
+      dockerfile: Dockerfile.sense
+    image: aurora-sense
+    # docker-init as PID 1: python installs no SIGTERM handler, and without
+    # an init a stop would wait out the kill grace period mid-capture.
+    init: true
+    environment:
+      SENSE_DIR: /sense
+      SENSE_INTERVAL_MINUTES: ${SENSE_INTERVAL_MINUTES:-10}
+      SENSE_RING_SLOTS: ${SENSE_RING_SLOTS:-144}
+      SENSE_STATIC_THRESHOLD: ${SENSE_STATIC_THRESHOLD:-2.0}
+      # Frames older than this many hours are removed each cycle; 0 keeps a
+      # frame until the ring overwrites its slot. 144 slots at 10 minutes
+      # and 24 hours both hold one day.
+      SENSE_MAX_AGE_HOURS: ${SENSE_MAX_AGE_HOURS:-24}
+      # Public video feeds, a JSON list read from .env (see .env.example);
+      # unset captures nothing. No credential of any kind is present in this
+      # service's environment. The list is read once at start: after editing
+      # it, `docker compose up -d sense` recreates this service alone.
+      SENSE_FEEDS: '${SENSE_FEEDS:-[]}'
+      # yt-dlp cache lands on the tmpfs rather than the read-only rootfs.
+      XDG_CACHE_HOME: /tmp
+    volumes:
+      # Host directory created by scripts/create_sense_volume.sh so it is
+      # owned by uid 65532 (senseuser); a missing bind source would be
+      # auto-created root-owned and the cap-dropped service could not write.
+      - ${AURORA_VOLUMES_DIR:-./volumes}/sense:/sense
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/sense_console/data
+        target: /sense-console
+        read_only: true
+        bind:
+          create_host_path: false
+    # Egress for public feed capture, on a network of its own: sense shares
+    # a network with no other service, and the viewer stays alone on the
+    # default network.
+    networks: [sense_egress]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 512m
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  video:
+    build:
+      context: .
+      dockerfile: Dockerfile.video
+    image: aurora-video
+    # docker-init as PID 1: python installs no SIGTERM handler, and without an
+    # init a stop would wait out the kill grace period mid-capture.
+    init: true
+    environment:
+      VIDEO_DIR: /video
+      # Hourly ceilings on the three allowances, however large a budget the
+      # agent writes to the console: the effective limit is
+      # min(console value, ceiling). Empty keeps the defaults of 1, 20 and 20.
+      # The video allowance rations switching videos; a binding persists until
+      # it is replaced.
+      VIDEO_HOURLY_MAX: ${VIDEO_HOURLY_MAX:-}
+      VIDEO_STILL_HOURLY_MAX: ${VIDEO_STILL_HOURLY_MAX:-}
+      VIDEO_TEXT_HOURLY_MAX: ${VIDEO_TEXT_HOURLY_MAX:-}
+      # yt-dlp cache lands on the tmpfs rather than the read-only rootfs.
+      XDG_CACHE_HOME: /tmp
+    volumes:
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/video/data
+        target: /video
+        bind:
+          create_host_path: false
+    # Egress on a network of its own. No credential of any kind is present in
+    # this service's environment.
+    networks: [video_egress]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 512m
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  viewer:
+    build:
+      context: .
+      dockerfile: Dockerfile.viewer
+    image: aurora-viewer
+    environment:
+      TRANSCRIPT_DIR: /transcripts
+      VIEWER_PORT: "8090"
+    volumes:
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/transcripts/data
+        target: /transcripts
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      # Host port only; in-container the viewer always serves 8090. The
+      # verify harness overrides this so its stack can run beside a live one.
+      - "127.0.0.1:${VIEWER_HOST_PORT:-8090}:8090"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 256m
+    restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  stage:
+    build:
+      context: .
+      dockerfile: Dockerfile.stage
+    image: aurora-stage
+    environment:
+      # The stream page alone. The operator console runs as stage_console, on
+      # a network of its own, so nothing on the stream network serves it.
+      STAGE_ROLE: stream
+      TRANSCRIPT_DIR: /transcripts
+      DIODE_DIR: /diode
+      TELEMETRY_DIR: /telemetry
+      SENSE_DIR: /sense
+      # Optional narrative recap. Empty disables the feature; the key is the
+      # stage's own and is never the recorder's upstream credential.
+      STAGE_SUMMARY_API_KEY: ${STAGE_SUMMARY_API_KEY:-}
+      STAGE_SUMMARY_BASE_URL: ${STAGE_SUMMARY_BASE_URL:-}
+      STAGE_SUMMARY_MODEL: ${STAGE_SUMMARY_MODEL:-}
+      STAGE_SUMMARY_INTERVAL_SECONDS: ${STAGE_SUMMARY_INTERVAL_SECONDS:-}
+      STAGE_COMMENTARY_MODEL: ${STAGE_COMMENTARY_MODEL:-}
+      STAGE_COMMENTARY_INTERVAL_SECONDS: ${STAGE_COMMENTARY_INTERVAL_SECONDS:-}
+      STAGE_ANALYSIS_MODEL: ${STAGE_ANALYSIS_MODEL:-}
+      STAGE_ANALYSIS_DURATION_SECONDS: ${STAGE_ANALYSIS_DURATION_SECONDS:-}
+      STAGE_PUBLISH_BLOG: ${STAGE_PUBLISH_BLOG:-1}
+    volumes:
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/transcripts/data
+        target: /transcripts
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/diode/data
+        target: /diode
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/telemetry/data
+        target: /telemetry
+        read_only: true
+        bind:
+          create_host_path: false
+      # Frames captured by the sense service; written only by sense,
+      # read-only here, served on the stream port's /frame/ route.
+      - ${AURORA_VOLUMES_DIR:-./volumes}/sense:/sense:ro
+      # The stage's own generated prose (digests, verdicts, recap), persisted
+      # across restarts. Mounted into the stage and nowhere else: it is no
+      # channel to any other container, and it holds nothing the stream page
+      # does not already show.
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/stage_state/data
+        target: /stage-state
+        bind:
+          create_host_path: false
+    ports:
+      - "127.0.0.1:${STAGE_STREAM_PORT:-8091}:8091"
+    networks: [stream]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 256m
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  cloudflared:
+    # The default is pinned to a digest (pulled 2026-10-03); set
+    # CLOUDFLARED_IMAGE in .env to run another reference.
+    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared@sha256:072c067d25ccbe61d46e18f0d0723255f2bb5304f7317caa95b27031520ff92c}
+    profiles: ["stream"]
+    command: tunnel --no-autoupdate run --token ${TUNNEL_TOKEN:-}
+    networks: [stream]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 256m
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  stage_console:
+    # The token-gated operator console, run from the image the stage service
+    # builds. It is the sole occupant of the console network, which cloudflared
+    # never joins, so the tunnel has no route to it. It reads transcripts,
+    # telemetry, the diode and the sense frames only, all read-only, and holds no summary key.
+    image: aurora-stage
+    # The recreated stage releases host port 8092 before this binds it.
+    depends_on: [stage]
+    environment:
+      STAGE_ROLE: console
+      TRANSCRIPT_DIR: /transcripts
+      DIODE_DIR: /diode
+      TELEMETRY_DIR: /telemetry
+      SENSE_DIR: /sense
+      STAGE_CONSOLE_TOKEN: ${STAGE_CONSOLE_TOKEN:-}
+      AURORA_VOLUME_WARN_PERCENT: ${AURORA_VOLUME_WARN_PERCENT:-}
+    volumes:
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/transcripts/data
+        target: /transcripts
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/diode/data
+        target: /diode
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/telemetry/data
+        target: /telemetry
+        read_only: true
+        bind:
+          create_host_path: false
+      # Frames captured by the sense service, including the search slot the
+      # stream port withholds; read-only here.
+      - ${AURORA_VOLUMES_DIR:-./volumes}/sense:/sense:ro
+    ports:
+      - "127.0.0.1:${STAGE_CONSOLE_PORT:-8092}:8092"
+    networks: [console]
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 256m
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+networks:
+  egress: {}
+  stream: {}
+  console: {}
+  sense_egress: {}
+  video_egress: {}

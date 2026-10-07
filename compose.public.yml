@@ -1,0 +1,66 @@
+name: aurora-public
+
+services:
+  public:
+    image: ${AURORA_PUBLIC_IMAGE:-aurora-public:local}
+    build:
+      context: .
+      dockerfile: Dockerfile.public
+    network_mode: host
+    user: "65532:65532"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+    cpus: "0.5"
+    mem_limit: 512m
+    pids_limit: 64
+    restart: unless-stopped
+    stop_grace_period: 15s
+    healthcheck:
+      test: [CMD, python, -B, /app/scripts/public_site.py, --config, /config/settings.json, check]
+      interval: 60s
+      timeout: 10s
+      start_period: 90s
+      retries: 3
+    volumes:
+      - type: volume
+        source: public_state
+        target: /state
+      - type: bind
+        source: ${AURORA_PUBLIC_CONFIG:?Set AURORA_PUBLIC_CONFIG to the existing settings.json path}
+        target: /config/settings.json
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_PUBLIC_BLOG:?Set AURORA_PUBLIC_BLOG to the absolute shared blog directory}
+        target: /publications
+        read_only: false
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_PUBLIC_HOST1_INDEX_DIR:?Set AURORA_PUBLIC_HOST1_INDEX_DIR to the existing host 1 index directory}
+        target: /history/host-1
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_PUBLIC_HOST2_INDEX_DIR:?Set AURORA_PUBLIC_HOST2_INDEX_DIR to the existing host 2 index directory}
+        target: /history/host-2
+        read_only: true
+        bind:
+          create_host_path: false
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  public_state:
+    name: aurora_public_state_20261005
+    external: true

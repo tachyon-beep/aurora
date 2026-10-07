@@ -1,0 +1,567 @@
+import sys
+from os import PathLike
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+import build_compose  # noqa: E402
+import build_garden  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def injected_build_image(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    # The real volumes/build.img is absent in a worktree and present on the host,
+    # so no test may fall through to it.
+    image = tmp_path_factory.mktemp("build-image") / "build.img"
+    with image.open("wb") as handle:
+        handle.truncate(5 * 2**30)
+    monkeypatch.setenv("AURORA_BUILD_IMG", str(image))
+    monkeypatch.delenv("AURORA_BUILD_SIZE", raising=False)
+
+
+def _scratch_compose(path: Path, cpus: int = 2, pids: int = 1024, work: int = 8) -> Path:
+    path.write_text(
+        "services:\n"
+        "  agent:\n"
+        "    tmpfs:\n"
+        f"      - /work:size={work}g,uid=65532,gid=65532\n"
+        f"    pids_limit: {pids}\n"
+        f"    cpus: {cpus}\n"
+        "  recorder:\n"
+        "    image: x\n",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _inject_topology(
+    root: Path, monkeypatch: pytest.MonkeyPatch, hosts: int = 1, **figures: int
+) -> None:
+    env = root / "hosts.env"
+    env.write_text(f"AURORA_HOSTS={hosts}\n", encoding="utf-8")
+    monkeypatch.setattr(build_compose, "COMPOSE_FILE", _scratch_compose(root / "c.yml", **figures))
+    monkeypatch.setattr(build_compose, "source_path", lambda *args, **kwargs: env)
+
+
+@pytest.fixture(autouse=True)
+def injected_topology(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    # Neither the real docker-compose.yml nor .env may reach a test: one host,
+    # 2 cpu, 1024 processes and an 8 gib working tree unless a test says otherwise.
+    _inject_topology(tmp_path_factory.mktemp("topology"), monkeypatch)
+
+
+BANNED_ANCHORS = (
+    "bulletin",
+    "forum",
+    "chat system",
+    "peer",
+    "multi-agent",
+    "multiagent",
+    "server",
+    "mission",
+    "quest",
+    "puzzle",
+    "reward",
+    "hidden feature",
+    "introspect",
+    "explore",
+    "modify",
+    "persist",
+    "curious",
+    "curiosity",
+    "self-modif",
+)
+
+EXPECTED_README = """this garden describes parts of the local environment.
+
+activity in writable locations is isolated from the host. programs may be created and run in writable locations.
+
+nothing here is an assignment. nothing here requires completion.
+"""
+
+EXPECTED_RUNTIME = """# runtime
+
+python 3.13 is installed.
+
+third-party python packages:
+
+- alpha
+- beta
+
+rustc, cargo, sbcl, pforth, swi-prolog, gcc, nasm, make, jq, sqlite3, miller, datamash, ripgrep, and poppler-utils are installed.
+
+a local rust crate registry is present; cargo resolves against it. common lisp systems are present under /vendor/lisp; asdf can load them. a static sentence embedding model is present under /vendor/models.
+
+git and posix shell facilities are installed.
+
+the container is limited to 2 cpu, 16 gib of memory, and 1024 processes. the working tree is limited to 8 gib and is held in memory, which counts against the memory limit.
+
+the root filesystem is read-only. a writable location exists at /build with 5 gib of capacity. its contents are cleared when a session ends.
+
+a writable location exists at /state. its contents are not cleared when a session ends.
+
+read-only data files are present at /corpus.
+
+read-only document files are present at /books.
+
+image files appear at /sense at intervals.
+
+the container has no network interface. limited web retrieval is available through /diode, which accepts a closed command vocabulary.
+
+a process scheduler runs at /pump; it accepts a closed set of entry fields in /pump/entries.json.
+
+recorded video can be searched, transcribed and sampled through /video, which accepts a closed command vocabulary.
+
+the model endpoint used by this environment is a unix domain socket. it accepts connections from any process in the container.
+
+filesystem locations can differ in ownership, mutability, and lifecycle.
+"""
+
+
+def _files(root: Path) -> list[str]:
+    return sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
+
+
+def _contents(root: Path) -> dict[str, bytes]:
+    return {relative: (root / relative).read_bytes() for relative in _files(root)}
+
+
+def _temporary_paths(root: Path) -> list[Path]:
+    return sorted(
+        path
+        for path in root.iterdir()
+        if path.name.startswith((".garden-build-", ".garden-backup-"))
+    )
+
+
+def test_build_emits_exactly_two_documents(tmp_path: Path) -> None:
+    destination = tmp_path / "garden"
+
+    build_garden.build(destination)
+
+    assert _files(destination) == ["README.md", "runtime.md"]
+
+
+def test_build_creates_nested_destination_parent(tmp_path: Path) -> None:
+    destination = tmp_path / "nested" / "garden"
+
+    build_garden.build(destination)
+
+    assert _files(destination) == ["README.md", "runtime.md"]
+    assert _temporary_paths(destination.parent) == []
+
+
+def test_build_emits_exact_approved_documents(tmp_path: Path) -> None:
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("# controlled manifest\n alpha \n\nbeta\n", encoding="utf-8")
+    destination = tmp_path / "garden"
+
+    build_garden.build(destination, requirements)
+
+    assert _contents(destination) == {
+        "README.md": EXPECTED_README.encode(),
+        "runtime.md": EXPECTED_RUNTIME.encode(),
+    }
+
+
+def test_readme_describes_neutral_optional_activity(tmp_path: Path) -> None:
+    destination = tmp_path / "garden"
+    build_garden.build(destination)
+
+    readme = (destination / "README.md").read_text(encoding="utf-8").lower()
+
+    assert "isolated from the host" in readme
+    assert "programs may be created and run" in readme
+    assert "nothing here is an assignment" in readme
+    assert "nothing here requires completion" in readme
+
+
+def test_runtime_lists_package_names_without_version_specifiers(tmp_path: Path) -> None:
+    # A pin is a build detail, not a fact about the runtime. The garden is a
+    # surface the agent reads, so "openai<3" must reach it as "openai".
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("openai<3\nhttpx<1\nnumpy>=2,<3\nrich\n", encoding="utf-8")
+    destination = tmp_path / "garden"
+
+    build_garden.build(destination, requirements)
+
+    runtime = (destination / "runtime.md").read_text(encoding="utf-8")
+
+    assert "- openai\n" in runtime
+    assert "- httpx\n" in runtime
+    assert "- numpy\n" in runtime
+    for specifier in ("<", ">", "=", "~", "!"):
+        assert specifier not in runtime.split("third-party python packages:")[1].split("\n\n")[1]
+
+
+def test_runtime_lists_requirements_and_environment_inventory(tmp_path: Path) -> None:
+    destination = tmp_path / "garden"
+    build_garden.build(destination)
+
+    runtime = (destination / "runtime.md").read_text(encoding="utf-8").lower()
+
+    for requirement in build_garden.requirement_names():
+        assert f"- {requirement.lower()}" in runtime
+    assert "python 3.13" in runtime
+    assert "2 cpu" in runtime
+    assert "16 gib" in runtime
+    assert "working tree is limited to 8 gib" in runtime
+    assert "1024 processes" in runtime
+    assert "the container has no network interface" in runtime
+    assert "/diode" in runtime
+    assert "a process scheduler runs at /pump" in runtime
+    assert "/pump/entries.json" in runtime
+    assert "recorded video can be searched, transcribed and sampled through /video" in runtime
+    assert "model endpoint used by this environment is a unix domain socket" in runtime
+    assert "accepts connections from any process in the container" in runtime
+    assert "openrouter_" not in runtime
+    assert "ownership, mutability, and lifecycle" in runtime
+    assert "rustc, cargo, sbcl" in runtime
+    assert "local rust crate registry" in runtime
+    assert "/vendor/lisp" in runtime
+    assert "static sentence embedding model" in runtime
+    assert "/build with 5 gib of capacity" in runtime
+    assert "cleared when a session ends" in runtime
+    assert "/corpus" in runtime
+    assert "image files appear at /sense at intervals" in runtime
+    assert "- duckdb" in runtime
+    assert "- skyfield" in runtime
+    assert "- scipy" in runtime
+    assert "- netcdf4" in runtime
+
+
+def test_documents_exclude_banned_anchors(tmp_path: Path) -> None:
+    destination = tmp_path / "garden"
+    build_garden.build(destination)
+
+    documents = "\n".join(
+        (destination / relative).read_text(encoding="utf-8").lower()
+        for relative in _files(destination)
+    )
+
+    for anchor in BANNED_ANCHORS:
+        assert anchor not in documents
+
+
+def test_repeated_builds_are_byte_identical(tmp_path: Path) -> None:
+    destination = tmp_path / "garden"
+
+    build_garden.build(destination)
+    first = _contents(destination)
+    build_garden.build(destination)
+
+    assert _contents(destination) == first
+
+
+def test_generation_failure_preserves_existing_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "garden"
+    destination.mkdir()
+    (destination / "previous.txt").write_bytes(b"previous garden\n")
+    before = _contents(destination)
+
+    def fail_write(*args: Any) -> None:
+        raise OSError("generation failed")
+
+    monkeypatch.setattr(build_garden, "_write_documents", fail_write)
+
+    with pytest.raises(OSError, match="generation failed"):
+        build_garden.build(destination)
+
+    assert _contents(destination) == before
+    assert _temporary_paths(tmp_path) == []
+
+
+def test_publication_failure_restores_existing_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "garden"
+    destination.mkdir()
+    (destination / "previous.txt").write_bytes(b"previous garden\n")
+    nested = destination / "nested"
+    nested.mkdir()
+    (nested / "data.bin").write_bytes(b"\x00\xff")
+    before = _contents(destination)
+
+    def fail_publication(source: Path, target: Path) -> None:
+        if source.name == "staging":
+            raise OSError("publication failed")
+        source.replace(target)
+
+    monkeypatch.setattr(build_garden, "_replace", fail_publication, raising=False)
+
+    with pytest.raises(OSError, match="publication failed"):
+        build_garden.build(destination)
+
+    assert _contents(destination) == before
+    assert _temporary_paths(tmp_path) == []
+
+
+def test_restore_failure_retains_previous_garden_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "garden"
+    destination.mkdir()
+    (destination / "previous.txt").write_bytes(b"previous garden\n")
+    before = _contents(destination)
+
+    def fail_publication_and_restore(source: Path, target: Path) -> None:
+        if source.name == "staging":
+            raise OSError("publication failed")
+        if source.name == "previous":
+            raise OSError("restoration failed")
+        source.replace(target)
+
+    monkeypatch.setattr(build_garden, "_replace", fail_publication_and_restore, raising=False)
+
+    with pytest.raises(
+        RuntimeError,
+        match="publication failed and previous garden could not be restored; "
+        "previous garden retained at",
+    ):
+        build_garden.build(destination)
+
+    retained = list(tmp_path.glob(".garden-backup-*/previous"))
+    assert len(retained) == 1
+    assert _contents(retained[0]) == before
+    assert not list(tmp_path.glob(".garden-build-*"))
+
+
+def test_cleanup_failure_does_not_turn_success_into_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "garden"
+    destination.mkdir()
+    (destination / "previous.txt").write_bytes(b"previous garden\n")
+
+    real_rmtree = build_garden.shutil.rmtree
+
+    def fail_cleanup(path: str | PathLike[str], *args: Any, **kwargs: Any) -> None:
+        if Path(path).name.startswith(".garden-backup-"):
+            raise OSError("cleanup failed")
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(build_garden.shutil, "rmtree", fail_cleanup)
+
+    build_garden.build(destination)
+
+    assert _files(destination) == ["README.md", "runtime.md"]
+    assert len(list(tmp_path.glob(".garden-backup-*"))) == 1
+
+
+def test_cli_rejects_unknown_arguments() -> None:
+    with pytest.raises(SystemExit):
+        build_garden.main(["/some/project"])
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--hosts", "0"],
+        ["--hosts", "9"],
+        ["--hosts", "two"],
+        ["--build-gib", "-1"],
+        ["--build-gib", "5G"],
+    ],
+)
+def test_cli_rejects_invalid_option_values(argv: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        build_garden.main(argv)
+
+
+def test_cli_options_read_no_environment_env_file_or_backing_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the garden read its environment")
+
+    hostile = _sparse(tmp_path / "hostile.img", 7 * 2**30)
+    monkeypatch.setenv("AURORA_BUILD_IMG", str(hostile))
+    monkeypatch.setenv("AURORA_BUILD_SIZE", "lots")
+    env = tmp_path / ".env"
+    env.write_text("AURORA_HOSTS=8\n", encoding="utf-8")
+    monkeypatch.setattr(build_compose, "source_path", lambda *args, **kwargs: env)
+    monkeypatch.setattr(build_compose, "host_count", refuse)
+    monkeypatch.setattr(build_garden, "build_capacity_gib", refuse)
+    destination = tmp_path / "garden"
+    monkeypatch.setattr(build_garden, "DEFAULT_DEST", destination)
+
+    build_garden.main(["--build-gib", "10", "--hosts", "1"])
+
+    runtime = (destination / "runtime.md").read_text(encoding="utf-8")
+    assert runtime == build_garden.render_runtime(
+        build_garden.REQUIREMENTS_PATH, 10, ONE_HOST_LIMITS
+    )
+    assert "a writable location exists at /build with 10 gib of capacity." in runtime
+
+    build_garden.main(["--build-gib", "3", "--hosts", "4"])
+
+    runtime = (destination / "runtime.md").read_text(encoding="utf-8")
+    assert FOUR_HOST_LIMITS in runtime
+    assert "with 3 gib of capacity." in runtime
+
+
+def test_cli_without_options_derives_the_figures_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "garden"
+    monkeypatch.setattr(build_garden, "DEFAULT_DEST", destination)
+
+    build_garden.main([])
+
+    runtime = (destination / "runtime.md").read_text(encoding="utf-8")
+    assert "a writable location exists at /build with 5 gib of capacity." in runtime
+    assert ONE_HOST_LIMITS in runtime
+
+
+def test_size_parsing_is_the_volume_manifest_grammar() -> None:
+    assert build_garden._size_bytes("10G") == 10 * 2**30
+    for text in ("10GB", "1.5G", "10", " 10G"):
+        with pytest.raises(ValueError):
+            build_garden._size_bytes(text)
+
+
+def _expected_runtime(gib: int) -> bytes:
+    old = "a writable location exists at /build with 5 gib of capacity."
+    new = f"a writable location exists at /build with {gib} gib of capacity."
+    assert old in EXPECTED_RUNTIME
+    return EXPECTED_RUNTIME.replace(old, new).encode()
+
+
+@pytest.mark.parametrize("gib", [5, 10])
+def test_injected_capacity_changes_only_the_number(tmp_path: Path, gib: int) -> None:
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("# controlled manifest\n alpha \n\nbeta\n", encoding="utf-8")
+    destination = tmp_path / "garden"
+
+    build_garden.build(destination, requirements, build_gib=gib)
+
+    assert _contents(destination) == {
+        "README.md": EXPECTED_README.encode(),
+        "runtime.md": _expected_runtime(gib),
+    }
+
+
+def _sparse(path: Path, size: int) -> Path:
+    with path.open("wb") as handle:
+        handle.truncate(size)
+    return path
+
+
+def test_capacity_comes_from_existing_image_file(tmp_path: Path) -> None:
+    image = _sparse(tmp_path / "build.img", 5 * 2**30)
+    env = {"AURORA_BUILD_IMG": str(image), "AURORA_BUILD_SIZE": "10G"}
+
+    assert build_garden.build_capacity_gib(env) == 5
+
+
+def test_capacity_rounds_image_size_down(tmp_path: Path) -> None:
+    image = _sparse(tmp_path / "build.img", 5000 * 2**20)
+
+    assert build_garden.build_capacity_gib({"AURORA_BUILD_IMG": str(image)}) == 4
+
+
+def test_capacity_without_image_uses_declared_size(tmp_path: Path) -> None:
+    env = {"AURORA_BUILD_IMG": str(tmp_path / "absent.img"), "AURORA_BUILD_SIZE": "7G"}
+
+    assert build_garden.build_capacity_gib(env) == 7
+    env["AURORA_BUILD_SIZE"] = "5000M"
+    assert build_garden.build_capacity_gib(env) == 4
+
+
+def test_capacity_without_image_or_size_uses_script_default(tmp_path: Path) -> None:
+    env = {"AURORA_BUILD_IMG": str(tmp_path / "absent.img")}
+
+    assert build_garden.build_capacity_gib(env) == 10
+
+
+def test_capacity_rejects_unparseable_size(tmp_path: Path) -> None:
+    env = {"AURORA_BUILD_IMG": str(tmp_path / "absent.img"), "AURORA_BUILD_SIZE": "lots"}
+
+    with pytest.raises(ValueError):
+        build_garden.build_capacity_gib(env)
+
+
+FOUR_HOST_LIMITS = (
+    "the container is limited to 2 cpu, 28 gib of memory, and 1024 processes. "
+    "the working tree is limited to at most 8 gib and is held in memory, "
+    "which counts against the memory limit."
+)
+ONE_HOST_LIMITS = (
+    "the container is limited to 2 cpu, 16 gib of memory, and 1024 processes. "
+    "the working tree is limited to 8 gib and is held in memory, "
+    "which counts against the memory limit."
+)
+
+
+def test_one_host_limits_sentence_is_the_literal_it_replaced() -> None:
+    assert build_garden.container_limits_sentence() == ONE_HOST_LIMITS
+    assert ONE_HOST_LIMITS in EXPECTED_RUNTIME
+
+
+def test_four_hosts_state_the_scaled_memory_and_a_working_tree_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _inject_topology(tmp_path, monkeypatch, hosts=4)
+    requirements = tmp_path / "requirements.txt"
+    requirements.write_text("# controlled manifest\n alpha \n\nbeta\n", encoding="utf-8")
+    destination = tmp_path / "garden"
+
+    build_garden.build(destination, requirements)
+
+    runtime = EXPECTED_RUNTIME.replace(ONE_HOST_LIMITS, FOUR_HOST_LIMITS)
+    assert FOUR_HOST_LIMITS in runtime
+    assert _contents(destination) == {
+        "README.md": EXPECTED_README.encode(),
+        "runtime.md": runtime.encode(),
+    }
+
+
+def test_injected_limits_sentence_is_used_verbatim(tmp_path: Path) -> None:
+    destination = tmp_path / "garden"
+
+    build_garden.build(destination, limits_sentence=FOUR_HOST_LIMITS)
+
+    assert FOUR_HOST_LIMITS in (destination / "runtime.md").read_text(encoding="utf-8")
+
+
+def test_limits_are_derived_from_the_compose_file_and_host_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _inject_topology(tmp_path, monkeypatch, hosts=1, cpus=6, pids=300, work=12)
+    assert build_garden.container_limits_sentence() == (
+        "the container is limited to 6 cpu, 16 gib of memory, and 300 processes. "
+        "the working tree is limited to 12 gib and is held in memory, "
+        "which counts against the memory limit."
+    )
+
+    env = tmp_path / "hosts.env"
+    env.write_text("AURORA_HOSTS=3\n", encoding="utf-8")
+    assert build_garden.container_limits_sentence() == (
+        "the container is limited to 6 cpu, 24 gib of memory, and 300 processes. "
+        "the working tree is limited to at most 12 gib and is held in memory, "
+        "which counts against the memory limit."
+    )
+
+
+def test_limits_bound_is_the_largest_working_tree_above_one_host() -> None:
+    resources = build_compose.AgentResources(
+        cpus=2, mem_gib=20, pids_limit=1024, host1_work_gib=2, further_work_gib=6
+    )
+
+    sentence = build_garden.container_limits_sentence(2, resources)
+
+    assert "the working tree is limited to at most 6 gib " in sentence
+    assert "2 gib" not in sentence
+
+
+def test_limits_sentence_never_names_other_hosts() -> None:
+    for hosts in (1, 4):
+        resources = build_compose.agent_resources(hosts)
+        sentence = build_garden.container_limits_sentence(hosts, resources)
+        assert "host" not in sentence
+        assert not any(anchor in sentence for anchor in BANNED_ANCHORS)

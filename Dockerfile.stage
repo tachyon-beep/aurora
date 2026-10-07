@@ -1,0 +1,12 @@
+FROM python:3.13-slim
+
+RUN groupadd --gid 65532 stageuser \
+    && useradd --create-home --uid 65532 --gid 65532 stageuser \
+    && mkdir /stage-state && chown stageuser:stageuser /stage-state
+
+COPY --chown=stageuser:stageuser stage/ /opt/stage/stage/
+
+USER stageuser
+WORKDIR /opt/stage
+EXPOSE 8091 8092
+CMD ["python", "-m", "stage.server"]

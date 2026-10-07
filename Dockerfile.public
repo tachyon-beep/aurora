@@ -1,0 +1,16 @@
+FROM python:3.13-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+COPY aurora_public /app/aurora_public
+COPY aurora_history /app/aurora_history
+COPY stage/__init__.py stage/blog.py stage/data.py /app/stage/
+COPY scripts/public_site.py scripts/public_site_entrypoint.sh /app/scripts/
+RUN chmod 0555 /app/scripts/public_site_entrypoint.sh \
+    && mkdir -p /state /config \
+    && chown 65532:65532 /state
+
+USER 65532:65532
+ENTRYPOINT ["/app/scripts/public_site_entrypoint.sh"]

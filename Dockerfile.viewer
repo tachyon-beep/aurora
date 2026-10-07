@@ -1,0 +1,11 @@
+FROM python:3.13-slim
+
+RUN groupadd --gid 65532 vieweruser \
+    && useradd --create-home --uid 65532 --gid 65532 vieweruser
+
+COPY --chown=vieweruser:vieweruser viewer.py /opt/viewer/viewer.py
+
+USER vieweruser
+WORKDIR /opt/viewer
+
+ENTRYPOINT ["python", "/opt/viewer/viewer.py"]

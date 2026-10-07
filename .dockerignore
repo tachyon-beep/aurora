@@ -1,0 +1,27 @@
+.git
+.venv
+__pycache__
+.mypy_cache
+.ruff_cache
+.pytest_cache
+docs
+tests
+tombstones
+README.md
+CLAUDE.md
+aurora_history/
+*.jsonl
+# *.txt matches only at the build-context root, so books/*.txt still reach
+# the image; widening it to **/*.txt would silently empty /books.
+*.txt
+!system_prompt.txt
+!user_prompt.txt
+!requirements-agent.txt
+!blind_eternities.txt
+session_context.json
+.env
+!garden_export
+volumes
+.verify-*
+vendor/kitchen/target
+books/.gitkeep
