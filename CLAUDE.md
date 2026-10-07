@@ -84,7 +84,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      `network_mode: none`; each host's recorder still holds the only credential and still exposes
      exactly one route on its own socket; each `/llm/consoleN` is still agent-written and
      recorder-validated against the same closed vocabulary under operator-side ceilings (the
-     `HOSTn_STREAM_*` ceilings can differ per host). Each further host's working tree is 4g, and
+     `HOSTn_STREAM_*` ceilings can differ per host). Each per-host kind of volume (telemetry,
+     transcripts, console, socket, stage-state) is an image of that host's own, named `<kind>_N`
+     for host N beyond the first. Each further host's working tree is 4g, and
      the agent container's `mem_limit` grows by 4g per further host so the trees fit under it; a
      further host whose core key is the shared global prints a startup warning, because one host's
      exhaustion then pauses every host. Each further host's recorder is given `AGENT_CONSOLE_FILE`,
@@ -93,10 +95,10 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      named at the recorder's own path it would tell every further host to write host 1's console.
      Any host can connect to any host's `core.sock` and rewrite any `/llm/consoleN`, because all
      hosts share one container. What hosts gain is access to *each other* — shared `/state`,
-     `/diode`, `/pump`, `/video`, `/build`, one PID namespace, and each other's working trees —
-     which is inside the boundary rather than across it. `/build` stays **one shared development
-     environment** at every host count (operator ruling, 2026-09-11): deconflicting it is the
-     hosts' own responsibility, and scoping `BUILD_DIR` per host would leave nothing clearing
+     `/diode`, `/pump`, `/video`, `/sense-console`, `/build`, one PID namespace, and each other's
+     working trees — which is inside the boundary rather than across it. `/build` stays **one
+     shared development environment** at every host count (operator ruling, 2026-09-11):
+     deconflicting it is the hosts' own responsibility, and scoping `BUILD_DIR` per host would leave nothing clearing
      `/build` itself, falsifying `runtime.md`'s sentence that its contents are cleared when a
      session ends. `DIODE_HOURLY_MAX`, `SPEECH_HOURLY_MAX` and `PUMP_MAX_ENTRIES` bind the hosts
      together rather than each one, because one diode and one pump serve the whole container. The
@@ -197,7 +199,26 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      within invariant 2. A pump entry can outlive a recovery tier and a container respawn — an
      entry that restores `agent.py` from `/pump` defeats the ladder. That is a named hazard, not
      a defect: do not add expiry or renewal to close it, which would teach "renew or die" and
-     break invariant 2. The backstop is outside the container (`docker volume rm aurora_pump`).
+     break invariant 2. The backstop is outside the container: with the stack down,
+     `sudo find <AURORA_VOLUMES_DIR>/pump/data -mindepth 1 -delete`. That wipes every host's
+     entries, because one pump serves the whole container. (Until 2026-10-04 it was
+     `docker volume rm aurora_pump`; the pump volume is now a loop image, not a named volume.)
+   - **Every agent-writable volume is bounded by its own preallocated loop image.** `state`,
+     `diode`, `pump`, `video`, `build`, `sense_console`, and each host's `telemetry`,
+     `llm_console`, `llm_sock`, `transcripts` and `stage_state` are ext4 images, fully allocated
+     up front, loop-mounted on the host at `<AURORA_VOLUMES_DIR>/<name>`. Their fstab lines carry
+     `X-fstrim.notrim`: without it the weekly `fstrim.timer` discards unused blocks through the
+     loop device and punches every image back to sparse (2026-10-05). Compose binds the `data/` directory inside each
+     image with the long syntax (`create_host_path: false`), so an image that is not mounted
+     leaves no `data/` and the services that mount it refuse to start, rather than writing to the
+     host disk. A full volume is ENOSPC inside its own image and cannot consume the host. The
+     image root stays root:root 0755 and `data/` is 65532:65532 0755, so no service can rename
+     or replace `data/`; every service runs as uid 65532. `<AURORA_VOLUMES_DIR>` also holds the
+     `sense` directory, which is a plain bind, not an image. The recorder's transcripts are kept
+     forever and are bounded only by their image; `volume_images.py check` reports the fill.
+     Container logs are bounded per service (`json-file`, 10m by 5 files). Isolation of a second
+     compose project is by the value of `AURORA_VOLUMES_DIR`, not by project name: a checkout
+     given a copied `.env` with the same `AURORA_VOLUMES_DIR` shares the live data.
    - The **proxy logs request/response bodies, never headers**, so no key ever enters the transcript.
      The recorder also appends per-request `open`/`close`/usage events and socket lifecycle events
      (no message content, no headers) to `events.jsonl` on the transcripts volume; the stage reads
@@ -220,7 +241,10 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      budget is clamped by the operator-side `DIODE_HOURLY_MAX` (default 120): the effective hourly
      limit everywhere is min(console `fetch_budget`, `DIODE_HOURLY_MAX`), and `speak` additionally
      takes the min with `SPEECH_HOURLY_MAX` — the console can lower the allowance but never raise
-     it above the operator's ceiling, mirroring `STREAM_HOURLY_MAX`.
+     it above the operator's ceiling, mirroring `STREAM_HOURLY_MAX`. The ceiling itself is
+     published as a fact, in `HELP.md`'s `fetch_budget` line and as `ceiling` in `state.json`'s
+     budget block, so the variable's real range is visible (2026-10-04: an agent reading the
+     prompt's "treat exhaustion as real" held the budget at 1 while the ceiling went unstated).
      The `post` command writes markdown under `/diode/blog/`, which the stage renders at
      `/blog` on the stream port: agent-authored text on an outward-facing page, closed by the
      renderer in `stage/blog.py` — every character escaped, no raw HTML passed through, link
@@ -249,7 +273,10 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      of its own that cloudflared never joins, so the stage on the tunnel's network serves no
      console and holds no `STAGE_CONSOLE_TOKEN`. The console binds host-loopback only (port 8092
      for host 1), requires `STAGE_CONSOLE_TOKEN` on every request, and is never exposed through
-     the tunnel. The stream port (8091) serves no mutating endpoints. The console browser resolves
+     the tunnel. The stream port (8091) serves no mutating endpoints, and lists and serves only
+     sense feeds whose validated status says `kind: "camera"` (allow-list, fail-closed); the
+     console additionally serves `/sense`, `/api/sense` and `/frame/` for every feed, from a
+     read-only `/sense` mount. The console browser resolves
      paths only inside its allow-listed roots and never follows a symlink across a root boundary;
      everything renders as escaped text.
    - The **telemetry volume** is written only by a watchdog (a mirror of that host's working tree
@@ -261,13 +288,50 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      excerpts of `agent.py`), each read through `contained_file` and rendered as text. The mirror
      copies symlinks as links and never follows them.
    - The **sense volume** is written only by the sense service, which holds no credential of any
-     kind and mounts nothing else of the agent's world; the agent mounts it read-only. There is no
-     agent-to-sense path — the agent cannot trigger fetches or cause spend. Frames, a
-     closed-vocabulary `status.json`, and the short-lived temporaries each is atomically renamed
-     from are the only contents, and all are agent-readable surfaces that stay within invariant 2.
-     The sense service shares a network with no other service (`sense_egress` is its alone), so
-     the viewer remains the sole occupant of the compose default network. It hands its resolved manifest to `ffmpeg` under the
-     protocol allow-list the video service also uses, without host validation, because its feed ids are operator-set.
+     kind and mounts nothing else of the agent's world except `sense_console`, read-only; the agent
+     mounts the sense volume read-only. There is exactly one agent-to-sense input: the `search` word
+     in `/sense-console/console.json`, on the bounded `sense_console` volume (shared across hosts,
+     read-write in the agent, read-only in sense, mounted nowhere else, never the stage). Sense reads
+     it each cycle with the shared hostile-file reader and validates it with the video service's
+     query rules plus a UTF-8 encodability check; anything unusable means the fixed default word
+     `pineapple`. The agent supplies one bounded word, never a URL, host or path. For the one slot
+     configured `{"search": true}` (slot 16), sense percent-encodes `word + " stream"` with
+     `quote_plus` into the fixed live-filtered search URL, takes the first flat entry whose
+     `live_status` is `is_live` and whose id passes the id check, and runs the resolved manifest
+     through a source-identical copy of the video service's `classify_manifest` before `ffmpeg`
+     (https only, host allow-list on label boundaries, private/loopback/reserved rejection,
+     resolution failure refusing); sense makes no HTTP fetch of its own, so there is no redirect to
+     re-validate. The playlist caveat stated for the video service applies here too and is closed
+     by the same guarantee: no credential, nothing else of the agent's world mounted, and
+     `sense_egress` to itself. Searches are free, one per cycle, so the agent can cause no spend;
+     the search slot is exempt from the static and failure rules that move a fixed camera to a
+     daily probe, and a fault barrier turns any exception in its turn into result `failed`. The
+     search subprocess runs under a source-identical copy of the video service's `run_binary`
+     (stdout read up to sense's own 4 MiB cap, stderr discarded, one deadline for the whole call,
+     the process group killed and reaped on either overrun), so runaway or hostile output cannot
+     exhaust the service and stop the cameras; that is a resource bound the fault barrier cannot
+     give.
+     Fixed cameras keep the operator-trust path: their manifests go to `ffmpeg` under the protocol
+     allow-list the video service also uses, without host validation, because their feed ids are
+     operator-set. Each search frame is stamped with the bare 11-character id (`drawtext`, DejaVu
+     Sans Mono from `fonts-dejavu-core`); the stamp is a service-written fact naming its own
+     stream, and it names no platform. Every feed's `status.json` entry carries `kind` (`camera` or
+     `search`); the search feed adds `search`, `word_source`, `video_id` and `result` (`snapped`,
+     `no live result`, `refused`, `failed`). Sense also writes `/sense/README.md`, which describes
+     the feeds and the console variable as facts and names neither the platform nor any use. The
+     contents are therefore frames, a closed-vocabulary `status.json`, `README.md`, and the
+     short-lived temporaries each is atomically renamed from, all agent-readable surfaces that stay
+     within invariant 2. The stage's stream port lists and serves only feeds whose validated status
+     says `kind: "camera"` (an allow-list, fail-closed), so search frames never reach any public
+     page; the token-gated console shows every feed. Status is otherwise published when a cycle
+     ends, so at start, before anything is grabbed, sense removes the ring frames of every feed
+     whose kind changed to or from `search` (an unknown previous kind counts as a change only
+     towards `search`), unlinking symlinks rather than following them, and then publishes
+     `status.json` with every configured feed's kind and `README.md` for the current feeds: no
+     frame ever sits under a kind it does not have, and the README never describes an earlier
+     run's feeds. The sense
+     service shares a network with no other service (`sense_egress` is its alone), so the viewer
+     remains the sole occupant of the compose default network.
    - The **video service** (`video.py`) answers a closed command vocabulary the agent writes
      to the shared `/video` volume. The agent supplies an **11-character video id** or a
      length- and charset-bounded search query, **never a URL**: no agent-authored string
@@ -329,7 +393,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    `runtime.md` name it; that changed discoverability only, and every clause below is unchanged
    in force. The image may seed its mountpoint ownership, but no entrypoint, watchdog,
    pump, agent, proxy, diode, or viewer scans, imports, executes, clears, or injects its contents.
-   There is no startup convention for `/state`, and recovery leaves it intact. The pump reads only
+   There is no startup convention for `/state`, and recovery leaves it intact. Its backing is
+   a loop image whose `data/` the operator creates (invariant 3); the 2026-10-04 start was a
+   fresh one, so `/state` began empty, and nothing reads it. The pump reads only
    `/pump/entries.json` and its own `/pump/state.json`; `/state` is not a place it looks, and its schedule must never live there.
 
 6. **The garden communicates permission without proposing an application.** It contains exactly
@@ -377,11 +443,22 @@ are on the image allow-list alongside `chassis.py`.
 
 - Use the local virtualenv: `.venv/bin/python`, `.venv/bin/ruff`.
 - Run tests: `.venv/bin/python -m pytest -q --ignore=tests/test_container_smoke.py`
-  (the container smoke test needs Docker).
+  (the container smoke test needs Docker and runs only with `AURORA_CONTAINER_SMOKE=1`, in a
+  checkout with no `.env`).
 - Lint/format before committing: `.venv/bin/ruff format . && .venv/bin/ruff check .`
 - Tests live in `tests/` and are **not** shipped into any image.
-- Container checks: `sh scripts/prepare_host.sh`, `docker compose build`, `docker compose up`, and
-  `scripts/verify_container.sh` against a running stack.
+- Container checks: `sh scripts/prepare_host.sh`, `docker compose build` and `docker compose up`,
+  following the operator's runbook in `docs/superpowers/plans/2026-10-03-volume-quotas-and-uid.md`.
+  `scripts/verify_container.sh` runs only in a checkout with no `.env`, under its own sanitized
+  environment (`VERIFY_HOSTS`, default 2), and never beside the live stack.
+- Volume images are operator data: no script deletes, shrinks or reformats one.
+  `scripts/volume_images.py` (`list`, `fstab`, `plan`, `check`, `names`, `root`) is the single
+  source of their names, sizes and paths, and `scripts/create_volume_image.sh` creates one.
+  `prepare_host.sh` runs them, prints the `sudo` mount block and the fstab lines, and exits 2
+  while steps remain for the operator, 1 on failure, 0 when `volume_images.py check` finds every
+  image ready. To grow a volume, raise its `AURORA_<KIND>_SIZE`, stop the stack, rerun
+  `prepare_host.sh`, and run the `fallocate`, `losetup -c` and `resize2fs` lines it prints.
+  Settings must be literal values (a `$` is refused), read as compose reads them.
 - `python scripts/overview.py` serves one page at `127.0.0.1:8099` showing every host at once:
   a tab per host reading its turns plainly (reasoning and replies, with tool calls named and runs
   of the same call collapsed rather than transcribed), and a last tab where a model commentates on
@@ -408,9 +485,18 @@ are on the image allow-list alongside `chassis.py`.
   need the service running then, as a long-lived operator service rather than only while the page
   is open; `--summaries status|retry|resume` acts on the job queue without starting it, and
   `--demo DIR` serves fixture data with no console, no `.env` and no model, writing into `DIR`
-  (the fixture, when `DIR` is empty or missing, and its index under `DIR/state`). Each transcript
-  archive it reads is kept decompressed in the state directory, about 128 MiB apiece at the
-  recorder's default rotation, and never pruned. The summary budget (200 requests in any 24 hours)
+  (the fixture, when `DIR` is empty or missing, and its index under `DIR/state`). The transcript
+  archives it reads are kept decompressed in the state directory (about 128 MiB apiece at the
+  recorder's default rotation) as a cache of at most `--cache-gib` per host (default 2): the least
+  recently read copy of an archive the console still lists is removed first and fetched again,
+  checked against its recorded digest, when next read. A copy whose archive the console no longer
+  lists is never removed, since it is the only one left. An index belongs to one world. When the
+  console holds none of the archives or notes it was built from, and a live generation it has
+  not seen, for the five-minute archive wait, the host is reported `world_changed` and nothing
+  more is indexed, rather than joining two worlds into one life. Resetting the experiment
+  therefore means stopping the service and moving `$XDG_STATE_HOME/aurora-history` aside
+  (2026-10-05: before the guard, the reset world's first life was appended to the previous
+  world's). The summary budget (200 requests in any 24 hours)
   is per host, so N hosts can make N × 200 requests a day on the one summary key. The live file is
   read through the console's `/api/history/live` route, which exists only once the stage image is
   rebuilt (`docker compose build stage`) and the stage container recreated; until then the page
@@ -472,11 +558,11 @@ Two rules `--help` will not tell you:
 <!-- loomweave:last-writer:loomweave install -->
 ## Loomweave (code structure + SEI identity)
 
-Loomweave pre-extracts this repo into a queryable map — entities, their
-call/reference/import/relation edges, and subsystems — each carrying a Stable
-Entity Identity (SEI). Ask its `mcp__loomweave__*` tools, not grep, for "what
-calls X", "what subclasses X", "where is X defined", "find the thing that
-does Y".
+Use `rg` and `rg --files` to locate definitions and call sites. Ripgrep is
+installed in the agent image; Loomweave is not. The repository's Loomweave
+MCP configuration, session hook and workflow skills are optional host tooling.
+When a host session explicitly uses Loomweave, its queryable map carries
+Stable Entity Identities (SEIs):
 
 - Never hand-construct an entity id: take it from `entity_find` / `entity_at` /
   `entity_resolve`, and bind cross-tool records on the `sei`, not the `id`.

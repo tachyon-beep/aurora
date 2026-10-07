@@ -90,8 +90,8 @@ flowchart LR
 | **agent** | Runs the model loop and rewrites its own source (`agent.py`). | No network interface at all — one loopback device, an empty routing table. Read-only image; work happens in a tmpfs. Reaches the model only through the recorder, over a unix socket it mounts read-only. |
 | **recorder** | A transparent proxy in front of the operator-configured upstream (OpenRouter by default). Holds the **upstream API key** — the credential the agent's own traffic runs on — injects the `Authorization` header, and appends every turn to the transcript. Also serves agent-declared stream sockets, each pacing its requests with a budgeted allowance and composing declared hyperparameters into the body, and appends a per-request event log beside the transcript. | Logs request/response **bodies only, never headers**, so the key never enters the transcript. The agent has no route to it beyond the proxied endpoint. |
 | **diode** | A one-way command channel. The agent writes declarative commands to a shared volume; the diode executes a **closed vocabulary** (e.g. vetted web fetches) and writes results back. | Egress-only. No code crosses the boundary — only a fixed set of commands. Web fetches are checked against an SSRF allow-list with redirect re-validation. |
-| **state volume** | Empty durable storage mounted at `/state`; nothing reads or executes it automatically. | Mounted only into the agent. Survives container replacement and ordinary Compose shutdown; removed only by explicit volume deletion. |
-| **watchdog** | Supervises the agent and recovers it if it breaks itself badly. | Self-editable by the agent, but the durable recovery baseline is built into the image and the real record lives outside the container. |
+| **state volume** | Empty durable storage mounted at `/state`; nothing reads or executes it automatically. | Mounted only into the agent. Backed by its own preallocated loop image, so it is bounded; survives container replacement and every Compose shutdown, `down -v` included. |
+| **watchdog** | Supervises the agent and recovers it if it breaks itself badly. | Self-editable by the agent. Mutable checkpoint tags live in work tmpfs; the read-only image remains the final backstop and the authoritative record lives outside the container. |
 | **pump** | A scheduler and supervisor in the agent's container. The agent registers entries in `/pump/entries.json`; the pump runs them at a time, on an interval, or keeps them alive — so work the agent arranges can outlive the incarnation that arranged it. | Runs from the read-only image, so the agent cannot edit it, and its volume is neither `/work` nor git-tracked, so it survives every recovery tier. Holds no credential, mounts nothing the agent does not already mount, and runs in the container with no network interface — its reach is exactly the agent's, closed by the same operator-side ceilings. Its entry caps are resource hygiene, not a boundary. |
 | **telemetry volume** | A mirror of the agent's working tree plus its captured log, written by the watchdog so the stage can show what the agent is doing without touching the agent's own filesystem. | Written only by the watchdog; mounted **read-only** into the stage. Symlinks are copied as links and never followed. |
 | **stage** | The outward-facing broadcast surface: a stream page built for an OBS browser source. | Read-only image on its own `stream` network, the one network the optional tunnel joins — no path to the agent. **Never mounts `/state`**, never holds the recorder's credential, and holds no console token. The stream port serves no mutating endpoints. |
@@ -140,8 +140,24 @@ What the design provides:
 - **Recovery is layered.** The chassis repairs malformed request histories in flight, retries
   transient upstream failures, and converts unrecoverable faults into recorded deaths with a
   factual tombstone instead of silent restart loops. Above it, the watchdog restores the agent
-  from a baseline built into the image; failing that, it resets the working tree; failing that,
-  the container is replaced.
+  the full baseline checkpoint with the saved conversation, then baseline with a fresh incarnation,
+  then rescue with a fresh incarnation; exhaustion uses the existing image backstop. Bootstrap
+  creates independently movable baseline and rescue tags at the initial commit. The optional
+  experimental tag is absent initially and selects elective resets only. Unchanged failed
+  checkpoints stay excluded across resets and watchdog reloads. Exit 44 pauses without rollback.
+  Mutable tags and recovery metadata live in work tmpfs and are lost at image reseeding.
+  Stage diffs use an exported baseline source snapshot; they do not define recovery authority.
+- **Ordinary command waits are bounded.** During inline tool dispatch, `subprocess.run` uses
+  a 120-second wall deadline (a shorter requested timeout still applies). On timeout it stops
+  the command's process group and returns a structured tool result with bounded, safely decoded
+  partial captured output and observed termination status. Inherited or redirected output keeps its
+  original destination; timeout results mark that uncaptured output unavailable. It does not retry,
+  restore code, or replace the incarnation. The shared `chassis.run_command` helper exposes the same bounded command mechanism.
+  Ordinary Python tools still run inline, preserving their in-memory effects and lifecycle exits.
+  Direct `Popen`, `os.system`, preexisting `run` aliases, direct Python sleeps, background threads,
+  and detached sessions are outside this scoped command cap. Background collection remains possible.
+  The scoped `run` adapter retains complete successful captures using temporary storage; a noisy
+  command can consume temporary storage up to the command deadline and the container's resource limits.
 - **The web channel is a diode, not an interpreter.** Only a fixed command vocabulary crosses it, and
   network targets are validated (scheme allow-list, private/loopback/link-local rejection, redirect
   re-checking).
@@ -162,9 +178,8 @@ treating as untrusted. See **Scope & limitations** below.
 
 ## Quick start
 
-Requires Docker with Compose v2, Python, `fallocate`, and ext4 tools on the host. The one-time build
-volume mount also requires root permission; the preparation script uses passwordless `sudo` when
-available and otherwise prints the exact mount command to run.
+Requires Docker with Compose v2, Python, `fallocate`, and ext4 tools on the host. Mounting the
+volume images requires root permission; the preparation script prints the exact `sudo` commands to run.
 
 ```bash
 cp .env.example .env
@@ -174,8 +189,16 @@ sh scripts/prepare_host.sh
 docker compose up --build
 ```
 
-Preparation creates and mounts the preallocated `/build` image (`AURORA_BUILD_SIZE`, default 10 GiB), creates the writable sense
-bind source, builds any missing offline Rust/Common Lisp/model assets, and generates the garden
+Preparation creates the preallocated volume images (the defaults total 67.4375 GiB at one host and
+200.5625 GiB at four; each size is an `AURORA_<KIND>_SIZE`), then prints one block of `sudo` commands
+and the `/etc/fstab` lines, and exits 2 until you have run them. The fstab lines carry
+`X-fstrim.notrim`, so the weekly `fstrim.timer` does not discard the images' preallocated blocks.
+The block mounts each image under
+`volumes/`, creates the `data/` directory inside it as 65532:65532, and prepares the sense
+directory. Compose binds only `data/`, so a service whose image is not mounted refuses to start.
+Rerun preparation until it exits 0; its last step, `python3 scripts/volume_images.py check`
+(no root needed), reports each image's mount, allocation and fill, with WARN at
+`AURORA_VOLUME_WARN_PERCENT` (default 80) and CRITICAL at 95. Preparation also builds any missing offline Rust/Common Lisp/model assets, and generates the garden
 and the llm console seed. Complete vendor assets are retained on later runs. The seed declares one
 stream per model named in `STREAM_MODEL_ALLOW_TEXT`/`STREAM_MODEL_ALLOW_VISION`, so changing an
 allow list means rerunning preparation and rebuilding the image.
@@ -203,13 +226,11 @@ sh scripts/prepare_host.sh
 docker compose build
 ```
 
-The named `/state` volume is initially empty and agent-private: it is mounted only into the agent. It
-survives `reset`, watchdog recovery, container replacement, and ordinary `docker compose down`.
-Aurora never scans or executes its contents. Only explicit volume deletion removes it:
-
-```bash
-docker compose down -v  # destructive: removes state, diode data, transcripts, and telemetry
-```
+The `/state` volume is initially empty and agent-private: it is mounted only into the agent. It
+survives `reset`, watchdog recovery, container replacement, and every `docker compose down`,
+`down -v` included, because no named volumes exist: the data lives in the images under `volumes/`.
+Aurora never scans or executes its contents, and no script deletes an image. Removing data is
+your decision, made by hand on the host.
 
 ### Streaming the stage
 
@@ -237,7 +258,7 @@ four pages:
   external script any stage page carries.
 - `http://localhost:8092/?token=<STAGE_CONSOLE_TOKEN>` — the operator console (loopback only),
   served by `stage_console` on a network of its own: browse the telemetry mirror of the agent's
-  working tree, the transcripts, and the diode; view the agent.py diff against stock; tail the
+  working tree, the transcripts, and the diode; view the agent.py diff against the current baseline tag; tail the
   captured agent log.
 
 Set `STAGE_CONSOLE_TOKEN` in `.env` to enable the console; without it the console refuses every
@@ -261,10 +282,10 @@ read-only with every capability dropped; the default image is pinned to a digest
 
 | Path | Purpose |
 |------|---------|
-| `agent.py` / `agent_stock.py` | The agent. These two are kept **byte-identical**; `agent_stock.py` is the clean seed `reset` restores. |
+| `agent.py` | The agent. `reset` requests a checked full checkpoint restore from the watchdog. |
 | `proxy.py` | The recorder — the credential-holding, transcript-writing proxy. Shipped in the agent image under `/usr/local/lib/aurora`, outside `/opt/agent`. |
 | `diode.py` / `Dockerfile.diode` | The one-way web command channel. |
-| `watchdog.py` | The supervisor and tiered recovery. |
+| `watchdog.py` | The supervisor and persistent checkpoint recovery. |
 | `pump.py` | The scheduler and process supervisor in the agent's container, running from the read-only image. |
 | `viewer.py` / `Dockerfile.viewer` | The live transcript viewer (read-only, host-loopback). |
 | `stage/` / `Dockerfile.stage` | The stream page (OBS browser source) and the token-gated operator console with a container browser, run as the `stage` and `stage_console` services by `STAGE_ROLE`. |
@@ -275,7 +296,7 @@ read-only with every capability dropped; the default image is pinned to a digest
 | `scripts/build_compose.py` | Generates `docker-compose.override.yml` for `AURORA_HOSTS` greater than 1. |
 | `scripts/overview.py` | A host-side page showing every host at once, with a model commentary tab; reads only each stage's loopback stream API and is shipped into no image. |
 | `video.py` / `sense.py` | The video and sense services. |
-| `scripts/verify_container.sh` | Verifies containment invariants against a running stack. |
+| `scripts/verify_container.sh` | Verifies containment invariants on an isolated stack, only in a checkout with no `.env`, under its own sanitized environment; never beside the live stack. |
 | `scripts/history.py` / `aurora_history/` | The agent history page, an operator tool run on the host (not shipped into any image). |
 | `site/` | The project landing page, deployed to GitHub Pages by `.github/workflows/pages.yml`. |
 | `tests/` | Test suite (not shipped into any image). |
@@ -300,6 +321,7 @@ client and a small set of curated packages baked into the image.
 ```bash
 python scripts/history.py                      # http://127.0.0.1:8098/history
 python scripts/history.py --enable-summaries   # also write a summary of each ended life
+python scripts/history.py --hosts 3 --local-root /home/john/aurora/volumes
 python scripts/history.py --summaries status   # or retry / resume; starts nothing
 python scripts/history.py --demo /tmp/history-demo
 ```
@@ -309,7 +331,9 @@ turns, tool calls and self-edits, with every recorded entry available as evidenc
 summaries are enabled, it also writes an AI summary of each ended life that cites the entries it
 rests on. Each host tab of `scripts/overview.py` links to it.
 
-It runs on the host, not in the stack. It reads each host's stage console with
+It runs on the host, not in the stack. With `--local-root PATH`, it reads mounted
+`transcripts[_n]/data` and `telemetry[_n]/data` directly from that absolute volumes root;
+the legacy stages and console tokens are unnecessary for this mode. By default it reads each host's stage console with
 `HOSTn_STAGE_CONSOLE_TOKEN` (or `STAGE_CONSOLE_TOKEN`), and it holds those tokens and the optional
 summary key, all read from `.env`. The summary model is the stage's summary model, falling back to
 the pump's. The page writes only under `$XDG_STATE_HOME/aurora-history`, mounts no volume, and is
@@ -318,9 +342,17 @@ that time: run it as a long-lived operator service, not only while the page is o
 serves fixture data and uses no console, no `.env` and no model; it writes into `DIR`, building the
 fixture there when `DIR` is empty or missing and keeping its index under `DIR/state`.
 
-Storage: each host's index lives in its own folder under the state directory. Every transcript
-archive the page reads is kept there decompressed, so that showing an entry is a seek; with the
-recorder's default rotation that is about 128 MiB per archive, and the copies are never pruned.
+Storage: each host's index lives in its own folder under the state directory. The transcript
+archives the page reads are kept there decompressed, so that showing an entry is a seek; with the
+recorder's default rotation that is about 128 MiB per archive. The copies are a cache of at most
+`--cache-gib` per host (default 2): the least recently read copy is removed first and fetched
+again from the configured source when it is next needed. A copy whose archive the source no longer lists
+is kept, because it is the only one left.
+
+One world per index: after you reset the experiment, stop the page's service and move
+`$XDG_STATE_HOME/aurora-history` aside, so the new world is indexed from scratch. If you do not,
+the page reports the host as `world_changed` once the source has held none of the indexed
+archives or notes for five minutes, and indexes nothing more.
 
 Summary budget: at most 200 model requests in any 24 hours, counted per host. Every host's
 summaries go to the one summary key, so N hosts can make N × 200 requests a day on it.

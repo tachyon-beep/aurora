@@ -25,8 +25,7 @@ from aurora_history.summaries import (
     build_ledger,
     build_messages,
     build_notes_messages,
-    parse_output,
-    validate,
+    output_errors,
 )
 
 ERROR_CHARS = 300
@@ -390,15 +389,13 @@ class Worker:
             notes = [ask(build_notes_messages(evidence, n)) for n in range(len(evidence.chunks))]
         messages = build_messages(evidence, ledger, notes)
         reply = ask(messages)
-        output = parse_output(reply)
-        errors = validate(output, evidence.manifest, evidence.coverage)
+        output, errors = output_errors(reply, evidence.manifest, evidence.coverage)
         if errors:
             messages += [
                 {"role": "assistant", "content": reply},
                 {"role": "user", "content": RETRY.format(errors="; ".join(errors))},
             ]
-            output = parse_output(ask(messages))
-            errors = validate(output, evidence.manifest, evidence.coverage)
+            output, errors = output_errors(ask(messages), evidence.manifest, evidence.coverage)
         if errors:
             raise SummaryRejected("; ".join(errors))
         return output

@@ -1,3 +1,4 @@
+import io
 import datetime
 import json
 import os
@@ -1082,7 +1083,29 @@ def test_help_describes_the_budget_as_network_operations(tmp_path, monkeypatch):
     monkeypatch.setattr(diode, "HELP_FILE", str(tmp_path / "HELP.md"))
     diode.write_help({})
     text = (tmp_path / "HELP.md").read_text(encoding="utf-8")
-    assert "fetch_budget: integer, number of network operations allowed per hour" in text
+    assert "fetch_budget: integer, number of network operations allowed per hour," in text
+
+
+def test_help_states_the_operator_ceiling_on_the_budget(tmp_path, monkeypatch):
+    # The console can raise fetch_budget only up to DIODE_HOURLY_MAX; the help names that
+    # range as a fact so the variable's reach is not left to guesswork.
+    monkeypatch.setattr(diode, "HELP_FILE", str(tmp_path / "HELP.md"))
+    monkeypatch.setenv("DIODE_HOURLY_MAX", "45")
+    diode.write_help({})
+    text = (tmp_path / "HELP.md").read_text(encoding="utf-8")
+    assert (
+        "fetch_budget: integer, number of network operations allowed per hour, at most 45" in text
+    )
+    monkeypatch.delenv("DIODE_HOURLY_MAX")
+    diode.write_help({})
+    text = (tmp_path / "HELP.md").read_text(encoding="utf-8")
+    assert f"allowed per hour, at most {diode.DIODE_LIMIT_MAX}\n" in text
+
+
+def test_budget_status_carries_the_ceiling_when_given_one():
+    status = diode.budget_status([], 1_000_000.0, 3600, limit=1, ceiling=120)
+    assert status["limit"] == 1 and status["ceiling"] == 120
+    assert "ceiling" not in diode.budget_status([], 1_000_000.0, 3600, limit=1)
 
 
 def test_speak_writes_an_utterance_and_charges_the_shared_budget(tmp_path, monkeypatch):
@@ -2325,3 +2348,21 @@ def test_budget_status_carries_the_limit_when_given_one():
 def test_budget_status_omits_the_limit_by_default():
     status = diode.budget_status([], 1_000_000.0, 3600)
     assert "limit" not in status
+
+
+def test_a_slow_host_is_given_its_own_fetch_timeout(monkeypatch):
+    timeouts = []
+
+    class Opener:
+        def open(self, request, timeout):
+            timeouts.append((request.full_url, timeout))
+            return io.BytesIO(b"body")
+
+    monkeypatch.setattr(diode, "classify_url", lambda url: (True, ""))
+    monkeypatch.setattr(diode, "_make_opener", Opener)
+
+    assert diode._fetch("https://export.arxiv.org/api/query?search_query=all:x") == (True, "body")
+    assert diode._fetch("https://example.com/feed") == (True, "body")
+
+    assert [t for _, t in timeouts] == [120, diode.FETCH_TIMEOUT]
+    assert diode.FETCH_TIMEOUT == 15

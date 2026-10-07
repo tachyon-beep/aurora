@@ -144,16 +144,16 @@ def _stamp(path):
 
 
 def _source_delta(work_dir):
-    """(added, removed) line counts between the mirrored agent.py and its seed, or None."""
+    """(added, removed) line counts between the mirrored agent.py and its exported baseline source, or None."""
     current = data.contained_file(work_dir, os.path.join(work_dir, "agent.py"))
-    seed = data.contained_file(work_dir, os.path.join(work_dir, "agent_stock.py"))
-    if current is None or seed is None:
+    reference = data.contained_file(work_dir, os.path.join(work_dir, "baseline_reference.txt"))
+    if current is None or reference is None:
         return None
-    key = (current, _stamp(current), seed, _stamp(seed))
+    key = (current, _stamp(current), reference, _stamp(reference))
     if _DELTA_MEMO.get("key") == key:
         return _DELTA_MEMO.get("value")
     new_text = data._read_capped(work_dir, current, MAX_SOURCE_BYTES)
-    old_text = data._read_capped(work_dir, seed, MAX_SOURCE_BYTES)
+    old_text = data._read_capped(work_dir, reference, MAX_SOURCE_BYTES)
     if new_text is None or old_text is None:
         _DELTA_MEMO.update({"key": key, "value": None})
         return None

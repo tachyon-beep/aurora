@@ -1,10 +1,7 @@
 # Audience Presence and Polls — Design
 
 **Date:** 2026-08-22, revised 2026-10-03
-**Status:** Revision 2, 2026-10-03, for operator review. Supersedes revision 1 (approved for
-planning 2026-08-22). The plan `docs/superpowers/plans/2026-08-22-audience-presence-and-polls.md`
-is superseded: its presence, diode and stage-write tasks are void. It will be rewritten once this
-revision is approved.
+**Status:** Revision 2, approved 2026-10-04 with operator decisions 1-3 resolved as recommended (see the end of this document). Supersedes revision 1 (approved for planning 2026-08-22). The plan `docs/superpowers/plans/2026-08-22-audience-presence-and-polls.md` is superseded: its presence, diode and stage-write tasks are void. It is rewritten after the volume quotas land, and the system ships dark.
 **Basis:** the operator's ruling on review item Q7 (`docs/code-review-2026-10-03.md` §7); invariant 2
 as restated on 2026-10-03 (true, complete, unassigned); the multi-host design (2026-09-11); the
 diode pattern (2026-09-12).
@@ -272,15 +269,14 @@ container. In the same change: CLAUDE.md gains the Containment paragraph under i
 patches only `agent`) are updated, since it now reads `AUDIENCE_ENABLED` and patches `stage` and
 `stage_console` too.
 
-## Operator decisions needed
+## Operator decisions (resolved 2026-10-04)
 
-1. **Presence.** *Recommendation:* drop it. *Alternative:* the pull-only boolean under Presence.
-2. **What "off" means.** *Recommendation:* absent; toggling ends the lineage. *Alternative:* services
-   and `/poll` always present, inert when off. Toggling is then live, but every genesis world has an
-   empty `/poll`, a hint with no fact behind it, which multi-host §6 rejected for the same reason.
-3. **The system prompt.** `system_prompt.txt` says "there are no external users, and you should not
-   invent them" and "There is no external evaluator or observer". The poll HELP line, which must be
-   true under the restated invariant 2, contradicts both from inside. *Recommendation:* treat
-   enabling as blocked on Q1. Revise those lines in the same change that enables the system, for
-   example to the review's "no one will mark your choices correct or incorrect". This is the
-   deliberate identity change G3 said an audience would require.
+1. **Presence:** dropped. No presence or audience-size signal reaches the agent in any form.
+2. **What "off" means:** absent. With the switch off, the poll services and `/poll` do not exist,
+   and toggling recreates the agent container.
+3. **The system prompt:** enabling is blocked on a prompt revision made in the same change. The
+   "no external evaluator or observer" line has already gone (2026-10-03); "there are no external
+   users, and you should not invent them" remains, and the operator approves its replacement
+   wording when the system is enabled.
+4. **Sequencing:** build after the volume quotas (D1), shipping dark (the switch absent, the stack
+   unchanged). The poll volumes are bounded images like every other named volume.

@@ -70,7 +70,7 @@ def _fixture_tree(
     tombs.mkdir(parents=True)
     for i, text in enumerate(tombstones, start=1):
         (tombs / f"incarnation-{i:04d}.txt").write_text(text, encoding="utf-8")
-    (work / "agent_stock.py").write_text("a\nb\nc\n", encoding="utf-8")
+    (work / "baseline_reference.txt").write_text("a\nb\nc\n", encoding="utf-8")
     (work / "agent.py").write_text("a\nb\nc\nd\n", encoding="utf-8")
     transcript = tmp_path / "agent_life_transcript.jsonl"
     entry = {

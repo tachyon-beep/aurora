@@ -17,7 +17,7 @@ def console(tmp_path, monkeypatch):
     telemetry = tmp_path / "telemetry"
     (telemetry / "work").mkdir(parents=True)
     (telemetry / "work" / "agent.py").write_text("CURRENT\n", encoding="utf-8")
-    (telemetry / "work" / "agent_stock.py").write_text("STOCK\n", encoding="utf-8")
+    (telemetry / "work" / "baseline_reference.txt").write_text("STOCK\n", encoding="utf-8")
     monkeypatch.setattr(server, "TELEMETRY_DIR", str(telemetry))
     monkeypatch.setattr(server, "TRANSCRIPT_DIR", str(tmp_path / "transcripts"))
     monkeypatch.setattr(server, "DIODE_DIR", str(tmp_path / "diode"))
@@ -130,7 +130,7 @@ def test_diff_view(console):
     assert "-STOCK" in text and "+CURRENT" in text
 
 
-@pytest.mark.parametrize("name", ["agent.py", "agent_stock.py"])
+@pytest.mark.parametrize("name", ["agent.py", "baseline_reference.txt"])
 def test_diff_rejects_a_source_symlink_outside_telemetry(console, tmp_path, name):
     outside = tmp_path / f"outside-{name}"
     outside.write_text("OUTSIDE-DIFF-SENTINEL\n", encoding="utf-8")
@@ -688,7 +688,7 @@ def test_stream_snapshot_marks_edits_and_endings(tmp_path, monkeypatch):
 def test_stream_snapshot_reports_diff_statistics_but_no_source(tmp_path, monkeypatch):
     telemetry = tmp_path / "telemetry"
     (telemetry / "work").mkdir(parents=True)
-    (telemetry / "work" / "agent_stock.py").write_text("a\nb\n", encoding="utf-8")
+    (telemetry / "work" / "baseline_reference.txt").write_text("a\nb\n", encoding="utf-8")
     (telemetry / "work" / "agent.py").write_text("a\nSECRETLINE\nb\n", encoding="utf-8")
     transcripts = tmp_path / "transcripts"
     transcripts.mkdir()

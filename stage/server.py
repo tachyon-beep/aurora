@@ -38,6 +38,7 @@ TELEMETRY_DIR = os.environ.get("TELEMETRY_DIR", "/telemetry")
 SENSE_DIR = os.environ.get("SENSE_DIR", "/sense")
 STREAM_PORT = int(os.environ.get("STREAM_PORT", "8091"))
 CONSOLE_PORT = int(os.environ.get("CONSOLE_PORT", "8092"))
+DEFAULT_WARN_PERCENT = diag.DEFAULT_WARN_PERCENT
 STAGE_ROLES = ("stream", "console", "both")
 
 DISPLAY_TURNS = 10
@@ -199,6 +200,33 @@ class _BaseHandler(BaseHTTPRequestHandler):
     do_DELETE = _reject_method
     do_PATCH = _reject_method
 
+    def _handle_frame(self, route, include_search=False):
+        """Serve one captured sense frame.
+
+        The route carries exactly two segments after the prefix. Both are
+        matched against directory listings inside sensecam rather than joined
+        from the request, so traversal is impossible by construction, and the
+        resolved path is contained and size-capped there. The body is
+        streamed for the same reason the audio route streams: this route is
+        on the public stream port. Unless include_search is set, a frame of
+        any feed not marked a camera gets the same 404 as a missing frame.
+        """
+        parts = route.split("/")
+        if len(parts) != 4:
+            self._send(404, json.dumps({"error": "not found"}))
+            return
+        feed = unquote(parts[2])
+        if not include_search and feed not in sensecam.camera_feeds(
+            sensecam.feed_status(SENSE_DIR)
+        ):
+            self._send(404, json.dumps({"error": "not found"}))
+            return
+        target = sensecam.frame_bytes_path(SENSE_DIR, feed, unquote(parts[3]))
+        if target is None:
+            self._send(404, json.dumps({"error": "not found"}))
+            return
+        self._send_contained(SENSE_DIR, target, "image/jpeg", max_bytes=sensecam.FRAME_MAX_BYTES)
+
 
 class ConsoleHandler(_BaseHandler):
     def _authorized(self):
@@ -244,6 +272,8 @@ class ConsoleHandler(_BaseHandler):
             self._handle_diag_stream(query)
         elif route == "/api/diag/entry":
             self._handle_diag_entry(query)
+        elif route == "/api/diag/volumes":
+            self._send(200, json.dumps(diag.volume_usage(volume_roots(), warn_percent())))
         elif route == "/api/roots":
             self._send(200, json.dumps(sorted(browse_roots())))
         elif route == "/api/browse":
@@ -254,6 +284,12 @@ class ConsoleHandler(_BaseHandler):
             self._handle_download(query)
         elif route == "/api/diff":
             self._handle_diff()
+        elif route == "/sense":
+            self._send(200, sense_page.SENSE_PAGE_HTML, content_type="text/html; charset=utf-8")
+        elif route == "/api/sense":
+            self._send(200, json.dumps(sense_snapshot(include_search=True)))
+        elif route.startswith("/frame/"):
+            self._handle_frame(route, include_search=True)
         elif route == "/api/history/live":
             self._handle_history_live(parse_qs(parsed.query, keep_blank_values=True))
         else:
@@ -301,15 +337,15 @@ class ConsoleHandler(_BaseHandler):
     def _handle_diff(self):
         work = os.path.join(TELEMETRY_DIR, "work")
         current = data.open_contained(TELEMETRY_DIR, os.path.join(work, "agent.py"))
-        stock = data.open_contained(TELEMETRY_DIR, os.path.join(work, "agent_stock.py"))
-        if current is None or stock is None:
+        reference = data.open_contained(TELEMETRY_DIR, os.path.join(work, "baseline_reference.txt"))
+        if current is None or reference is None:
             if current is not None:
                 current.close()
-            if stock is not None:
-                stock.close()
+            if reference is not None:
+                reference.close()
             self._send(404, json.dumps({"error": "mirror not available"}))
             return
-        text = browse.unified_diff_text(stock, current, "agent_stock.py", "agent.py")
+        text = browse.unified_diff_text(reference, current, "baseline_reference.txt", "agent.py")
         self._send(200, json.dumps({"diff": text}))
 
     def _handle_history_live(self, query):
@@ -396,6 +432,20 @@ class ConsoleHandler(_BaseHandler):
             self._send(404, json.dumps({"error": "not found"}))
             return
         self._send(200, json.dumps(record))
+
+
+def volume_roots():
+    """The mounted volumes whose fill the console reports, by name."""
+    return {"transcripts": TRANSCRIPT_DIR, "telemetry": TELEMETRY_DIR, "diode": DIODE_DIR}
+
+
+def warn_percent():
+    """The fill percentage at which a volume is flagged; an unusable setting keeps the default."""
+    try:
+        value = int(os.environ.get("AURORA_VOLUME_WARN_PERCENT", ""))
+    except ValueError:
+        return DEFAULT_WARN_PERCENT
+    return value if 1 <= value <= 100 else DEFAULT_WARN_PERCENT
 
 
 def _non_negative_int(value):
@@ -1062,16 +1112,23 @@ def _public_achievements(rows):
 SENSE_FEEDS_CAP = 64
 
 
-def sense_snapshot(now=None):
+def sense_snapshot(now=None, include_search=False):
     """Every feed's newest frame merged with the capture service's status.
 
-    Feeds are ordered numerically and capped; a feed that appears in only
-    one of the two sources still gets a row, with the other side's fields
-    None, so a feed that has stopped capturing stays visible as such.
+    Feeds are ordered numerically and capped. With include_search (only the
+    token-gated console sets it) a feed that appears in only one of the two
+    sources still gets a row, with the other side's fields None, and a search
+    row also carries its facts. Without it, only feeds whose validated status
+    says kind "camera" are listed, frames and status alike: a feed with no
+    valid status is left out rather than shown.
     """
     now = time.time() if now is None else now
     frames = sensecam.newest_frames(SENSE_DIR)
     status = sensecam.feed_status(SENSE_DIR)
+    if not include_search:
+        shown = sensecam.camera_feeds(status)
+        frames = {feed: frame for feed, frame in frames.items() if feed in shown}
+        status = {feed: entry for feed, entry in status.items() if feed in shown}
     feeds = sorted(set(frames) | set(status), key=lambda name: (len(name), name))
     out = []
     for feed in feeds[:SENSE_FEEDS_CAP]:
@@ -1082,15 +1139,18 @@ def sense_snapshot(now=None):
         if frame is not None:
             url = "/frame/" + quote(feed, safe="") + "/" + quote(frame["name"], safe="")
             epoch = float(frame["captured_epoch"])
-        out.append(
-            {
-                "feed": _clip(feed, FEED_CAP),
-                "url": url,
-                "captured_epoch": epoch,
-                "state": entry.get("state"),
-                "lively": entry.get("lively"),
-            }
-        )
+        row = {
+            "feed": _clip(feed, FEED_CAP),
+            "url": url,
+            "captured_epoch": epoch,
+            "state": entry.get("state"),
+            "lively": entry.get("lively"),
+            "kind": entry.get("kind"),
+        }
+        if include_search and entry.get("kind") == "search":
+            for key in ("search", "word_source", "video_id", "result"):
+                row[key] = entry.get(key)
+        out.append(row)
     return {"now": now, "fresh_seconds": sensecam.FRESH_SECONDS, "feeds": out}
 
 
@@ -1364,26 +1424,6 @@ class StreamHandler(_BaseHandler):
             "audio/mpeg",
             max_bytes=AUDIO_MAX_BYTES,
         )
-
-    def _handle_frame(self, route):
-        """Serve one captured sense frame.
-
-        The route carries exactly two segments after the prefix. Both are
-        matched against directory listings inside sensecam rather than joined
-        from the request, so traversal is impossible by construction, and the
-        resolved path is contained and size-capped there. The body is
-        streamed for the same reason the audio route streams: this route is
-        on the public stream port.
-        """
-        parts = route.split("/")
-        if len(parts) != 4:
-            self._send(404, json.dumps({"error": "not found"}))
-            return
-        target = sensecam.frame_bytes_path(SENSE_DIR, unquote(parts[2]), unquote(parts[3]))
-        if target is None:
-            self._send(404, json.dumps({"error": "not found"}))
-            return
-        self._send_contained(SENSE_DIR, target, "image/jpeg", max_bytes=sensecam.FRAME_MAX_BYTES)
 
 
 class _BoundedServer(ThreadingHTTPServer):

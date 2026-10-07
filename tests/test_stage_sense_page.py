@@ -83,8 +83,8 @@ def test_feed_status_reads_state_and_lively(tmp_path):
 
     got = sensecam.feed_status(str(sense))
 
-    assert got["1"] == {"state": "active", "lively": 1755000000}
-    assert got["2"] == {"state": "inactive", "lively": None}
+    assert got["1"] == {"state": "active", "lively": 1755000000, "kind": None}
+    assert got["2"] == {"state": "inactive", "lively": None, "kind": None}
 
 
 def test_feed_status_drops_malformed_entries(tmp_path):
@@ -102,7 +102,10 @@ def test_feed_status_drops_malformed_entries(tmp_path):
 
     got = sensecam.feed_status(str(sense))
 
-    assert got == {"1": {"state": None, "lively": None}, "3": {"state": "active", "lively": None}}
+    assert got == {
+        "1": {"state": None, "lively": None, "kind": None},
+        "3": {"state": "active", "lively": None, "kind": None},
+    }
 
 
 def test_feed_status_rejects_an_oversized_file(tmp_path):
@@ -119,8 +122,9 @@ def test_sense_snapshot_merges_frames_and_status_in_feed_order(tmp_path, monkeyp
     (sense / "status.json").write_text(
         json.dumps(
             {
-                "2": {"state": "active", "lively": 1755000000},
-                "3": {"state": "inactive", "lively": None},
+                "2": {"state": "active", "lively": 1755000000, "kind": "camera"},
+                "3": {"state": "inactive", "lively": None, "kind": "camera"},
+                "10": {"kind": "camera"},
             }
         )
     )
@@ -138,11 +142,13 @@ def test_sense_snapshot_merges_frames_and_status_in_feed_order(tmp_path, monkeyp
     assert feeds[1]["url"] is None
     assert feeds[1]["captured_epoch"] is None
     assert feeds[2]["state"] is None
+    assert feeds[2]["kind"] == "camera"
 
 
 def test_sense_api_route_serves_the_snapshot(tmp_path, monkeypatch):
     sense = _ring(tmp_path)
     _frame(sense, "1", "001.jpg")
+    (sense / "status.json").write_text(json.dumps({"1": {"kind": "camera"}}))
     monkeypatch.setattr(server, "SENSE_DIR", str(sense))
 
     status, headers, body = call_stream_route("/api/sense")

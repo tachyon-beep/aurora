@@ -94,10 +94,14 @@ def test_chassis_string_literals_have_no_authorial_voice():
     assert checked
 
 
-def test_agent_and_stock_are_byte_identical():
-    a = open("agent.py", "rb").read()
-    b = open("agent_stock.py", "rb").read()
-    assert a == b
+def test_duplicate_stock_agent_is_removed():
+    from pathlib import Path
+
+    assert not Path("agent_stock.py").exists()
+    dockerfile = open("Dockerfile", encoding="utf-8").read()
+    assert "git tag baseline" in dockerfile
+    assert "git tag rescue" in dockerfile
+    assert "git tag experimental" not in dockerfile
 
 
 def test_transport_identity_stays_in_the_chassis():

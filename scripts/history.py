@@ -6,13 +6,20 @@ recorded entry available as evidence on demand - and, when summaries are on,
 an AI summary of each ended life that cites the entries it rests on.
 
 This runs on the host rather than in a container. It reads each host's stage
-console with that host's console token, keeps its index and summaries under
+console with that host's console token, or mounted transcript and telemetry
+data directly with --local-root, keeps its index and summaries under
 $XDG_STATE_HOME/aurora-history, and is shipped into no image. Summaries are
 written when a life ends, so the page is meant to run as a long-lived operator
 service rather than only while someone reads it.
 
+The archives it reads are kept decompressed, up to --cache-gib per host. An
+index belongs to one world: after the experiment is reset, the host is reported
+as world_changed until the service is stopped and its state moved aside.
+
     python scripts/history.py                      # 127.0.0.1:8098
     python scripts/history.py --enable-summaries
+    python scripts/history.py --cache-gib 4        # default 2
+    python scripts/history.py --hosts 3 --local-root /home/john/aurora/volumes
     python scripts/history.py --summaries status   # retry, resume
     python scripts/history.py --demo DIR           # fixture data written into DIR,
                                                    # no console, no model
@@ -30,7 +37,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from aurora_history import config  # noqa: E402
 from aurora_history.fixtures import build_fixture  # noqa: E402
-from aurora_history.indexer import Indexer  # noqa: E402
+from aurora_history.indexer import DEFAULT_CACHE_BYTES, Indexer  # noqa: E402
 from aurora_history.server import (  # noqa: E402
     BIND,
     DEFAULT_PORT,
@@ -65,25 +72,46 @@ def _store(root: Path, n: int) -> Store:
 
 
 def _runtime(
-    n: int, store: Store, source: Source, writer: Writer | None, settings, status: dict
+    n: int,
+    store: Store,
+    source: Source,
+    writer: Writer | None,
+    settings,
+    status: dict,
+    cache_bytes: int = DEFAULT_CACHE_BYTES,
 ) -> HostRuntime:
-    indexer = Indexer(store, source, store.path.parent / SEGMENTS_NAME)
+    indexer = Indexer(store, source, store.path.parent / SEGMENTS_NAME, cache_bytes=cache_bytes)
     worker = Worker(store, writer, settings, indexer.state)
     return HostRuntime(n, store, indexer, worker, status)
 
 
 def host_runtimes(
-    root: Path, hosts: int, settings: config.Settings, writer: Writer | None
+    root: Path,
+    hosts: int,
+    settings: config.Settings,
+    writer: Writer | None,
+    cache_bytes: int = DEFAULT_CACHE_BYTES,
+    local_root: Path | None = None,
 ) -> dict[int, HostRuntime]:
-    """One runtime per host, reading that host's stage console.
+    """One runtime per host, reading its console or mounted local data.
 
     A host without a usable console token keeps its index readable but gets no
     indexer or worker, and its status names the variables to set, never a value.
     """
-    overview = config.overview_module()
+    overview = config.overview_module() if local_root is None else None
     runtimes = {}
     for n in range(1, hosts + 1):
         store = _store(root, n)
+        if local_root is not None:
+            suffix = "" if n == 1 else f"_{n}"
+            source = DirectorySource(
+                local_root / f"transcripts{suffix}" / "data",
+                local_root / f"telemetry{suffix}" / "data",
+            )
+            runtimes[n] = _runtime(
+                n, store, source, writer, settings, {"status": "ok", "detail": None}, cache_bytes
+            )
+            continue
         token = overview.console_token(n)
         try:
             source = ConsoleSource(overview.console_port(n), token)
@@ -95,7 +123,7 @@ def host_runtimes(
             )
             continue
         status = {"status": "ok", "detail": None}
-        runtimes[n] = _runtime(n, store, source, writer, settings, status)
+        runtimes[n] = _runtime(n, store, source, writer, settings, status, cache_bytes)
     return runtimes
 
 
@@ -170,6 +198,13 @@ def _positive(kind):
     return parse
 
 
+def _absolute_path(text: str) -> Path:
+    path = Path(text)
+    if not path.is_absolute():
+        raise argparse.ArgumentTypeError("must be an absolute path")
+    return path
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="The agent history page for every Aurora host.")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -180,12 +215,25 @@ def _parser() -> argparse.ArgumentParser:
         "--state-dir", type=Path, default=None, help="default: $XDG_STATE_HOME/aurora-history"
     )
     parser.add_argument(
+        "--local-root",
+        type=_absolute_path,
+        default=None,
+        metavar="PATH",
+        help="read mounted transcript and telemetry data under this absolute volumes root",
+    )
+    parser.add_argument(
         "--enable-summaries",
         action="store_true",
         help="write life summaries (also HISTORY_SUMMARIES=1 in .env)",
     )
     parser.add_argument(
         "--poll", type=_positive(float), default=None, help="seconds between index cycles"
+    )
+    parser.add_argument(
+        "--cache-gib",
+        type=_positive(float),
+        default=DEFAULT_CACHE_BYTES / 2**30,
+        help="GiB of decompressed archives kept per host (default: %(default)g)",
     )
     parser.add_argument(
         "--demo",
@@ -231,6 +279,8 @@ def _serve(
 def main(argv=None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.demo is not None and args.local_root is not None:
+        parser.error("--demo cannot be combined with --local-root")
     if args.demo is not None and (args.state_dir is not None or args.hosts is not None):
         parser.error("--demo serves host 1 with its state under DIR/state")
 
@@ -255,7 +305,9 @@ def main(argv=None) -> int:
     root = config.state_root(args.state_dir)
     settings = config.load_settings(args.enable_summaries)
     writer = summary_writer(settings)
-    runtimes = host_runtimes(root, hosts, settings, writer)
+    runtimes = host_runtimes(
+        root, hosts, settings, writer, int(args.cache_gib * 2**30), args.local_root
+    )
     lines = [summaries_line(settings, writer), f"state: {root}"]
     for n, runtime in sorted(runtimes.items()):
         if runtime.indexer is None:

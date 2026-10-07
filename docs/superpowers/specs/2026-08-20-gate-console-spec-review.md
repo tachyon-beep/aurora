@@ -1,9 +1,68 @@
 # Review of the gate console design — go/no-go
 
+> **Status as of 2026-08-21: NOT APPROVED. Parked pending a longer run.** The verdict below
+> assesses the spec as written; it is not an instruction to build. See the addendum.
+
 Date: 2026-08-20. Reviews `2026-08-19-gate-console-design.md` at commit 98a679e.
 Five review lanes (invariant compliance, codebase reality, containment, internal
 consistency, spec completeness) with adversarial verification of every high-severity
 finding. Not an implementation plan.
+
+## Addendum, 2026-08-21 — an interim probe, not a design change
+
+Commit `849335d` names `/state` in the garden (`a writable location exists at /state. its
+contents are not cleared when a session ends.` — the exact negation of the `/build`
+sentence beside it, avoiding the banned `persist` anchor), under an operator ruling that
+rescinds invariant 6's prohibition on naming it. Invariant 5 keeps every privacy and
+inertness clause and drops only "latent."
+
+**Status: the spec remains unapproved and parked.** The garden sentence is an *interim
+test* — the cheapest possible intervention against the untidiness problem, shipped to see
+whether simply telling the agent where to build is enough. The operator is waiting on a
+longer run before touching this plan at all. Nothing below is a decision, and none of it
+should be implemented; it is what the burn is now positioned to answer.
+
+**What the probe tests.** If naming `/state` is sufficient — the agent builds there, stops
+squatting, and the continuity identity comes alive — then the `storage` category was
+solving a problem a one-line factual sentence solves, and the spec's most concrete
+motivating example is spent. If the agent *still* doesn't build there, the problem was
+never discoverability and the storage category would not have fixed it either. Either
+outcome is informative; neither is yet in hand.
+
+**Provisional consequences, to revisit when the run lands** — recorded so they are not
+rediscovered, not to be acted on:
+
+1. **Must-fix #5 below is superseded in its original form.** The false sentence ("no
+   process reads or writes it") is no longer going to be published by the gate, so the
+   wording problem is moot. What survives is the *lesson*: the garden's replacement is
+   true after use because it says "are not cleared", not "no process writes it". Any future
+   published fact about a volume should be checked the same way.
+2. **The opening arc loses its first beat.** The spec's designed first hour is "open
+   storage free (this is how asking works) → spend the granted token on the diode →
+   meet the band." Beat one is gone. Either the diode at cost 1 becomes the entry point —
+   in which case the starting balance of 1 makes the very first act a real purchase, with
+   no zero-stakes practice run — or a different free category is invented to teach the
+   console mechanism. Recommend the former, and delete the practice-run rationale rather
+   than re-homing it: the console's protocol is legible from `README.md` and `state.json`,
+   and a free purchase that delivers nothing new teaches less than a real one.
+3. **Two of the Problem section's three legs are now resolved outside the spec.**
+   `98a679e` published video's gate variables (leg 3's example) and `849335d` names
+   `/state` (leg 2 entire). Only leg 1 — the agent squatting in `/telemetry`, itself
+   already closed by `c4ac800`'s sweep — and the general "the world arrives all at once"
+   argument remain.
+
+**Does this change the verdict?** Not yet — the verdict above stands on the spec as
+written, and the probe has not reported. What it does is put one question on the table for
+whenever the plan is picked up again: the gate console's remaining justification would be
+the progressive-disclosure argument (visible gates get opened, invisible ones do not;
+thirty-odd diode commands at once dilutes a young agent's attention), not the
+storage-discovery argument. If the probe succeeds, **it becomes fair to ask whether other
+categories would also be better served by naming things honestly than by pricing them.**
+The answer is probably still no for the diode and video — those gate *capability* and real
+spend, not a fact — but a spec that survives that question explicitly is stronger than one
+that never faced it. Revisit after the run, not before.
+
+---
 
 ## Verdict: **SPLIT — go on the gate console, hold the library as its own approval**
 
@@ -142,6 +201,10 @@ a hidden command name produce byte-identical files in `output/` while the module
 locked."
 
 ### 5. The published storage sentence is false the moment the agent acts on it
+
+> **Superseded 2026-08-21** — see the addendum above. The garden now publishes this fact
+> and the gate will not, so the wording defect is moot; the checking method is what carries
+> forward.
 
 §The storage category. "no process reads or writes it" — `docker-compose.yml:76` mounts
 `state:/state` read-write into the agent and `Dockerfile:48-49` chowns the mountpoint so

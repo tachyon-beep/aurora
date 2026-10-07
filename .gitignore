@@ -46,6 +46,8 @@ vendor/wheels/
 *.png
 # Subagent-driven development scratch: briefs, reports and review diffs
 .superpowers/
+# verify_container.sh's scratch root, removed when a run ends
+.verify-*
 
 books/*
 !books/.gitkeep

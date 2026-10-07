@@ -156,7 +156,77 @@ def test_each_host_reads_its_own_console(cli, tmp_path, env):
     assert isinstance(two.indexer.source, ConsoleSource)
     assert two.indexer.source.port == 8102
     assert two.indexer.cache_dir == config.host_state(tmp_path, 2) / "segments"
+    assert two.indexer.cache_bytes == 2 * 2**30
     assert two.worker is not None and two.worker.writer is None
+    sized = cli.host_runtimes(tmp_path, 2, settings, None, cache_bytes=12345)
+    assert sized[2].indexer.cache_bytes == 12345
+
+
+def test_local_hosts_read_volume_directories_without_console_configuration(
+    cli, tmp_path, monkeypatch
+):
+    def refuse():
+        raise AssertionError("local source consulted console configuration")
+
+    monkeypatch.setattr(config, "overview_module", refuse)
+    settings = config.Settings(enabled=False, model=None)
+    volumes = tmp_path / "volumes"
+
+    runtimes = cli.host_runtimes(
+        tmp_path / "state", 3, settings, None, cache_bytes=12345, local_root=volumes
+    )
+
+    assert set(runtimes) == {1, 2, 3}
+    for n, runtime in runtimes.items():
+        suffix = "" if n == 1 else f"_{n}"
+        source = runtime.indexer.source
+        assert isinstance(source, DirectorySource)
+        assert source.transcripts == volumes / f"transcripts{suffix}" / "data"
+        assert source.telemetry == volumes / f"telemetry{suffix}" / "data"
+        assert runtime.status == {"status": "ok", "detail": None}
+        assert runtime.indexer.cache_bytes == 12345
+        assert runtime.store.path == config.host_state(tmp_path / "state", n) / "index.sqlite"
+
+
+def test_local_root_cli_rejects_relative_paths(cli, capsys):
+    with pytest.raises(SystemExit):
+        cli._parser().parse_args(["--local-root", "volumes"])
+    assert "must be an absolute path" in capsys.readouterr().err
+
+
+def test_local_root_cli_rejects_demo_mode(cli, tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["--demo", str(tmp_path / "demo"), "--local-root", str(tmp_path / "volumes")])
+    assert "--demo cannot be combined with --local-root" in capsys.readouterr().err
+
+
+def test_local_root_cli_serves_three_hosts(cli, tmp_path, monkeypatch):
+    settings = config.Settings(enabled=False, model=None)
+    monkeypatch.setattr(config, "load_settings", lambda enabled: settings)
+    captured = {}
+
+    def serve(port, runtimes, worker_enabled, poll, title, lines):
+        captured.update(runtimes=runtimes, worker_enabled=worker_enabled, title=title)
+        return 0
+
+    monkeypatch.setattr(cli, "_serve", serve)
+    volumes = tmp_path / "volumes"
+    assert (
+        cli.main(
+            ["--hosts", "3", "--state-dir", str(tmp_path / "state"), "--local-root", str(volumes)]
+        )
+        == 0
+    )
+    assert captured["title"] == "3 host(s)"
+    assert not captured["worker_enabled"]
+    assert captured["runtimes"][3].indexer.source.transcripts == volumes / "transcripts_3" / "data"
+
+
+def test_cache_gib_is_parsed_as_a_positive_number(cli):
+    assert cli._parser().parse_args([]).cache_gib == 2
+    assert cli._parser().parse_args(["--cache-gib", "0.5"]).cache_gib == 0.5
+    with pytest.raises(SystemExit):
+        cli._parser().parse_args(["--cache-gib", "0"])
 
 
 def test_summary_writer_needs_the_flag_and_an_endpoint(cli, env):
@@ -275,8 +345,12 @@ def test_demo_serves_host_one_as_demo_data(tmp_path):
 # Placement.
 
 
-def test_no_dockerfile_copies_history():
-    dockerfiles = sorted(ROOT.glob("Dockerfile*"))
+def test_no_experiment_dockerfile_copies_history():
+    dockerfiles = sorted(
+        path
+        for path in ROOT.glob("Dockerfile*")
+        if path.name != "Dockerfile.public" and not path.name.endswith(".dockerignore")
+    )
     assert dockerfiles
     for path in [*dockerfiles, *ROOT.glob("docker-compose*.yml")]:
         text = path.read_text(encoding="utf-8")

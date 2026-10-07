@@ -366,6 +366,7 @@ def test_invalid_output_twice_records_failure(host):
     retry = writer.calls[1]
     assert retry[-2] == {"role": "assistant", "content": "not json"}
     assert retry[-1]["role"] == "user" and "JSON" in retry[-1]["content"]
+    assert "the reply holds no JSON object" in retry[-1]["content"]
     assert life["identity"] not in _current(host.store)
     assert _rows(host.store, "SELECT * FROM summary_versions") == []
     view = _view(host.store, rev, 4)
@@ -490,11 +491,12 @@ def test_stale_job_is_cancelled_when_its_life_changes(host):
     worker.cycle()
 
     jobs = _rows(host.store, "SELECT * FROM summary_jobs WHERE life = ?", life["identity"])
-    assert [(job["digest"] == life["digest"], job["state"]) for job in jobs] == [
+    assert {(job["digest"] == life["digest"], job["state"]) for job in jobs} == {
         (True, "cancelled"),
         (False, "done"),
-    ]
-    assert jobs[1]["priority"] == 1
+    }
+    replacement = next(job for job in jobs if job["digest"] != life["digest"])
+    assert replacement["priority"] == 1
 
 
 def test_life_returning_to_a_written_digest_reuses_its_version(host):

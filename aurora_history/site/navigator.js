@@ -576,7 +576,7 @@ export function markNav() {
   const visual = marker.classList.contains("lifeitem") ? marker.firstElementChild : marker;
   visual.classList.add("cur");
   const tag = el("span", "rd", "Reading");
-  if (visual.classList.contains("life")) visual.querySelector(".ln").append(tag);
+  if (visual.classList.contains("life")) (visual.querySelector(".ln") || visual).append(tag);
   else visual.append(tag);
   if (!tree.contains(document.activeElement)) {
     for (const node of tree.querySelectorAll('[tabindex="0"]')) node.tabIndex = -1;

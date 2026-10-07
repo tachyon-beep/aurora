@@ -30,6 +30,7 @@ from aurora_history.summaries import (
     build_messages,
     build_notes_messages,
     delimiters,
+    output_errors,
     parse_output,
     validate,
 )
@@ -490,6 +491,34 @@ def test_parse_output_reads_fenced_json():
     assert parse_output("no json here") is None
 
 
+def test_parse_output_puts_back_a_dropped_closing_bracket():
+    body = {
+        "paragraphs": [
+            [{"text": "It read a file.", "cites": ["E1"]}],
+            [{"text": NOTHING, "cites": ["L"]}, {"text": 'A "quoted ]} line".', "cites": ["E2"]}],
+        ]
+    }
+    whole = json.dumps(body, separators=(",", ":"))
+    assert whole.endswith("}]]}")
+
+    assert parse_output(whole[:-2] + "}") == body
+    assert parse_output(whole[:-3]) == body
+
+
+def test_output_errors_says_why_a_reply_does_not_parse():
+    output, errors = output_errors(
+        '{"paragraphs": [[{"text": "a", "cites": ["E1"]}, x]]}', {}, "all"
+    )
+    assert output is None
+    assert errors == ["the reply is not valid JSON (Expecting value at character 49 of 53)"]
+    assert output_errors("no json here", {}, "all") == (None, ["the reply holds no JSON object"])
+    assert output_errors("[1]", {}, "all") == (None, ["the reply holds no JSON object"])
+    assert output_errors('{"x": 1}', {}, "all") == (
+        {"x": 1},
+        ['output is not a JSON object with "paragraphs"'],
+    )
+
+
 NONCE = "0123456789abcdef"
 OPEN, CLOSE = delimiters(NONCE)["records"]
 
@@ -775,8 +804,50 @@ def test_http_writer_posts_chat_completions_without_response_format(monkeypatch)
     assert seen["timeout"] == 30.0
     assert seen["body"]["model"] == "m-1"
     assert seen["body"]["messages"] == [{"role": "user", "content": "x"}]
+    assert seen["body"]["max_tokens"] == 64_000
     assert "response_format" not in seen["body"]
     assert KEY not in repr(writer) and "model.invalid" not in repr(writer)
+
+
+def _reply(content, finish_reason, completion=8000, reasoning=6808):
+    usage = {
+        "prompt_tokens": 18959,
+        "completion_tokens": completion,
+        "completion_tokens_details": {"reasoning_tokens": reasoning},
+    }
+    choice = {"message": {"role": "assistant", "content": content}, "finish_reason": finish_reason}
+    return json.dumps({"choices": [choice], "usage": usage}).encode("utf-8")
+
+
+def test_http_writer_treats_a_reply_cut_off_at_the_token_limit_as_a_failure(monkeypatch):
+    # A reasoning model counts its reasoning inside max_tokens; a reply that stops at the
+    # limit is a fragment, and a fragment of notes must not pass as the notes.
+    _serve_opener(monkeypatch, lambda request, timeout: _Response(_reply("partial", "length")))
+
+    with pytest.raises(WriterError) as info:
+        HttpWriter(URL, KEY, "m-1", 30.0).complete([{"role": "user", "content": "x"}])
+    message = str(info.value)
+    assert "cut off at the token limit" in message
+    assert "8000 completion tokens" in message and "6808 of them reasoning" in message
+    assert KEY not in message and "model.invalid" not in message
+
+
+def test_http_writer_names_the_reasoning_when_the_model_returns_no_text(monkeypatch):
+    _serve_opener(
+        monkeypatch, lambda request, timeout: _Response(_reply("", "length", reasoning=8000))
+    )
+
+    with pytest.raises(WriterError) as info:
+        HttpWriter(URL, KEY, "m-1", 30.0).complete([{"role": "user", "content": "x"}])
+    message = str(info.value)
+    assert message.startswith("the model returned no text")
+    assert "finish_reason length" in message and "8000 of them reasoning" in message
+
+
+def test_http_writer_accepts_a_reply_that_stopped_on_its_own(monkeypatch):
+    _serve_opener(monkeypatch, lambda request, timeout: _Response(_reply("notes", "stop")))
+
+    assert HttpWriter(URL, KEY, "m-1", 30.0).complete([{"role": "user", "content": "x"}]) == "notes"
 
 
 @pytest.mark.parametrize(

@@ -78,9 +78,9 @@ def test_the_agent_api_key_is_the_dummy_value():
 # The agent image's allow-list. A change here needs a CLAUDE.md invariant-4 review.
 AGENT_IMAGE_FILES = [
     "agent.py",
-    "agent_stock.py",
     "chassis.py",
     "watchdog.py",
+    "command_runtime.py",
     "system_prompt.txt",
     "user_prompt.txt",
 ]

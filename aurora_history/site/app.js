@@ -28,7 +28,9 @@ import { toggleHelp } from "./keyboard.js";
 import { closeInspector, currentPin, pinPages, restorePin } from "./inspector.js";
 import { followPosition, resetOverview, restoreOverview, saveOverview, showView } from "./overview.js";
 import { closePreview } from "./preview.js";
+import { RevisionFollower } from "./live.js";
 // ---------------------------------------------------------------- constants
+const DEFAULT_VIEW = document.body.dataset.defaultView === "overview" ? "overview" : "turns";
 export const NAV_MIN = 220;
 export const STREAM_MIN = 680;
 export const INSP_W = 420;
@@ -49,6 +51,12 @@ export const channels = new Map();
 export async function api(path, opts) {
   const channel = opts && opts.channel;
   const ctl = new AbortController();
+  const signal = opts && opts.signal;
+  const cancel = () => ctl.abort();
+  if (signal) {
+    if (signal.aborted) ctl.abort();
+    else signal.addEventListener("abort", cancel, { once: true });
+  }
   if (channel) {
     const old = channels.get(channel);
     if (old) old.abort();
@@ -68,9 +76,11 @@ export async function api(path, opts) {
       if (ctl.signal.aborted) throw err;
       body = null;
     }
+    if (ctl.signal.aborted) throw new DOMException("Request aborted", "AbortError");
     if (!res.ok) throw new ApiError(res.status, body);
     return body;
   } finally {
+    if (signal) signal.removeEventListener("abort", cancel);
     if (channel && channels.get(channel) === ctl) channels.delete(channel);
   }
 }
@@ -153,13 +163,17 @@ export function readUrl() {
   };
   const target = { host: int("host"), rev: int("rev"), pin: p.get("pin") || null };
   if (target.pin && int("pinpage") > 1) target.pinpage = int("pinpage");
-  if (p.get("view") === "overview") target.view = "overview";
+  if (["overview", "turns"].includes(p.get("view"))) target.view = p.get("view");
   if (p.get("entry")) target.entry = p.get("entry");
   else if (p.get("life")) {
     target.life = p.get("life");
     if (p.get("at") === "end") target.at = "end";
   } else if (p.get("latest") === "1") target.latest = true;
   else if (p.get("unplaced") === "1") target.unplaced = true;
+  if (!target.view) {
+    const selected = target.entry || target.life || target.latest || target.unplaced || target.pin;
+    target.view = selected ? "turns" : DEFAULT_VIEW;
+  }
   return target;
 }
 
@@ -187,7 +201,7 @@ export function pageUrl(opts) {
   const pin = currentPin();
   if (pin) params.pin = pin.id;
   if (pin && pinPages(pin) > 1) params.pinpage = pinPages(pin);
-  if (S.view === "overview") params.view = "overview";
+  if (S.view === "overview" || DEFAULT_VIEW === "overview") params.view = S.view;
   if (withRev && S.rev != null) params.rev = S.rev;
   return query("/history", params);
 }
@@ -204,7 +218,8 @@ export function targetUrl(target) {
   else if (target.unplaced) params.unplaced = 1;
   if (target.pin) params.pin = target.pin;
   if (target.pin && target.pinpage > 1) params.pinpage = target.pinpage;
-  if (target.view === "overview" || S.view === "overview") params.view = "overview";
+  const view = target.view || S.view;
+  if (view === "overview" || DEFAULT_VIEW === "overview") params.view = view;
   if (S.rev != null) params.rev = S.rev;
   return query("/history", params);
 }
@@ -331,8 +346,10 @@ export function noTokenText(n) {
   return `HOST${n}_STAGE_CONSOLE_TOKEN or STAGE_CONSOLE_TOKEN is not set`;
 }
 
-export async function loadHosts() {
-  const res = await api("/api/hosts", { channel: "hosts" });
+export async function loadHosts(options) {
+  const opts = options || {};
+  const res = await api("/api/hosts", { channel: "hosts", signal: opts.signal });
+  if (opts.accept && !opts.accept()) return res;
   S.hosts = res.hosts || [];
   S.worker = res.worker;
   renderHostSelect();
@@ -381,7 +398,9 @@ export function renderSnapshot() {
     } else if (row.revision != null) {
       parts.push(plural(row.entries, "entry", "entries"));
     }
-    if (row.status === "unreachable" || row.status === "no_token") box.classList.add("fault");
+    if (row.status === "unreachable" || row.status === "no_token" || row.status === "world_changed") {
+      box.classList.add("fault");
+    }
   }
   text.textContent = parts.join(" · ");
 }
@@ -417,6 +436,13 @@ export function renderHostNotices() {
       el("span", "fault", `Host ${S.host}: ${noTokenText(S.host)}.`),
       " The indexed history stays readable. ",
       button("linkish", "Retry", retryHosts),
+    ]));
+  } else if (row && row.status === "world_changed") {
+    setNotice("host", () => noticeLine([
+      el("span", "fault", `Host ${S.host}'s index was built from an earlier world.`),
+      " ",
+      el("span", "detail", row.detail || ""),
+      " The indexed history stays readable.",
     ]));
   } else if (row && row.status === "unreachable") {
     setNotice("host", () => noticeLine([
@@ -463,6 +489,7 @@ export async function retryHosts() {
 /* Ask whether the index has a newer revision. It never moves the position: a newer
    revision is offered, and opening it is the reader's choice. */
 export async function checkNew() {
+  if (liveFollower) return liveFollower.checkNow();
   if (S.host == null) return;
   const gen = S.gen;
   let res;
@@ -511,6 +538,7 @@ export function noticeRevisionReplaced(old, newest) {
 }
 
 export async function openRevision(rev) {
+  if (liveFollower) liveFollower.pause();
   setNotice("revision", null);
   const target = targetFromPos();
   const memory = S.lifeMemory;
@@ -599,6 +627,7 @@ export function resetWorkspace() {
    workspace is labelled. */
 export async function openWorkspace(host, target, opts) {
   const options = opts || {};
+  if (liveFollower && !options.live) liveFollower.pause();
   resetWorkspace();
   S.host = host;
   S.rev = target.rev || null;
@@ -615,6 +644,7 @@ export async function openWorkspace(host, target, opts) {
   const restore = options.restore || null;
   if (restore) restoreOverview(restore.ov);
   const gen = S.gen;
+  const navigation = S.navSeq + 1;
   const opened = await goTo(target, {
     push: options.push,
     focus: options.focus,
@@ -622,24 +652,34 @@ export async function openWorkspace(host, target, opts) {
     reload: true,
     attempt: target.attemptKey,
     offset: target.offset,
+    page: options.page,
   });
-  if (gen !== S.gen) return;
+  if (gen !== S.gen || (options.live && (navigation !== S.navSeq || options.signal?.aborted))) return false;
   if (!opened) keepAddress();
   renderSnapshot();
   renderHostNotices();
   const life = S.pos && S.pos.life;
   // A saved navigator read at this revision comes back as it was; otherwise it is read.
   if (restore && restore.nav && restore.rev != null && restore.rev === S.rev) restoreNav(restore.nav);
-  else await loadLives(life ? { around: life } : { start: 1 }, "replace");
-  if (gen !== S.gen) return;
+  else {
+    const cancel = () => abortChannels("lives-");
+    if (options.signal) options.signal.addEventListener("abort", cancel, { once: true });
+    try {
+      await loadLives(life ? { around: life } : { start: 1 }, "replace");
+    } finally {
+      if (options.signal) options.signal.removeEventListener("abort", cancel);
+    }
+  }
+  if (gen !== S.gen || (options.live && (navigation !== S.navSeq || options.signal?.aborted))) return false;
   if (target.pin) restorePin(target.pin, { focus: !!options.focus, pages: target.pinpage });
   // The view a link names, else the one this host was left in; a host opened for the first
   // time keeps the view being read. An address that did not open keeps the one the reader
   // asked for (keepAddress above).
-  const view = target.view || (options.fromUrl ? "turns" : S.view);
+  const view = target.view || (options.fromUrl ? DEFAULT_VIEW : S.view);
   if (view === "overview") showView("overview", { url: opened });
   else if (S.view === "overview") showView("turns", { reposition: false, url: opened });
   checkEdges();
+  return opened;
 }
 
 export function switchHost(n) {
@@ -667,7 +707,9 @@ export function wire() {
   $("keyhelp").addEventListener("click", () => toggleHelp());
   $("help-close").addEventListener("click", () => toggleHelp(false));
   $("insp-close").addEventListener("click", () => closeInspector());
-  $("latest").addEventListener("click", () => goTo({ latest: true }, { reload: true }));
+  $("latest").addEventListener("click", () => {
+    resumeLatest();
+  });
   $("host").addEventListener("change", (event) => switchHost(Number(event.target.value)));
   $("earlier").addEventListener("click", () => {
     pauseFollowing();
@@ -725,6 +767,7 @@ export function wire() {
 }
 
 export function onPopState() {
+  if (liveFollower) liveFollower.pause();
   const url = readUrl();
   const host = url.host || (S.hosts[0] && S.hosts[0].n) || 1;
   const pinId = url.pin;
@@ -751,6 +794,109 @@ export function onPopState() {
   });
 }
 
+// ---------------------------------------------------------------- integrated fresh records
+export let liveFollower = null;
+
+function liveState() {
+  return { host: S.host, revision: S.rev, generation: S.gen, navigation: S.navSeq,
+    inspecting: !!currentPin() || !$("insp").hidden, ready: true,
+    view: S.view, visible: !document.hidden,
+    position: S.pos ? [S.pos.type, S.pos.life, S.pos.cursor, S.pos.key, S.pos.attempt].join(":") : null };
+}
+
+async function refreshLatest(before, revision, signal, accept) {
+  const page = await api(query("/api/stream", {
+    host: before.host, rev: revision, latest: 1, limit: 100,
+  }), { channel: "live-latest", signal });
+  if (!accept()) return false;
+  if (!page || !Array.isArray(page.items) || !page.items.length || page.missing
+    || !Number.isSafeInteger(page.revision) || page.revision < 1
+    || (revision != null && page.revision !== revision)) return false;
+  const view = S.view;
+  const opened = await openWorkspace(before.host, { latest: true, rev: page.revision, view }, {
+    push: false, focus: false, live: true, page, signal,
+  });
+  if (!opened) return false;
+  const after = liveState();
+  try {
+    await loadHosts({ signal, accept: () => !signal.aborted && liveFollower.same(after) });
+  } catch (error) {
+    /* Host metadata is a courtesy; the accepted recorded snapshot remains readable. */
+  }
+  return liveFollower.same(after);
+
+}
+
+export function resumeLatest() {
+  if (!liveFollower) return goTo({ latest: true }, { reload: true });
+  closeInspector({ silent: true });
+  return liveFollower.resume();
+}
+
+let lastLiveNotice = null;
+function liveNotice(result) {
+  const key = `${result.type}:${result.revision || ""}`;
+  if (S.notices.has("live") && lastLiveNotice === key) return;
+  lastLiveNotice = key;
+  setNotice("live", () => {
+    const text = result.type === "available"
+      ? `Revision ${result.revision} is available. Your reading position is preserved. `
+      : result.type === "error" ? "Couldn't check for fresh records. Retrying shortly. "
+        : "Automatic latest updates are paused. Your reading position is preserved. ";
+    const resume = button("linkish", "Resume latest", resumeLatest);
+    resume.dataset.liveResume = "1";
+    return noticeLine([text, resume]);
+  });
+}
+
+function wireLive(url) {
+  if (DEFAULT_VIEW !== "overview") return;
+  liveFollower = new RevisionFollower({
+    state: liveState,
+    check: (before, signal) => api(query("/api/revision", {
+      host: before.host, since: before.revision,
+    }), { channel: "live-revision", signal }).catch((error) => {
+      if (error.status === 409 && error.body && Number.isSafeInteger(error.body.revision)) {
+        return { revision: error.body.revision, changed: true };
+      }
+      throw error;
+    }),
+    refresh: refreshLatest,
+    notice: liveNotice,
+    clearNotice: () => setNotice("live", null),
+  });
+  const deliberate = (event) => {
+    const target = event.target.closest ? event.target : event.target.parentElement;
+    if (!target || target.closest("#latest, #check, [data-live-resume]")) return;
+    if (target.closest("#main, #reader, #nav, #insp")) liveFollower.pause();
+  };
+  document.addEventListener("click", deliberate, true);
+  document.addEventListener("pointerdown", deliberate, true);
+  document.addEventListener("wheel", deliberate, { capture: true, passive: true });
+  document.addEventListener("touchstart", deliberate, { capture: true, passive: true });
+  document.addEventListener("keydown", (event) => {
+    if (event.altKey && !event.ctrlKey && !event.metaKey && S.view !== "overview"
+      && ["ArrowUp", "ArrowDown"].includes(event.key)
+      && !(event.target.closest && event.target.closest("input, textarea, select, [contenteditable]"))) {
+      liveFollower.pause();
+    }
+    if (["PageUp", "PageDown", "ArrowUp", "ArrowDown", "Home", "End", " ", "Enter"].includes(event.key)) {
+      deliberate(event);
+    }
+  }, true);
+  document.addEventListener("focusin", (event) => {
+    deliberate(event);
+  });
+  document.addEventListener("visibilitychange", () => liveFollower.setVisible(!document.hidden));
+  window.addEventListener("pagehide", () => liveFollower.stop());
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) liveFollower.start();
+  });
+  const selected = url.rev != null || url.entry || url.life || url.pin || url.unplaced;
+  liveFollower.setVisible(!document.hidden);
+  liveFollower.start(!selected);
+}
+
 // ---------------------------------------------------------------- boot
 export async function boot() {
   wire();
@@ -769,6 +915,7 @@ export async function boot() {
   const host = url.host || (S.hosts[0] && S.hosts[0].n) || 1;
   await openWorkspace(host, url, { push: false, focus: false, fromUrl: true });
   fitLayout();
+  wireLive(url);
 }
 
 boot();

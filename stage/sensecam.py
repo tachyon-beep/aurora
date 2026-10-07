@@ -17,6 +17,11 @@ FRESH_SECONDS = 2700
 FRAME_MAX_BYTES = 2_000_000
 STATUS_MAX_BYTES = 65_536
 STATUS_STATES = ("active", "inactive")
+STATUS_KINDS = ("camera", "search")
+STATUS_WORD_SOURCES = ("console", "default")
+STATUS_RESULTS = ("snapped", "no live result", "refused", "failed")
+SEARCH_CAP = 200
+VIDEO_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{11}")
 
 # A copy of the vocabulary sense.validated_feed_dir writes. The capture
 # service and the stage are separate images and share no import, so the
@@ -122,7 +127,8 @@ def newest_frames(sense_dir):
 def feed_status(sense_dir):
     """The capture service's per-feed status, validated field by field.
 
-    status.json carries a closed vocabulary ({feed: {"state", "lively"}}),
+    status.json carries a closed vocabulary ({feed: {"state", "lively", "kind"}},
+    and for the search slot "search", "word_source", "video_id", "result"),
     but the mount is treated as untrusted anyway: the file is size-capped,
     feed names must match the ring's own pattern, and each field is kept
     only in its published shape — anything else becomes None or is dropped.
@@ -152,5 +158,44 @@ def feed_status(sense_dir):
         lively = entry.get("lively")
         if isinstance(lively, bool) or not isinstance(lively, (int, float)):
             lively = None
-        out[feed] = {"state": state, "lively": lively}
+        kind = entry.get("kind")
+        if kind not in STATUS_KINDS:
+            kind = None
+        row = {"state": state, "lively": lively, "kind": kind}
+        if kind == "search":
+            search = entry.get("search")
+            if not isinstance(search, str) or len(search) > SEARCH_CAP:
+                search = None
+            word_source = entry.get("word_source")
+            if word_source not in STATUS_WORD_SOURCES:
+                word_source = None
+            video_id = entry.get("video_id")
+            if not isinstance(video_id, str) or VIDEO_ID_PATTERN.fullmatch(video_id) is None:
+                video_id = None
+            result = entry.get("result")
+            if result not in STATUS_RESULTS:
+                result = None
+            row.update(
+                {
+                    "search": search,
+                    "word_source": word_source,
+                    "video_id": video_id,
+                    "result": result,
+                }
+            )
+        out[feed] = row
     return out
+
+
+def search_feeds(status):
+    """The feed names a validated status marks as the search slot."""
+    return {feed for feed, entry in status.items() if entry.get("kind") == "search"}
+
+
+def camera_feeds(status):
+    """The feed names a validated status marks as fixed cameras.
+
+    The stream port shows only these: a feed whose status is missing,
+    unreadable or of any other kind is not listed.
+    """
+    return {feed for feed, entry in status.items() if entry.get("kind") == "camera"}

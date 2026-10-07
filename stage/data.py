@@ -466,22 +466,22 @@ def _read_capped_stat(root, path, cap):
 
 
 def code_stats(work_dir):
-    """Line counts added and removed between the mirrored seed and the live source.
+    """Line counts added and removed between the exported baseline source and the live source.
 
     Only the two integers cross the boundary; no source text is returned. The
     diff is memoised on the size and mtime of both files, so it runs on change
     rather than on every poll.
     """
     current_path = contained_file(work_dir, os.path.join(work_dir, "agent.py"))
-    stock_path = contained_file(work_dir, os.path.join(work_dir, "agent_stock.py"))
+    reference_path = contained_file(work_dir, os.path.join(work_dir, "baseline_reference.txt"))
     unavailable = {"available": False, "added": 0, "removed": 0}
-    if current_path is None or stock_path is None:
+    if current_path is None or reference_path is None:
         with _state_lock:
             _code_stat_state.pop(work_dir, None)
         return dict(unavailable)
     try:
         current_stat = os.stat(current_path)
-        stock_stat = os.stat(stock_path)
+        reference_stat = os.stat(reference_path)
     except OSError:
         with _state_lock:
             _code_stat_state.pop(work_dir, None)
@@ -489,20 +489,20 @@ def code_stats(work_dir):
     key = (
         current_stat.st_mtime,
         current_stat.st_size,
-        stock_stat.st_mtime,
-        stock_stat.st_size,
+        reference_stat.st_mtime,
+        reference_stat.st_size,
     )
     with _state_lock:
         cached = _code_stat_state.get(work_dir)
     if cached is not None and cached[0] == key:
         return dict(cached[1])
     current = _read_capped(work_dir, current_path, CODE_READ_BYTES)
-    stock = _read_capped(work_dir, stock_path, CODE_READ_BYTES)
-    if current is None or stock is None:
+    reference = _read_capped(work_dir, reference_path, CODE_READ_BYTES)
+    if current is None or reference is None:
         return dict(unavailable)
     added = 0
     removed = 0
-    diff = difflib.unified_diff(stock.splitlines(), current.splitlines(), n=0, lineterm="")
+    diff = difflib.unified_diff(reference.splitlines(), current.splitlines(), n=0, lineterm="")
     for line in diff:
         if line.startswith("+++") or line.startswith("---"):
             continue

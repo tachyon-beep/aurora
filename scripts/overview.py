@@ -50,7 +50,8 @@ FETCH_TIMEOUT = 8.0
 TRANSCRIPT_TURNS = 60
 COMMENTARY_TURNS = 22
 COMMENTARY_INTERVAL = 180.0
-COMMENTARY_MAX_TOKENS = 4000
+# A reasoning model counts its reasoning inside max_tokens; leave it room to finish.
+COMMENTARY_MAX_TOKENS = 64_000
 FORCE_REFRESH_INTERVAL = 60.0
 monotonic = time.monotonic
 
@@ -423,7 +424,7 @@ class Commentator:
                 url, data=json.dumps(body).encode("utf-8"), headers=headers
             )
             try:
-                with open_model_request(req, 240) as response:
+                with open_model_request(req, 600) as response:
                     data = json.loads(response.read().decode("utf-8"))
             except urllib.error.HTTPError as exc:
                 if not 300 <= exc.code < 400:

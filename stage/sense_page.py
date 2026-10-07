@@ -113,6 +113,10 @@ _SCRIPT = r"""
     if (s < 172800) return Math.round(s / 3600) + "h ago";
     return Math.round(s / 86400) + "d ago";
   }
+  var token = new URLSearchParams(location.search).get("token") || "";
+  function gated(url) {
+    return token ? url + "?token=" + encodeURIComponent(token) : url;
+  }
   function tile(feed, freshSeconds, nowMs) {
     var fig = document.createElement("figure");
     var cap = document.createElement("figcaption");
@@ -122,9 +126,9 @@ _SCRIPT = r"""
         nowMs / 1000 - feed.captured_epoch > freshSeconds;
       fig.className = stale ? "tile stale" : "tile";
       var link = document.createElement("a");
-      link.href = feed.url;
+      link.href = gated(feed.url);
       var img = document.createElement("img");
-      img.src = feed.url;
+      img.src = gated(feed.url);
       img.alt = "feed " + feed.feed + " frame";
       img.loading = "lazy";
       link.appendChild(img);
@@ -139,6 +143,12 @@ _SCRIPT = r"""
       fig.appendChild(void_);
     }
     if (feed.lively != null) bits.push("lively " + rel(feed.lively, nowMs));
+    if (feed.kind === "search") {
+      if (feed.search != null) bits.push("search " + feed.search);
+      if (feed.word_source != null) bits.push("word " + feed.word_source);
+      if (feed.video_id != null) bits.push("id " + feed.video_id);
+      if (feed.result != null) bits.push(feed.result);
+    }
     cap.textContent = bits.join(" · ");
     fig.appendChild(cap);
     return fig;
@@ -153,7 +163,7 @@ _SCRIPT = r"""
     $("count").textContent = feeds.length === 1 ? "1 feed" : feeds.length + " feeds";
   }
   function poll() {
-    fetch("/api/sense", { cache: "no-store" }).then(function (r) {
+    fetch(gated("/api/sense"), { cache: "no-store" }).then(function (r) {
       if (!r.ok) throw new Error(String(r.status));
       return r.json();
     }).then(render).catch(function () {});

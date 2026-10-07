@@ -1,5 +1,9 @@
+import re
+import sys
 import subprocess
 from pathlib import Path
+
+import compose_text
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,14 +37,6 @@ def _service_block(name: str) -> str:
 def _pump_command() -> str:
     line = next(li for li in _read("entrypoint.sh").splitlines() if "pump.py" in li)
     return line.strip()
-
-
-def test_host_preparation_provisions_bind_mounts_before_building_the_garden() -> None:
-    script = _read("scripts/prepare_host.sh")
-    garden = script.index("scripts/build_garden.py")
-
-    assert script.index("scripts/create_build_volume.sh") < garden
-    assert script.index("scripts/create_sense_volume.sh") < garden
 
 
 def test_host_preparation_builds_missing_offline_assets_before_the_garden() -> None:
@@ -135,7 +131,7 @@ def test_the_image_ships_the_pump_outside_the_agent_workspace() -> None:
 def test_the_image_precreates_the_pump_mountpoint() -> None:
     # Docker copies image-mountpoint ownership into a newly created empty
     # volume; a mkdir-only mountpoint arrives root-owned and the agent, which
-    # runs as uid 1000, cannot write to it.
+    # runs as uid 65532, cannot write to it.
     dockerfile = _read("Dockerfile")
     mkdir_line = next(line for line in dockerfile.splitlines() if "mkdir -p /diode" in line)
     chown_line = next(line for line in dockerfile.splitlines() if "chown appuser:appuser /" in line)
@@ -145,11 +141,19 @@ def test_the_image_precreates_the_pump_mountpoint() -> None:
 
 
 def test_the_pump_volume_is_mounted_into_the_agent_alone() -> None:
-    assert "- pump:/pump\n" in _service_block("agent")
-    for name in SERVICES:
-        if name != "agent":
-            assert "pump:/pump" not in _service_block(name)
-    assert "  pump: {}" in _read("docker-compose.yml")
+    services = compose_text.services(_read("docker-compose.yml"))
+    image = "${AURORA_VOLUMES_DIR:-./volumes}/pump/data"
+
+    assert (image, "/pump", False) in compose_text.mount_flags(services["agent"])
+    holders = [
+        name
+        for name, body in services.items()
+        if any(
+            target == "/pump" or source == image
+            for source, target, _ in compose_text.mount_flags(body)
+        )
+    ]
+    assert holders == ["agent"]
 
 
 def test_the_agent_receives_the_pump_resource_limits() -> None:
@@ -371,3 +375,124 @@ kill $! 2>/dev/null || true
     recorded = marker.read_text(encoding="utf-8").split()
     assert len(recorded) >= 2
     assert set(recorded) == {"seed"}
+
+
+def _entrypoint_checked_paths() -> set[str]:
+    script = _read("entrypoint.sh")
+    checked: set[str] = set()
+    for line in script.splitlines():
+        match = re.match(r"\s*for mount_root in (.+); do$", line)
+        if match:
+            checked.update(word.strip('"') for word in match.group(1).split())
+    return checked
+
+
+def _manifest_agent_targets() -> set[str]:
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import volume_images
+    finally:
+        sys.path.remove(str(ROOT / "scripts"))
+
+    return {
+        target for kind in volume_images.KINDS for role, target, _ in kind.mounts if role == "agent"
+    }
+
+
+def _dockerfile_mountpoint_text() -> str:
+    text = _read("Dockerfile")
+    start = text.index("RUN mkdir -p /diode")
+    return text[start : text.index("USER appuser", start)]
+
+
+def test_the_entrypoint_checks_exactly_the_manifest_agent_targets() -> None:
+    manifest = {target.format(n="") for target in _manifest_agent_targets()}
+    manifest_further = {target.format(n="$n") for target in _manifest_agent_targets()}
+    expected = manifest | manifest_further
+
+    assert _entrypoint_checked_paths() == expected
+
+
+def test_the_image_makes_every_manifest_agent_mountpoint() -> None:
+    text = _dockerfile_mountpoint_text()
+    targets = {target.format(n="") for target in _manifest_agent_targets()}
+    further = {target.format(n="$n") for target in _manifest_agent_targets()} - targets
+
+    for target in targets:
+        assert re.search(rf"(?<![\w/]){re.escape(target)}(?![\w/])", text), target
+    for target in further:
+        assert f'"{target}"' in text, target
+    # the image also makes mountpoints for volumes that are not the agent's
+    for extra in ("/vendor", "/corpus", "/sense"):
+        assert extra in text
+
+
+def test_the_entrypoint_never_lists_reads_or_copies_state() -> None:
+    script = _read("entrypoint.sh")
+
+    for line in script.splitlines():
+        if "/state" in line:
+            assert not re.search(r"\b(ls|find|cat|cp|rm|chmod|chown)\b", line), line
+
+
+def test_each_mount_root_check_is_guarded_and_names_no_other_command() -> None:
+    script = _read("entrypoint.sh")
+    calls = [li for li in script.splitlines() if "warn_if_unbounded " in li]
+
+    assert len(calls) == 2
+    for line in calls:
+        assert line.rstrip().endswith("|| true"), line
+    function = script.split("warn_if_unbounded() {", 1)[1].split("\n}\n", 1)[0]
+    assert function.rstrip().endswith("|| true")
+    assert "stat -c %d" in function
+    assert "exit" not in function
+
+
+def test_the_shared_filesystem_warning_is_factual_and_on_stderr() -> None:
+    script = _read("entrypoint.sh")
+
+    assert (
+        'echo "warning: $1 shares a filesystem with the host; its size boundary is absent" >&2'
+        in script
+    )
+
+
+def _run_warning_function(tmp_path) -> str:
+    script = _read("entrypoint.sh")
+    function = (
+        "warn_if_unbounded() {"
+        + script.split("warn_if_unbounded() {", 1)[1].split("\n}\n", 1)[0]
+        + "\n}\n"
+    )
+    vendor = tmp_path / "vendor"
+    vendor.mkdir()
+    function = function.replace("/vendor", str(vendor))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "stat"
+    roots = [tmp_path / name for name in ("a", "b")]
+    for root in roots:
+        root.mkdir()
+    stub.write_text(
+        f'#!/bin/sh\ncase "$3" in\n    "{roots[0]}"|"{vendor}") echo 7;;\n    *) echo 9;;\nesac\n'
+    )
+    stub.chmod(0o755)
+    run = f'set -eu\n{function}\nfor r in {roots[0]} {roots[1]} {tmp_path}/missing; do warn_if_unbounded "$r" || true; done\n'
+    result = subprocess.run(
+        ["sh", "-c", run],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+    )
+    assert result.stdout == ""
+    return result.stderr
+
+
+def test_only_a_mount_root_on_the_host_filesystem_draws_the_warning(tmp_path) -> None:
+    stderr = _run_warning_function(tmp_path)
+
+    assert stderr == (
+        f"warning: {tmp_path}/a shares a filesystem with the host; its size boundary is absent\n"
+    )

@@ -34,6 +34,7 @@ JS = "text/javascript; charset=utf-8"
 STATIC = {
     "/history": ("index.html", "text/html; charset=utf-8"),
     "/static/app.js": ("app.js", JS),
+    "/static/live.js": ("live.js", JS),
     "/static/dom.js": ("dom.js", JS),
     "/static/stream.js": ("stream.js", JS),
     "/static/header.js": ("header.js", JS),
@@ -103,13 +104,19 @@ def _describe(step: str | None, error: dict) -> str:
 
 
 def host_status(result: dict, ok_status: str = "ok") -> dict:
-    """The host status a cycle result shows: ok (or demo), no_token or unreachable.
+    """The host status a cycle result shows: ok (or demo), no_token, world_changed or
+    unreachable.
 
-    Only failures to list or read the tombstones folder, the archives or the live file
-    count; a single tombstone note that cannot be read is a boundary, not a host fault.
-    A missing token is reported as itself; every other failure, an unexpected index
-    error included, is reported as unreachable, with the failing step named.
+    An index built from another world than the console now holds is reported as
+    world_changed, with what to do. Otherwise only failures to list or read the
+    tombstones folder, the archives or the live file count; a single tombstone note that
+    cannot be read is a boundary, not a host fault. A missing token is reported as
+    itself; every other failure, an unexpected index error included, is reported as
+    unreachable, with the failing step named.
     """
+    if result.get("world_changed"):
+        detail = (result.get("error") or {}).get("detail") or ""
+        return {"status": "world_changed", "detail": _clean(str(detail))}
     errors = result.get("errors")
     if errors is None:
         failures = [(None, result["error"])] if result.get("error") else []

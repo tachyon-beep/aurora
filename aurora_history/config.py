@@ -48,7 +48,7 @@ class Settings:
     daily_requests: int = 200
     max_chunks: int = 8
     chunk_chars: int = 60_000
-    timeout: float = 240.0
+    timeout: float = 600.0
     poll_seconds: float = 10.0
 
 

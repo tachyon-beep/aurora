@@ -48,7 +48,9 @@ FIELD_CHARS = 2_000
 NOTES_CHARS = 8_000
 LEDGER_ITEMS = 40
 TARGET_CHARS = 80
-MAX_TOKENS = 8_000
+# A reasoning model counts its reasoning inside max_tokens, so the allowance is generous:
+# deepseek-flash spent 5,500-7,600 reasoning tokens on one 60,000-character chunk.
+MAX_TOKENS = 64_000
 MAX_RESPONSE_BYTES = 4 * 2**20
 CONTINUATION = "    "
 NON_WRITING_TOOLS = ("read_file", "list_dir", "validate", "compact", "done")
@@ -667,18 +669,78 @@ def build_messages(
 # Validation.
 
 
-def parse_output(text) -> dict | None:
-    """The JSON object in a model reply, tolerating code fences and leading prose."""
+_CLOSER = {"[": "]", "{": "}"}
+
+
+def _close_brackets(text: str) -> str:
+    """text with the closing brackets its nesting is missing put back, and nothing else.
+
+    A model writing the nested paragraphs shape sometimes drops one closer, as in
+    ``...}]}`` for ``...}]]}``. Brackets inside strings are left alone, a closer that
+    does not match the innermost open bracket gets the missing closers inserted before
+    it, and any brackets still open at the end are closed. Nothing is removed or
+    reordered, so the strings are unchanged, and the result is validated like any reply.
+    """
+    out, stack, in_string, escaped = [], [], False, False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in _CLOSER:
+            stack.append(ch)
+        elif ch in "]}":
+            while stack and _CLOSER[stack[-1]] != ch:
+                out.append(_CLOSER[stack.pop()])
+            if stack:
+                stack.pop()
+        out.append(ch)
+    out.extend(_CLOSER[opener] for opener in reversed(stack))
+    return "".join(out)
+
+
+def _json_object(text) -> tuple[dict | None, str | None]:
+    """(the JSON object in a model reply, None) or (None, why there is none)."""
     if not isinstance(text, str):
-        return None
+        return None, "the reply holds no JSON object"
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end < start:
-        return None
+        return None, "the reply holds no JSON object"
+    candidate = text[start : end + 1]
     try:
-        value = json.loads(text[start : end + 1])
-    except (ValueError, RecursionError):
-        return None
-    return value if isinstance(value, dict) else None
+        value = json.loads(candidate)
+    except RecursionError:
+        return None, "the reply's JSON is nested too deeply"
+    except ValueError as exc:
+        problem = f"the reply is not valid JSON ({getattr(exc, 'msg', exc)} at character"
+        problem += f" {getattr(exc, 'pos', '?')} of {len(candidate)})"
+        try:
+            value = json.loads(_close_brackets(candidate))
+        except (ValueError, RecursionError):
+            return None, problem
+    if not isinstance(value, dict):
+        return None, "the reply's JSON is not an object"
+    return value, None
+
+
+def parse_output(text) -> dict | None:
+    """The JSON object in a model reply, tolerating code fences, leading prose and
+    missing closing brackets (see _close_brackets)."""
+    return _json_object(text)[0]
+
+
+def output_errors(text, manifest: dict, coverage: str) -> tuple[dict | None, list[str]]:
+    """(the parsed reply, every way it breaks the template); a reply that does not parse
+    is reported with why, so a retry can be told what to correct."""
+    output, problem = _json_object(text)
+    if output is None:
+        return None, [problem]
+    return output, validate(output, manifest, coverage)
 
 
 def _form(line: str) -> str | None:
@@ -801,17 +863,38 @@ class HttpWriter:
             error = f"request failed: {type(exc).__name__}{detail}"
         if error is None and len(raw) > MAX_RESPONSE_BYTES:
             error = "the response exceeds 4 MiB"
-        content = None
+        content, finish, usage = None, None, None
         if error is None:
             try:
-                content = json.loads(raw.decode("utf-8"))["choices"][0]["message"]["content"]
+                payload = json.loads(raw.decode("utf-8"))
+                choice = payload["choices"][0]
+                content = choice["message"]["content"]
+                finish = choice.get("finish_reason")
+                usage = payload.get("usage")
             except (ValueError, LookupError, TypeError, AttributeError):
                 error = "the response is not a chat completion"
         if error is None and (not isinstance(content, str) or not content.strip()):
-            error = "the model returned no text"
+            error = "the model returned no text" + _spent(finish, usage)
+        elif error is None and finish == "length":
+            error = "the reply was cut off at the token limit" + _spent(finish, usage)
         if error is not None:
             raise WriterError(error)
         return content
+
+
+def _spent(finish, usage) -> str:
+    """The finish reason and token counts behind a failed reply, as plain numbers."""
+    parts = [f"finish_reason {finish}"] if isinstance(finish, str) else []
+    if isinstance(usage, dict):
+        completion = usage.get("completion_tokens")
+        details = usage.get("completion_tokens_details")
+        reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
+        if isinstance(completion, int):
+            spent = f"{completion} completion tokens"
+            if isinstance(reasoning, int):
+                spent += f", {reasoning} of them reasoning"
+            parts.append(spent)
+    return f" ({'; '.join(parts)})" if parts else ""
 
 
 def _section(text: str, title: str):

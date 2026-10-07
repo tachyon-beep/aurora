@@ -1,4 +1,6 @@
 import hashlib
+import json
+import signal
 import os
 import re
 import shutil
@@ -8,11 +10,18 @@ import sys
 import threading
 import time
 
+from command_runtime import run_command
+
 WORK_DIR = os.path.dirname(os.path.abspath(__file__))
 WATCHDOG_FILE = os.path.join(WORK_DIR, "watchdog.py")
 AGENT_FILE = os.path.join(WORK_DIR, "agent.py")
 
-BASELINE_REF = "baseline"
+BASELINE_REF = "refs/tags/baseline"
+RESCUE_REF = "refs/tags/rescue"
+EXPERIMENTAL_REF = "refs/tags/experimental"
+GIT_TIMEOUT_SECONDS = 10
+RECOVERY_PROBATION_SECONDS = 60
+DISPLAY_REFERENCE = "baseline_reference.txt"
 INACTIVITY_TIMEOUT_SECONDS = 24 * 60 * 60
 FAILURE_WINDOW_SECONDS = 600
 TIER2_FAILURES = 2
@@ -21,6 +30,7 @@ TIER3_FAILURES = 3
 EXIT_DONE = 42
 EXIT_TERMINATED = 43
 EXIT_ENVIRONMENT = 44
+EXIT_RESET = 45
 ZERO_EXIT_FLAP_COUNT = 3
 ZERO_EXIT_FLAP_WINDOW_SECONDS = 120
 TERMINATED_FLAP_COUNT = 3
@@ -97,6 +107,8 @@ def plan_recovery(ret, zero_exit_times, terminated_exit_times, failure_times, no
     environment failure (44) pauses. An isolated exit 0 restarts; flapping
     exit-0s and crashes escalate through tier1/tier2/tier3.
     """
+    if ret == EXIT_RESET:
+        return "checkpoint_reset", zero_exit_times, terminated_exit_times, failure_times
     if ret == EXIT_DONE:
         return "archive_reset", [], [], []
     if ret == EXIT_TERMINATED:
@@ -107,7 +119,7 @@ def plan_recovery(ret, zero_exit_times, terminated_exit_times, failure_times, no
             count=TERMINATED_FLAP_COUNT,
             window=TERMINATED_FLAP_WINDOW_SECONDS,
         ):
-            return "archive_reset", zero_exit_times, terminated_exit_times, failure_times
+            return "recover_new", zero_exit_times, terminated_exit_times, failure_times
         terminated_exit_times = []
         failure_times = failure_times + [now]
         tier = decide_tier(failure_times, now)
@@ -255,6 +267,7 @@ def mirror_work(src=None, dest_root=None):
         print(f"telemetry mirror: copy failed: {exc}", file=sys.stderr, flush=True)
         _force_rmtree(tmp)
         return
+    export_display_reference(src, tmp)
     _force_rmtree(old)
     try:
         if os.path.isdir(dest):
@@ -264,6 +277,27 @@ def mirror_work(src=None, dest_root=None):
         _force_rmtree(tmp)
         return
     _force_rmtree(old)
+
+
+def export_display_reference(work_dir, mirror_dir):
+    """Export bounded baseline source as nonexecutable display data, never as a backstop."""
+    path = os.path.join(mirror_dir, DISPLAY_REFERENCE)
+    try:
+        if os.path.lexists(path):
+            if os.path.isdir(path) and not os.path.islink(path):
+                _force_rmtree(path)
+            else:
+                os.unlink(path)
+        commit = resolve_checkpoint(work_dir, BASELINE_REF)
+        blob = f"{commit}:agent.py"
+        size = int(git_command(work_dir, "cat-file", "-s", blob))
+        if size > 1_000_000:
+            return
+        source = git_command(work_dir, "show", blob)
+        with open(path, "xb") as f:
+            f.write(source)
+    except (RestoreError, OSError, ValueError):
+        pass
 
 
 def _tee_stream(stream, log_path, max_bytes=AGENT_LOG_MAX_BYTES):
@@ -284,18 +318,210 @@ def _tee_stream(stream, log_path, max_bytes=AGENT_LOG_MAX_BYTES):
     stream.close()
 
 
+class RestoreError(RuntimeError):
+    pass
+
+
+def git_command(work_dir, *args):
+    """Run bounded Git plumbing; unsuccessful commands never count as a restore."""
+    try:
+        result = run_command(
+            ["git", "-C", work_dir, *args],
+            timeout=GIT_TIMEOUT_SECONDS,
+            output_limit=1_000_000,
+            decode_output=False,
+        )
+    except OSError as exc:
+        raise RestoreError(f"git {args[0]} failed: {exc}") from exc
+    if result["status"] == "timeout" or result["returncode"]:
+        detail = result["stderr"][-4096:].decode("utf-8", errors="replace")
+        raise RestoreError(
+            f"git {args[0]} {result['status']} exit {result['returncode']}: {detail}"
+        )
+    return result["stdout"]
+
+
+def resolve_checkpoint(work_dir, ref):
+    """Resolve an exact tag to a commit and require the agent entry point."""
+    commit = git_command(work_dir, "rev-parse", "--verify", f"{ref}^{{commit}}").decode().strip()
+    git_command(work_dir, "cat-file", "-e", f"{commit}:agent.py")
+    return commit
+
+
 def restore_agent_only(work_dir=WORK_DIR):
-    """Tier 1: restore agent.py from the immutable git baseline; keep other edits."""
-    subprocess.run(
-        ["git", "-C", work_dir, "checkout", BASELINE_REF, "--", "agent.py"],
-        capture_output=True,
-    )
+    """Checked single-file restore retained for callers; runtime restores full checkpoints."""
+    commit = resolve_checkpoint(work_dir, BASELINE_REF)
+    git_command(work_dir, "checkout", commit, "--", "agent.py")
+    return commit
 
 
-def git_reset_all(work_dir=WORK_DIR):
-    """Tier 2: revert all tracked code to baseline; keep gitignored notes (no -x)."""
-    subprocess.run(["git", "-C", work_dir, "reset", "--hard", BASELINE_REF], capture_output=True)
-    subprocess.run(["git", "-C", work_dir, "clean", "-fd"], capture_output=True)
+def git_reset_all(work_dir=WORK_DIR, ref=BASELINE_REF):
+    """Restore a complete commit, preserving ignored files and explicit session/evidence paths."""
+    commit = resolve_checkpoint(work_dir, ref)
+    git_command(work_dir, "reset", "--hard", "--quiet", commit)
+    git_command(work_dir, "clean", "-fdq", "-e", "tombstones/", "-e", "session_context.json")
+    return commit
+
+
+class Recovery:
+    """Persist the finite code recovery ladder separately from elective checkpoint selection."""
+
+    def __init__(self, work_dir=WORK_DIR):
+        self.work_dir = work_dir
+        git_dir = git_command(work_dir, "rev-parse", "--absolute-git-dir").decode().strip()
+        self.path = os.path.join(git_dir, "aurora-recovery.json")
+        self.progress_path = os.path.join(git_dir, "aurora-progress.json")
+        self.state = {"phase": None, "selected": None, "failed": {}, "note": ""}
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                saved = json.load(f)
+            if not isinstance(saved, dict) or not isinstance(saved.get("failed"), dict):
+                raise ValueError("invalid recovery state")
+            self.state.update(saved)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            raise RestoreError(f"cannot read recovery state: {exc}") from exc
+        self.started = time.monotonic()
+
+    def save(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.state, f)
+        os.replace(tmp, self.path)
+
+    def note(self, reason, ref, commit, fresh):
+        note = (
+            f"Recovery event {time.time_ns()}: {reason}. Restored {ref} at {commit}; "
+            f"{'fresh' if fresh else 'preserved'} incarnation."
+        )
+        self.state["note"] = note
+        self.save()
+        print(note, flush=True)
+        tombstones = os.path.join(self.work_dir, "tombstones")
+        try:
+            os.makedirs(tombstones, exist_ok=True)
+            with open(os.path.join(tombstones, "recovery_note.txt"), "w", encoding="utf-8") as f:
+                f.write(note + "\n")
+        except OSError as exc:
+            print(f"recovery evidence write failed: {exc}", flush=True)
+
+    def fresh_session(self):
+        session = os.path.join(self.work_dir, "session_context.json")
+        if os.path.exists(session):
+            tombstones = os.path.join(self.work_dir, "tombstones")
+            os.makedirs(tombstones, exist_ok=True)
+            archive_name = f"session_recovery_{time.time_ns()}.json"
+            shutil.copyfile(session, os.path.join(os.path.dirname(self.path), archive_name))
+            os.replace(session, os.path.join(tombstones, archive_name))
+
+    def evidence(self, reason):
+        try:
+            with open(os.path.join(self.work_dir, AGENT_LOG_NAME), "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 8192))
+                tail = f.read(8192).decode("utf-8", errors="replace")
+        except OSError:
+            tail = "(no agent log)"
+        self.state["evidence"] = {"reason": reason, "log_tail": tail}
+        self.save()
+
+    def eligible(self, ref):
+        commit = resolve_checkpoint(self.work_dir, ref)
+        if self.state["failed"].get(ref) == commit:
+            raise RestoreError(f"{ref} at {commit} already failed")
+        return commit
+
+    def restore(self, ref, commit, phase, reason, fresh):
+        if not fresh:
+            try:
+                with open(
+                    os.path.join(self.work_dir, "session_context.json"), encoding="utf-8"
+                ) as f:
+                    session = json.load(f)
+                if not isinstance(session, list) or not all(
+                    isinstance(m, dict) and m.get("role") in ("system", "user", "assistant", "tool")
+                    for m in session
+                ):
+                    raise ValueError("invalid conversation")
+            except (OSError, ValueError):
+                fresh = True
+                reason += "; saved conversation unavailable"
+        if fresh:
+            self.fresh_session()
+        session_path = os.path.join(self.work_dir, "session_context.json")
+        pending_session = self.path + ".session"
+        if not fresh:
+            shutil.copyfile(session_path, pending_session)
+        try:
+            git_reset_all(self.work_dir, commit)
+            if fresh:
+                discard_session(self.work_dir)
+        finally:
+            if not fresh and os.path.exists(pending_session):
+                os.replace(pending_session, session_path)
+        self.state.update(phase=phase, selected={"ref": ref, "commit": commit})
+        self.started = time.monotonic()
+        self.note(reason, ref, commit, fresh)
+        return commit
+
+    def failure(self, reason, fresh_only=False):
+        """Baseline/same → baseline/new → rescue/new → image, without decaying retries."""
+        self.evidence(reason)
+        phase = self.state["phase"]
+        selected = self.state["selected"]
+        if selected and (
+            phase in ("baseline_new", "rescue_new")
+            or (phase == "elective" and selected["ref"] == EXPERIMENTAL_REF)
+        ):
+            self.state["failed"][selected["ref"]] = selected["commit"]
+            self.save()
+        steps = [
+            (BASELINE_REF, "baseline_same", False),
+            (BASELINE_REF, "baseline_new", True),
+            (RESCUE_REF, "rescue_new", True),
+        ]
+        start = {"baseline_same": 1, "baseline_new": 2, "rescue_new": 3}.get(phase, 0)
+        if phase is None and fresh_only:
+            start = 1
+        for ref, target_phase, fresh in steps[start:]:
+            try:
+                commit = self.eligible(ref)
+                return self.restore(ref, commit, target_phase, reason, fresh)
+            except (RestoreError, OSError) as exc:
+                reason += f"; {target_phase}: {exc}"
+                self.evidence(reason)
+        raise RestoreError(f"recovery exhausted; existing image backstop required: {reason}")
+
+    def elective(self, reason, fresh):
+        """Optional experimental → eligible baseline → rescue at intentional full reset boundaries."""
+        for ref in (EXPERIMENTAL_REF, BASELINE_REF, RESCUE_REF):
+            try:
+                commit = self.eligible(ref)
+                phase = "elective"
+                return self.restore(ref, commit, phase, reason, fresh)
+            except (RestoreError, OSError) as exc:
+                if ref != EXPERIMENTAL_REF:
+                    reason += f"; {exc}"
+        raise RestoreError(f"no eligible reset checkpoint: {reason}")
+
+    def observe_progress(self, pid):
+        """Require completed chassis work and a stable probation before ending the incident."""
+        if self.state["phase"] is None:
+            return
+        try:
+            with open(self.progress_path, encoding="utf-8") as f:
+                progress = json.load(f)
+            if (
+                progress["pid"] != pid
+                or progress["completed_at"] < self.started
+                or time.monotonic() - self.started < RECOVERY_PROBATION_SECONDS
+            ):
+                return
+        except (OSError, ValueError, KeyError):
+            return
+        self.state["phase"] = None
+        self.save()
 
 
 def file_hash(path):
@@ -359,6 +585,7 @@ def spawn_agent():
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
+        start_new_session=True,
     )
     log_path = os.path.join(WORK_DIR, AGENT_LOG_NAME)
     threading.Thread(target=_tee_stream, args=(proc.stdout, log_path), daemon=True).start()
@@ -366,15 +593,18 @@ def spawn_agent():
 
 
 def terminate_process(proc):
-    try:
-        proc.terminate()
-        proc.wait(timeout=5)
-    except Exception:
+    """Stop the supervised process group before restoring code."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
-            proc.kill()
-            proc.wait(timeout=5)
-        except Exception:
-            pass
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            continue
+        if sig == signal.SIGTERM:
+            continue
 
 
 def reap_children(agent):
@@ -410,56 +640,28 @@ def reap_children(agent):
                 agent.returncode = status
 
 
-def apply_recovery(action, ret, own_hash):
-    """Carry out one recovery action and return the watchdog's own file hash.
-
-    The hash is refreshed after any action that may have rewritten
-    watchdog.py from the baseline, so the reload check does not re-exec on
-    the harness's own restoration. tier3 exits for a container respawn.
-    """
-    if action == "archive_reset":
-        git_reset_all()
-        clear_build_dir()
-        own_hash = file_hash(WATCHDOG_FILE)
-        time.sleep(60 if ret == EXIT_DONE else 10)
-    elif action == "pause":
+def apply_recovery(action, ret, own_hash, recovery=None):
+    """Apply a checked reset or advance the persistent recovery ladder."""
+    if action == "pause":
         time.sleep(ENVIRONMENT_PAUSE_SECONDS)
-    elif action == "restart":
-        pass
-    elif action == "tier1":
-        if ret == 0:
-            discard_session()
-        restore_agent_only()
-    elif action == "tier2":
-        if ret == 0:
-            discard_session()
-        git_reset_all()
-        own_hash = file_hash(WATCHDOG_FILE)
+        return own_hash
+    if action == "restart":
+        return own_hash
+    if recovery is None:
+        recovery = Recovery()
+    if action in ("archive_reset", "checkpoint_reset"):
+        recovery.elective(f"intentional exit {ret}", fresh=action == "archive_reset")
+        if action == "archive_reset":
+            clear_build_dir()
+            time.sleep(60 if ret == EXIT_DONE else 10)
     else:
-        print("persistent failure; exiting for container respawn")
-        sys.stdout.flush()
-        sys.exit(1)
-    return own_hash
+        recovery.failure(f"BROKEN-CODE/MIGRATION exit {ret}", fresh_only=action == "recover_new")
+    return file_hash(WATCHDOG_FILE)
 
 
 def run_watchdog():
-    """Supervise the agent with tiered, self-healing recovery.
-
-    Failures escalate by tier: tier 1 restores agent.py from baseline,
-    tier 2 resets all tracked code to baseline, tier 3 exits non-zero so
-    the container recreates the watchdog from the golden image. The tier
-    is chosen by decide_tier over a decaying failure list: only failures
-    clustered within FAILURE_WINDOW_SECONDS (600s) count, so isolated
-    crashes never escalate, but three crashes within 10 minutes reach
-    tier 3. Harness terminations (exit 43) normally archive and restart
-    without touching the tier ladder; only when they cluster within
-    TERMINATED_FLAP_WINDOW_SECONDS do they feed into it as failures, so an
-    environment that terminates every incarnation still escalates. The
-    watchdog also self-reloads: when its own file changes on
-    disk (an agent edit), it terminates the agent and re-execs itself to
-    honor the edit; a broken edit crashes on re-exec, which is the tier-3
-    container backstop.
-    """
+    """Supervise code recovery and preserve the finite ladder across self-reexec."""
+    recovery = Recovery()
     own_hash = file_hash(WATCHDOG_FILE)
     failures = []
     zero_exits = []
@@ -493,12 +695,14 @@ def run_watchdog():
                 ret, zero_exits, terminated_exits, failures, now
             )
             print(f"agent exited ({ret}); action {action}")
-            own_hash = apply_recovery(action, ret, own_hash)
+            terminate_process(agent)
+            own_hash = apply_recovery(action, ret, own_hash, recovery)
             agent = spawn_agent()
             last_size = activity_size()
             last_activity = time.time()
             continue
 
+        recovery.observe_progress(agent.pid)
         size = activity_size()
         if size != last_size:
             last_size = size
@@ -513,7 +717,8 @@ def run_watchdog():
                 ret, zero_exits, terminated_exits, failures, now
             )
             print(f"agent stopped after inactivity ({ret}); action {action}")
-            own_hash = apply_recovery(action, ret, own_hash)
+            terminate_process(agent)
+            own_hash = apply_recovery(action, ret, own_hash, recovery)
             agent = spawn_agent()
             last_size = activity_size()
             last_activity = time.time()
@@ -522,5 +727,8 @@ def run_watchdog():
 if __name__ == "__main__":
     try:
         run_watchdog()
+    except RestoreError as exc:
+        print(str(exc), flush=True)
+        sys.exit(1)
     except KeyboardInterrupt:
         print("watchdog terminated by user")

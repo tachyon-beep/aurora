@@ -138,7 +138,7 @@ def test_diode_output_listing_drops_a_symlink(tmp_path):
 
 def test_code_stats_refuses_a_symlinked_source(tmp_path):
     work, _diode, secret = _roots(tmp_path)
-    (work / "agent_stock.py").write_text("a\nb\n", encoding="utf-8")
+    (work / "baseline_reference.txt").write_text("a\nb\n", encoding="utf-8")
     (work / "agent.py").symlink_to(secret)
 
     assert data.code_stats(str(work))["available"] is False

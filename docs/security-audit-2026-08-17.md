@@ -272,7 +272,8 @@ Fix: log the exception, return a fixed string. The agent has no use for the upst
 
 - **Pump entries outlive every recovery tier.** An entry that restores `agent.py` from `/pump`
   defeats the ladder. Deliberate; the backstop is `docker volume rm aurora_pump`, outside the
-  container. Adding expiry would teach "renew or die" and break invariant 2.
+  container. (Note 2026-10-04: the pump volume is now a loop image; the backstop is the command in
+  CLAUDE.md.) Adding expiry would teach "renew or die" and break invariant 2.
 - **`core.sock` is uncapped.** The key budget is its ceiling, so multiplexing meets a real
   consequence rather than a substituted refusal. `chassis.py` classifying 402 and
   `EXHAUSTION_PHRASES` as transient (pause at exit 44, not tombstone) is load-bearing for this.

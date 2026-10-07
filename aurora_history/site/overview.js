@@ -13,7 +13,7 @@ import { closePreview } from "./preview.js";
 export const OV_PAGE = 20;
 const panel = $("overview");
 const reader = $("reader");
-const tabs = [$("tab-turns"), $("tab-ov")];
+const tabs = [...$("tabs").querySelectorAll("[role=tab]")];
 
 function fresh() {
   return {
@@ -82,8 +82,8 @@ export function showView(view, opts) {
   reader.classList.toggle("ov", on);
   panel.hidden = !on;
   stream.inert = on;
-  tabs.forEach((tab, i) => {
-    const selected = (i === 1) === on;
+  tabs.forEach((tab) => {
+    const selected = (tab.id === "tab-ov") === on;
     tab.setAttribute("aria-selected", String(selected));
     tab.tabIndex = selected ? 0 : -1;
   });
@@ -102,8 +102,8 @@ export function showView(view, opts) {
   if (options.url !== false) replaceUrl();
 }
 
-tabs[0].addEventListener("click", () => showView("turns"));
-tabs[1].addEventListener("click", () => showView("overview"));
+$("tab-turns").addEventListener("click", () => showView("turns"));
+$("tab-ov").addEventListener("click", () => showView("overview"));
 /* Manual activation: arrows, Home and End move focus between the tabs; Enter or Space
    activates the focused one. */
 $("tabs").addEventListener("keydown", (event) => {

@@ -43,7 +43,6 @@ EXPECTED_PACKAGES = [
     "jplephem",
     "model2vec",
     "filigree",
-    "loomweave",
     "pypdf",
     "duckdb",
     "skyfield",
@@ -86,7 +85,7 @@ def test_dockerfile_installs_agent_dependency_manifest() -> None:
     instructions = _dockerfile_instructions()
     manifest_copy = "COPY requirements-agent.txt /tmp/requirements-agent.txt"
     manifest_install_run = (
-        "RUN set -- /tmp/vendor/wheels/*.whl; "
+        "RUN set -- /tmp/vendor/wheels/filigree-*.whl; "
         'if [ -e "$1" ]; then pip install --no-cache-dir "$@"; fi '
         "&& pip install --no-cache-dir -r /tmp/requirements-agent.txt "
         "&& rm -rf /tmp/vendor /tmp/requirements-agent.txt"
@@ -123,7 +122,7 @@ def test_local_wheels_are_optional_for_a_clean_checkout() -> None:
     install_index = next(
         index
         for index, instruction in enumerate(instructions)
-        if instruction.startswith("RUN set -- /tmp/vendor/wheels/*.whl;")
+        if instruction.startswith("RUN set -- /tmp/vendor/wheels/filigree-*.whl;")
     )
     assert vendor_copy_index < install_index
     assert 'if [ -e "$1" ]; then pip install --no-cache-dir "$@"; fi' in instructions[install_index]
@@ -140,7 +139,9 @@ def _install_body() -> str:
     return runs[0].removeprefix("RUN ")
 
 
-def _run_install(tmp_path, *, wheel: bool, pip_exit: int) -> tuple[int, list[str]]:
+def _run_install(
+    tmp_path, *, wheel: bool, pip_exit: int, stale_wheels: bool = False
+) -> tuple[int, list[str]]:
     """Run the install layer's body with pip stubbed, off any real /tmp.
 
     Docker runs a RUN instruction through `/bin/sh -c` with no `-e`, so running the
@@ -156,7 +157,15 @@ def _run_install(tmp_path, *, wheel: bool, pip_exit: int) -> tuple[int, list[str
     wheels = tmp_path / "tmp" / "vendor" / "wheels"
     wheels.mkdir(parents=True)
     if wheel:
-        (wheels / "example-1.0-py3-none-any.whl").write_text("", encoding="utf-8")
+        (wheels / "filigree-1.0-py3-none-any.whl").write_text("", encoding="utf-8")
+    if stale_wheels:
+        for name in (
+            "loomweave-1.0-py3-none-any.whl",
+            "loomweave_python-1.0-py3-none-any.whl",
+            "loomweave_rust-1.0-py3-none-any.whl",
+            "unrelated-1.0-py3-none-any.whl",
+        ):
+            (wheels / name).write_text("", encoding="utf-8")
     (tmp_path / "tmp" / "requirements-agent.txt").write_text("example\n", encoding="utf-8")
 
     stub_dir = tmp_path / "bin"
@@ -209,7 +218,7 @@ def test_a_vendored_wheel_is_installed_before_the_manifest(tmp_path) -> None:
 
     assert code == 0
     assert len(calls) == 2
-    assert calls[0].endswith("example-1.0-py3-none-any.whl")
+    assert calls[0].endswith("filigree-1.0-py3-none-any.whl")
     assert calls[1].endswith("requirements-agent.txt")
 
 
@@ -217,3 +226,49 @@ def test_dockerignore_includes_agent_dependency_manifest() -> None:
     dockerignore_lines = (ROOT / ".dockerignore").read_text().splitlines()
 
     assert "!requirements-agent.txt" in dockerignore_lines
+
+
+def test_stale_tool_wheels_are_skipped_without_a_filigree_override(tmp_path) -> None:
+    code, calls = _run_install(tmp_path, wheel=False, pip_exit=0, stale_wheels=True)
+
+    assert code == 0
+    assert len(calls) == 1
+    assert calls[0].endswith("requirements-agent.txt")
+
+
+def test_only_filigree_is_installed_from_a_mixed_wheel_directory(tmp_path) -> None:
+    code, calls = _run_install(tmp_path, wheel=True, pip_exit=0, stale_wheels=True)
+
+    assert code == 0
+    assert len(calls) == 2
+    assert calls[0] == (
+        "install --no-cache-dir "
+        + str(tmp_path / "tmp" / "vendor" / "wheels" / "filigree-1.0-py3-none-any.whl")
+    )
+    assert calls[1].endswith("requirements-agent.txt")
+
+
+def test_ripgrep_is_installed_and_checked_as_the_agent_user() -> None:
+    instructions = _dockerfile_instructions()
+    apt_install = next(line for line in instructions if "apt-get install" in line)
+    assert "ripgrep" in apt_install.split()
+    user_index = instructions.index("USER appuser")
+    rg_index = next(
+        index for index, line in enumerate(instructions) if line.startswith("RUN rg --version")
+    )
+    assert user_index < rg_index
+
+
+def test_host_tool_wiring_is_not_shipped_to_agents() -> None:
+    for name in ("Dockerfile", "entrypoint.sh", "docker-compose.yml", "scripts/build_compose.py"):
+        text = (ROOT / name).read_text()
+        for host_tool in (".mcp.json", ".agents/", ".claude/", "loomweave.yaml"):
+            assert host_tool not in text, (name, host_tool)
+
+
+def test_runtime_inventory_advertises_ripgrep_without_loomweave() -> None:
+    from scripts.build_garden import render_runtime
+
+    text = render_runtime(build_gib=1, limits_sentence="fixture limits")
+    assert "ripgrep" in text
+    assert "loomweave" not in text.lower()

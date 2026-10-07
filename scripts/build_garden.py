@@ -1,5 +1,6 @@
 """Build the read-only two-document garden copied into the agent image."""
 
+import argparse
 import os
 import re
 import shutil
@@ -10,14 +11,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import build_compose  # noqa: E402
+import volume_images  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DEST = REPO_ROOT / "garden_export"
 REQUIREMENTS_PATH = REPO_ROOT / "requirements-agent.txt"
 BUILD_IMG_DEFAULT = REPO_ROOT / "volumes" / "build.img"
-BUILD_SIZE_DEFAULT = "10G"
+BUILD_SIZE_DEFAULT = volume_images.kind("build").default_size
 GIB = 2**30
-_SIZE_UNITS = {"": 1, "B": 1, "K": 2**10, "M": 2**20, "G": 2**30, "T": 2**40}
 
 README_TEXT = """this garden describes parts of the local environment.
 
@@ -41,19 +42,18 @@ def requirement_names(path: Path = REQUIREMENTS_PATH) -> list[str]:
 
 
 def _size_bytes(text: str) -> int:
-    """Parse a size such as 10G or 5000M, as create_build_volume.sh passes it to fallocate."""
-    match = re.fullmatch(r"\s*(\d+)\s*([KMGT]?)(?:i?B)?\s*", text, re.IGNORECASE)
-    if match is None:
-        raise ValueError(f"unrecognised size: {text!r}")
-    return int(match.group(1)) * _SIZE_UNITS[match.group(2).upper()]
+    """Parse a size such as 10G or 5000M, as the volume manifest parses it for fallocate."""
+    return volume_images.parse_size(text)
 
 
 def build_capacity_gib(environ: "os._Environ[str] | dict[str, str] | None" = None) -> int:
     """Return the /build capacity in whole GiB, rounded down.
 
-    Follows create_build_volume.sh: the image named by AURORA_BUILD_IMG (else
-    volumes/build.img) when it exists, otherwise the size the script would
-    create, AURORA_BUILD_SIZE (else 10G). Only the process environment is read.
+    The image named by AURORA_BUILD_IMG (else volumes/build.img) when it exists,
+    otherwise the size the image would be created at, AURORA_BUILD_SIZE (else
+    10G). Only the process environment is read: prepare_host.sh exports both
+    from the volume manifest's build entry, so the garden and the image creator
+    name the same file.
     """
     env = os.environ if environ is None else environ
     image = Path(env.get("AURORA_BUILD_IMG") or BUILD_IMG_DEFAULT)
@@ -207,13 +207,37 @@ def build(
                 _cleanup(backup_root)
 
 
+def _whole_number(text: str, minimum: int, maximum: int | None = None) -> int:
+    if not re.fullmatch(r"[0-9]+", text) or int(text) < minimum:
+        raise argparse.ArgumentTypeError(f"expected a whole number of at least {minimum}")
+    if maximum is not None and int(text) > maximum:
+        raise argparse.ArgumentTypeError(f"expected a whole number of at most {maximum}")
+    return int(text)
+
+
 def main(argv: list[str] | None = None) -> None:
-    """Build the default garden, rejecting command-line arguments."""
-    if argv is None:
-        argv = sys.argv[1:]
-    if argv:
-        raise SystemExit("build_garden.py takes no arguments")
-    build()
+    """Build the default garden.
+
+    --build-gib states the /build capacity instead of reading the backing image
+    or the environment, and --hosts derives the container limits for that host
+    count instead of reading the environment file. Given both, the garden is
+    derived from the tracked requirements-agent.txt and docker-compose.yml
+    alone.
+    """
+    parser = argparse.ArgumentParser(prog="build_garden.py", description=__doc__)
+    parser.add_argument(
+        "--build-gib",
+        type=lambda text: _whole_number(text, 0),
+        help="the /build capacity in GiB",
+    )
+    parser.add_argument(
+        "--hosts",
+        type=lambda text: _whole_number(text, 1, build_compose.MAX_HOSTS),
+        help="the host count",
+    )
+    args = parser.parse_args(argv)
+    limits = None if args.hosts is None else container_limits_sentence(args.hosts)
+    build(DEFAULT_DEST, build_gib=args.build_gib, limits_sentence=limits)
 
 
 if __name__ == "__main__":

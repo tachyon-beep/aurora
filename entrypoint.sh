@@ -1,9 +1,13 @@
 #!/bin/sh
 set -eu
+warn_if_unbounded() {
+    [ -d /vendor ] && [ -d "$1" ] && [ "$(stat -c %d "$1")" = "$(stat -c %d /vendor)" ] \
+        && echo "warning: $1 shares a filesystem with the host; its size boundary is absent" >&2 || true
+}
+for mount_root in /state /diode /pump /video /build /sense-console /telemetry /llm/console /llm/sock; do
+    warn_if_unbounded "$mount_root" || true
+done
 if [ -d /build ]; then
-    if [ -d /vendor ] && [ "$(stat -c %d /build)" = "$(stat -c %d /vendor)" ]; then
-        echo "warning: /build shares a filesystem with the host; its size boundary is absent" >&2
-    fi
     chmod -R u+rwX /build 2>/dev/null || true
     find /build -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
 fi
@@ -12,6 +16,9 @@ fi
 AURORA_HOSTS="${AURORA_HOSTS:-1}"
 n=2
 while [ "$n" -le "$AURORA_HOSTS" ]; do
+    for mount_root in "/telemetry$n" "/llm/console$n" "/llm/sock$n"; do
+        warn_if_unbounded "$mount_root" || true
+    done
     [ -e "/llm/console$n/console.json" ] \
         || cp /usr/local/share/aurora/llm_console_seed.json "/llm/console$n/console.json" || echo "warning: could not seed the llm console" >&2
     mkdir -p "/work$n"

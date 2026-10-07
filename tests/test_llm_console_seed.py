@@ -455,3 +455,31 @@ def test_every_console_seeding_cp_is_guarded_against_exit():
             assert or_positions[1] > cp_pos, (
                 f"Line {i + 1} cp is not guarded by || after it: {line}"
             )
+
+
+def test_main_reads_only_the_source_it_is_given(tmp_path, monkeypatch, capsys):
+    def refuse(*args, **kwargs):
+        raise AssertionError("the generator looked for .env")
+
+    source = _write_env(tmp_path, "vendor/text-a,vendor/text-b", "vendor/vision-a", "named.env")
+    dest = tmp_path / "seed.json"
+    monkeypatch.setattr(build_console_seed, "source_path", refuse)
+    monkeypatch.setattr(build_console_seed, "DEFAULT_DEST", dest)
+
+    build_console_seed.main(["--source", str(source)])
+
+    seed = json.loads(dest.read_text(encoding="utf-8"))
+    assert {name: entry["model"] for name, entry in seed["streams"].items()} == {
+        "text_1": "vendor/text-a",
+        "text_2": "vendor/text-b",
+        "vision_1": "vendor/vision-a",
+    }
+    assert "named.env" in capsys.readouterr().out
+
+
+def test_main_refuses_a_source_that_does_not_exist(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_console_seed, "DEFAULT_DEST", tmp_path / "seed.json")
+
+    with pytest.raises(SystemExit, match="no such file"):
+        build_console_seed.main(["--source", str(tmp_path / "absent.env")])
+    assert not (tmp_path / "seed.json").exists()

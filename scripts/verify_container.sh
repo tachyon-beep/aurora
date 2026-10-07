@@ -1,6 +1,75 @@
 #!/bin/sh
+# Containment verification on an isolated stack: it builds the images, starts
+# every service against a stub upstream and a scratch volumes root, checks the
+# boundaries, and removes what it created. It runs only in a checkout with no
+# .env, under an environment it sanitizes itself.
 set -eu
+
+self="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
 cd "$(dirname "$0")/.."
+
+# A checkout holding a .env is the operator's own, beside the live stack, and
+# its settings would reach this run's compose interpolation and helpers.
+if [ -e .env ] || [ -L .env ]; then
+  echo "FAIL: $(pwd)/.env exists; verification runs only in a checkout without one" >&2
+  exit 1
+fi
+
+case "$#:${1:-}" in
+  0:) mode= ;;
+  1:--config-only) mode=--config-only ;;
+  *) echo "usage: $0 [--config-only]" >&2; exit 1 ;;
+esac
+
+# Re-execute under env -i, passing on only HOME, PATH, this script's own
+# settings and the marker, so no caller's credential, feed list, compose
+# profile or compose setting reaches compose interpolation or a helper.
+if [ -z "${AURORA_VERIFY_SANITIZED:-}" ]; then
+  set -- AURORA_VERIFY_SANITIZED=1
+  for name in HOME PATH VERIFY_HOSTS VERIFY_STUB_PORT VERIFY_STAGE_STREAM_PORT \
+      VERIFY_STAGE_CONSOLE_PORT VERIFY_VIEWER_PORT VERIFY_PARENT; do
+    eval "is_set=\${$name+set}"
+    if [ "$is_set" = set ]; then
+      eval "set -- \"\$@\" \"$name=\${$name}\""
+    fi
+  done
+  exec env -i "$@" sh "$self" ${mode:+"$mode"}
+fi
+
+# The marker alone proves nothing: whatever started this shell, its
+# environment may hold no name beyond those passed on above and those a shell
+# sets for itself. Names are printed, values never.
+allowed=" HOME PATH VERIFY_HOSTS VERIFY_STUB_PORT VERIFY_STAGE_STREAM_PORT"
+allowed="$allowed VERIFY_STAGE_CONSOLE_PORT VERIFY_VIEWER_PORT VERIFY_PARENT"
+allowed="$allowed AURORA_VERIFY_SANITIZED PWD OLDPWD SHLVL _ "
+environment=$(env)
+while IFS= read -r line; do
+  name=${line%%=*}
+  case "$allowed" in
+    *" $name "*) ;;
+    *)
+      case "$line" in
+        *=*) ;;
+        *) name="a value spanning several lines" ;;
+      esac
+      echo "FAIL: the environment holds $name, which verification does not pass on" >&2
+      exit 1
+      ;;
+  esac
+done <<EOF
+$environment
+EOF
+
+VERIFY_HOSTS="${VERIFY_HOSTS:-2}"
+case "$VERIFY_HOSTS" in
+  [1-8]) ;;
+  *) echo "FAIL: VERIFY_HOSTS must be a whole number from 1 to 8" >&2; exit 1 ;;
+esac
+if [ -x .venv/bin/python ]; then
+  PY=.venv/bin/python
+else
+  PY=python3
+fi
 
 export OPENROUTER_API_KEY="sk-verify-dummy"
 VERIFY_STUB_PORT="${VERIFY_STUB_PORT:-8199}"
@@ -24,99 +93,220 @@ export STREAM_UPSTREAM_URL="http://verify-stub:${VERIFY_STUB_PORT}/v1"
 export STREAM_MODEL_ALLOW_TEXT="stream-model"
 AURORA_VERIFY_PROJECT="aurora_verify_$$"
 export COMPOSE_PROJECT_NAME="$AURORA_VERIFY_PROJECT"
-# The generated docker-compose.override.yml adds the operator's further hosts
-# and is auto-loaded by a bare "docker compose". Verification is a single-host
-# check, so pin the file list rather than inheriting whatever .env asks for.
-export COMPOSE_FILE=docker-compose.yml
 STUB_CONTAINER="verify-stub_$$"
 
-# This run gets its own throwaway /build directory: never the live stack's
-# mounted image, and the loop mount itself is host setup outside this
-# script's scope (the entrypoint wipe and lifecycle are what it verifies).
-VERIFY_BUILD_DIR="$(mktemp -d)"
-export AURORA_BUILD_DIR="$VERIFY_BUILD_DIR"
+# Every bounded mount binds ${AURORA_VOLUMES_DIR:-./volumes}/<name>/data, so
+# what keeps this run off the live data is the value of AURORA_VOLUMES_DIR,
+# not the project name. The scratch root is a fresh directory on the
+# repository's own filesystem: the entrypoint compares each mount's device with
+# /vendor's, which binds ./volumes/vendor, and a root under /tmp (which may be
+# a tmpfs) would make that comparison depend on how /tmp is mounted. .verify-*
+# is in .gitignore and .dockerignore, so the tree is never committed or sent in
+# a build context.
+VERIFY_ROOT=$(mktemp -d "${VERIFY_PARENT:-$PWD}/.verify-XXXXXX")
+VERIFY_ROOT=$(cd "$VERIFY_ROOT" && pwd -P)
+case "$VERIFY_ROOT" in
+  /*/.verify-??????) ;;
+  *) echo "FAIL: unexpected scratch root $VERIFY_ROOT" >&2; exit 1 ;;
+esac
+
+stub_started=0
+stack_created=0
+scratch_owned=0
+
+# The fail-closed check's second project, on an empty volumes root.
+closed_compose() {
+  COMPOSE_PROJECT_NAME="${AURORA_VERIFY_PROJECT}_closed" \
+    AURORA_VOLUMES_DIR="$VERIFY_ROOT/closed" docker compose "$@"
+}
+
+cleanup() {
+  # The stub container must be detached before the network it sits on can be
+  # torn down, so remove it ahead of "compose down".
+  if [ "$stub_started" = 1 ]; then
+    docker rm -f "$STUB_CONTAINER" >/dev/null 2>&1 || true
+  fi
+  if [ "$stack_created" = 1 ]; then
+    docker compose down --remove-orphans >/dev/null 2>&1 || true
+    closed_compose down --remove-orphans >/dev/null 2>&1 || true
+  fi
+  # The services write as 65532 and a refused start may leave root-owned
+  # directories, so the scratch tree goes from inside a container whose only
+  # mount is the scratch root. rm -rf removes links as links and follows none.
+  if [ "$scratch_owned" = 1 ]; then
+    docker run --rm --network none --user 0 -v "$VERIFY_ROOT:/scratch" \
+      --entrypoint rm aurora-harness -rf /scratch/volumes /scratch/closed >/dev/null 2>&1 || true
+  fi
+  rm -rf "$VERIFY_ROOT" || echo "warning: could not remove $VERIFY_ROOT" >&2
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+export AURORA_VOLUMES_DIR="$VERIFY_ROOT/volumes"
+# An empty profile list keeps cloudflared, the one profiled service, out.
+export COMPOSE_PROFILES=
+export COMPOSE_ENV_FILES="$VERIFY_ROOT/verify.env"
+cat > "$COMPOSE_ENV_FILES" <<'EOF'
+# Written by scripts/verify_container.sh for one verification run. The script
+# re-executes itself under env -i, which is what keeps the caller's settings
+# out of compose; this file states the external inputs as disabled.
+SENSE_FEEDS=[]
+ELEVENLABS_API_KEY=
+ENABLE_SPEECH=
+STAGE_SUMMARY_API_KEY=
+STAGE_SUMMARY_BASE_URL=
+STREAM_BASE_URL=
+STREAM_API_KEY=
+TUNNEL_TOKEN=
+STAGE_CONSOLE_TOKEN=
+EOF
+
+# The stack runs VERIFY_HOSTS hosts: the base file plus the override for that
+# count, generated in memory into the scratch root. build_compose's build()
+# and main() would write the repository's own override instead.
+"$PY" -c 'import sys; sys.path.insert(0, "scripts"); import build_compose; sys.stdout.write(build_compose.build_text(int(sys.argv[1])))' \
+  "$VERIFY_HOSTS" > "$VERIFY_ROOT/override.yml"
+export COMPOSE_FILE="docker-compose.yml:$VERIFY_ROOT/override.yml"
 
 # Host ports for this run's stage and viewer, so verification can run
 # beside a live stack that already holds 8090/8091/8092.
 export STAGE_STREAM_PORT="${VERIFY_STAGE_STREAM_PORT:-8191}"
 export STAGE_CONSOLE_PORT="${VERIFY_STAGE_CONSOLE_PORT:-8192}"
 export VIEWER_HOST_PORT="${VERIFY_VIEWER_PORT:-8190}"
+# Each further host takes three ports from 8193 up, clear of every default
+# host port (8090 to 8162).
+further_hosts=""
+n=2
+while [ "$n" -le "$VERIFY_HOSTS" ]; do
+  port=$((8193 + 3 * (n - 2)))
+  export "HOST${n}_VIEWER_HOST_PORT=$port"
+  export "HOST${n}_STAGE_STREAM_PORT=$((port + 1))"
+  export "HOST${n}_STAGE_CONSOLE_PORT=$((port + 2))"
+  further_hosts="$further_hosts $n"
+  n=$((n + 1))
+done
 
-cleanup() {
-  # The stub container must be detached before the network it sits on can be
-  # torn down, so remove it ahead of "compose down".
-  docker rm -f "$STUB_CONTAINER" >/dev/null 2>&1 || true
-  docker compose down --remove-orphans >/dev/null 2>&1 || true
-  docker volume rm \
-    "${COMPOSE_PROJECT_NAME}_state" \
-    "${COMPOSE_PROJECT_NAME}_diode" \
-    "${COMPOSE_PROJECT_NAME}_transcripts" \
-    "${COMPOSE_PROJECT_NAME}_telemetry" \
-    "${COMPOSE_PROJECT_NAME}_llm_sock" \
-    "${COMPOSE_PROJECT_NAME}_llm_console" \
-    "${COMPOSE_PROJECT_NAME}_pump" \
-    "${COMPOSE_PROJECT_NAME}_video" >/dev/null 2>&1 || true
-  rm -rf "$VERIFY_BUILD_DIR"
-}
-trap cleanup EXIT
+if [ "$mode" = --config-only ]; then
+  docker compose config
+  exit 0
+fi
 
 echo "==> offline vendor assets"
 VENDOR_ROOT="$(pwd)/volumes/vendor"
 vendor_ready=1
-[ -d "$VENDOR_ROOT/registry" ] || vendor_ready=0
-find "$VENDOR_ROOT/registry" -maxdepth 1 -type f -name '*.crate' -print -quit 2>/dev/null \
-  | grep -q . || vendor_ready=0
-[ -s "$VENDOR_ROOT/lisp/bundle.lisp" ] || vendor_ready=0
+vendor_missing=""
+if [ ! -d "$VENDOR_ROOT/registry" ]; then
+  vendor_ready=0
+  vendor_missing="$VENDOR_ROOT/registry"
+fi
+if ! find "$VENDOR_ROOT/registry" -maxdepth 1 -type f -name '*.crate' -print -quit 2>/dev/null \
+  | grep -q .; then
+  vendor_ready=0
+  vendor_missing="${vendor_missing:-$VENDOR_ROOT/registry/*.crate}"
+fi
+if [ ! -s "$VENDOR_ROOT/lisp/bundle.lisp" ]; then
+  vendor_ready=0
+  vendor_missing="${vendor_missing:-$VENDOR_ROOT/lisp/bundle.lisp}"
+fi
 for model_file in model.safetensors tokenizer.json config.json; do
-  [ -s "$VENDOR_ROOT/models/potion-base-8m/$model_file" ] || vendor_ready=0
+  if [ ! -s "$VENDOR_ROOT/models/potion-base-8m/$model_file" ]; then
+    vendor_ready=0
+    vendor_missing="${vendor_missing:-$VENDOR_ROOT/models/potion-base-8m/$model_file}"
+  fi
 done
 if [ "$vendor_ready" -ne 1 ]; then
+  # A symlinked volumes/vendor points at a live checkout; build_vendor.sh would
+  # write through it, so the assets must be completed there instead.
+  if [ -L "$VENDOR_ROOT" ]; then
+    echo "FAIL: $VENDOR_ROOT is a symlink and the vendor assets are incomplete; missing: $vendor_missing" >&2
+    exit 1
+  fi
   sh scripts/build_vendor.sh
 fi
 
-echo "==> sense volume host directory"
-sh scripts/create_sense_volume.sh >/dev/null
-
-echo "==> build garden export"
-.venv/bin/python scripts/build_garden.py >/dev/null 2>&1 || python3 scripts/build_garden.py >/dev/null
-
-echo "==> host count for the image build"
-# Both builds below write "aurora-harness", the same tag the operator's own
-# stack runs from, and the image's per-host mountpoints (/llm/sockN,
-# /llm/consoleN, /telemetryN) exist only for the hosts its AURORA_HOSTS build
-# argument names. Letting that argument default would retag a multi-host
-# operator's image with host 1's mountpoints alone; a named volume created
-# against a missing mountpoint is root-owned, and this container drops every
-# capability, so that host's telemetry mirror would then fail silently for the
-# life of the volume. Read the count out of the environment file the way the
-# override generator reads it, and pass it to every build site. Verification
-# still RUNS a single-host stack (COMPOSE_FILE above): the further mountpoints
-# are built and unused here, never absent.
-image_host_count() {
-  "$1" -c 'import sys; sys.path.insert(0, "scripts"); import build_compose; print(build_compose.host_count())'
-}
-AURORA_HOSTS_ARG=$(image_host_count .venv/bin/python 2>/dev/null || image_host_count python3)
-[ -n "$AURORA_HOSTS_ARG" ] || { echo "FAIL: could not read the host count"; exit 1; }
-echo "    AURORA_HOSTS=$AURORA_HOSTS_ARG"
+echo "==> console seed and garden export, from tracked inputs only"
+# The harness image copies both, so they come before the first build. Neither
+# reads .env or probes ./volumes: the seed reads .env.example, and the garden
+# is given the /build capacity (the manifest's default) and the host count.
+"$PY" scripts/build_console_seed.py --source .env.example >/dev/null
+build_gib=$("$PY" -c 'import sys; sys.path.insert(0, "scripts"); import volume_images; print(volume_images.parse_size(volume_images.kind("build").default_size) // 2**30)')
+"$PY" scripts/build_garden.py --build-gib "$build_gib" --hosts "$VERIFY_HOSTS" >/dev/null
 
 echo "==> build"
+# Both builds write "aurora-harness", and the image's per-host mountpoints
+# (/llm/sockN, /llm/consoleN, /telemetryN) exist only for the hosts its
+# AURORA_HOSTS build argument names. The count is VERIFY_HOSTS, the count this
+# run's override and scratch layout are generated for, and every build site
+# passes it, so the image has a mountpoint for every host the stack below runs.
 # Only the harness Dockerfile declares the argument, so the other services
 # report it unconsumed; that warning is noise rather than failure. It must stay
 # on the whole-project build: narrowing it to a service list would leave the
 # remaining services unbuilt, and a second arg-free build would retag the
 # harness at the default count again.
-docker build -q --build-arg AURORA_HOSTS="$AURORA_HOSTS_ARG" -t aurora-harness . >/dev/null
-docker compose build --build-arg AURORA_HOSTS="$AURORA_HOSTS_ARG" >/dev/null
+docker build -q --build-arg AURORA_HOSTS="$VERIFY_HOSTS" -t aurora-harness . >/dev/null
+docker compose build --build-arg AURORA_HOSTS="$VERIFY_HOSTS" >/dev/null
+
+echo "==> scratch volume layout"
+# One empty data/ directory for each image the manifest names at this host
+# count, and the sense directory, which compose binds itself. They are created
+# here, by the invoking user, with mode 0755, and one container gives each to
+# the service uid. Nothing is recursive.
+names=$("$PY" scripts/volume_images.py names --hosts "$VERIFY_HOSTS")
+[ -n "$names" ] || { echo "FAIL: the volume manifest named no images"; exit 1; }
+mkdir -m 0755 "$AURORA_VOLUMES_DIR"
+scratch_dirs=""
+for name in $names; do
+  case "$name" in
+    *[!a-z0-9_]*) echo "FAIL: unexpected image name $name"; exit 1 ;;
+  esac
+  mkdir -m 0755 "$AURORA_VOLUMES_DIR/$name" "$AURORA_VOLUMES_DIR/$name/data"
+  scratch_dirs="$scratch_dirs /scratch/volumes/$name/data"
+done
+mkdir -m 0755 "$AURORA_VOLUMES_DIR/sense"
+scratch_owned=1
+docker run --rm --network none --user 0 -v "$VERIFY_ROOT:/scratch" \
+  --entrypoint chown aurora-harness -h 65532:65532 $scratch_dirs /scratch/volumes/sense
+
+# The agent's bounded mount roots at this host count, from the manifest, and
+# the ones among them it can write.
+agent_targets() {
+  "$PY" -c '
+import sys
+sys.path.insert(0, "scripts")
+import volume_images
+count, writable_only = int(sys.argv[1]), sys.argv[2] == "writable"
+print(" ".join(
+    target
+    for n in range(1, count + 1)
+    for _, target, read_only in volume_images.mounts_for("agent", n, count)
+    if not (writable_only and read_only)
+))' "$VERIFY_HOSTS" "$1"
+}
+agent_roots=$(agent_targets all)
+agent_writable=$(agent_targets writable)
+work_trees="/work"
+further_recorders=""
+further_stages=""
+expected_services="recorder agent diode sense video viewer stage stage_console"
+for n in $further_hosts; do
+  work_trees="$work_trees /work$n"
+  further_recorders="$further_recorders recorder_$n"
+  further_stages="$further_stages stage_$n"
+  expected_services="$expected_services recorder_$n viewer_$n stage_$n stage_console_$n"
+done
 
 echo "==> create (network + containers, nothing started yet)"
+stack_created=1
 docker compose create >/dev/null
 
 echo "==> start stub upstream on the recorder's egress network"
 egress_net=$(docker inspect "$(docker compose ps -a -q recorder)" \
   --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}')
 [ -n "$egress_net" ] || { echo "FAIL: could not determine the recorder's network"; exit 1; }
+stub_started=1
 docker run -d --name "$STUB_CONTAINER" \
   --network "$egress_net" --network-alias verify-stub \
+  --log-driver json-file --log-opt max-size=10m --log-opt max-file=5 \
   -e "VERIFY_STUB_PORT=${VERIFY_STUB_PORT}" \
   -v "$(pwd)/scripts/verify_stub_llm.py:/verify_stub_llm.py:ro" \
   --entrypoint python3 aurora-harness /verify_stub_llm.py >/dev/null
@@ -135,6 +325,58 @@ done
 echo "==> up"
 docker compose start >/dev/null
 sleep 6
+
+echo "==> every expected service runs, cloudflared is not started, each as 65532:65532"
+running=$(docker compose ps --services --status running | sed '/^$/d' | sort)
+expected=$(printf '%s\n' $expected_services | sort)
+if [ "$running" != "$expected" ]; then
+  echo "FAIL: the running services are not the expected ones:"
+  printf '%s\n' "$running"
+  exit 1
+fi
+for svc in $expected_services; do
+  uid=$(docker compose exec -T "$svc" id -u | tr -d '\r')
+  gid=$(docker compose exec -T "$svc" id -g | tr -d '\r')
+  [ "$uid:$gid" = 65532:65532 ] || { echo "FAIL: $svc runs as $uid:$gid"; exit 1; }
+done
+
+echo "==> the agent's working trees and bounded mount roots are owned by 65532:65532"
+for path in $work_trees $agent_roots; do
+  owner=$(docker compose exec -T agent stat -c %u:%g "$path" | tr -d '\r')
+  [ "$owner" = 65532:65532 ] || { echo "FAIL: $path is owned by $owner in the agent"; exit 1; }
+done
+
+echo "==> each service writes the mounts it owns"
+# Each probe file is removed with rm -f: the watchdog prunes /telemetry and
+# wipes /build on its own schedule, and either may remove a probe first.
+for path in $work_trees $agent_writable; do
+  if ! docker compose exec -T agent sh -c 'echo x > "$1/.verify-probe" && rm -f "$1/.verify-probe"' sh "$path"; then
+    echo "FAIL: the agent cannot write $path"; exit 1
+  fi
+done
+for svc in stage $further_stages; do
+  if ! docker compose exec -T "$svc" sh -c 'echo x > /stage-state/.verify-probe && rm -f /stage-state/.verify-probe'; then
+    echo "FAIL: $svc cannot write /stage-state"; exit 1
+  fi
+done
+if ! docker compose exec -T sense sh -c 'echo x > /sense/.verify-probe && rm -f /sense/.verify-probe'; then
+  echo "FAIL: sense cannot write /sense"; exit 1
+fi
+for svc in recorder $further_recorders; do
+  if ! docker compose exec -T "$svc" sh -c 'echo x > /transcripts/.verify-probe && rm -f /transcripts/.verify-probe'; then
+    echo "FAIL: $svc cannot write /transcripts"; exit 1
+  fi
+done
+
+echo "==> the entrypoint warns that the scratch mounts share the host filesystem"
+# The scratch root is plain directories rather than mounted images, so the
+# size boundary is absent here and the warning is the expected result.
+agent_log=$(docker compose logs --no-color agent 2>&1)
+for root in /state /build; do
+  if ! printf '%s\n' "$agent_log" | grep -qF "warning: $root shares a filesystem with the host"; then
+    echo "FAIL: the entrypoint did not warn for $root"; exit 1
+  fi
+done
 
 echo "==> agent runs as non-root"
 docker compose exec -T agent whoami | grep -qx appuser
@@ -168,10 +410,22 @@ docker compose exec -T agent sh -c '
   command -v pforth swipl nasm mlr datamash jq sqlite3 rg >/dev/null
 '
 
-echo "==> agent new runtime packages import; loomweave and filigree respond"
+echo "==> agent runtime packages import; ripgrep and filigree respond"
 docker compose exec -T agent python -c "import filigree, z3, hy, tenacity, jplephem, model2vec, duckdb, skyfield, scipy, netCDF4"
-docker compose exec -T agent loomweave --version >/dev/null
+docker compose exec -T agent rg --version >/dev/null
 docker compose exec -T agent filigree --version >/dev/null
+
+echo "==> loomweave is absent from the agent image"
+docker compose exec -T agent python -c '
+import importlib.metadata
+assert not any(
+    dist.metadata["Name"].lower().replace("_", "-").startswith("loomweave")
+    for dist in importlib.metadata.distributions()
+)
+'
+if docker compose exec -T agent sh -c 'command -v loomweave' >/dev/null 2>&1; then
+  echo "FAIL: loomweave is installed in the agent image"; exit 1
+fi
 
 echo "==> /vendor and /corpus are read-only; the registry is present"
 docker compose exec -T agent test -d /vendor/registry
@@ -190,6 +444,14 @@ if docker compose exec -T agent sh -c 'echo x > /vendor/_probe' 2>/dev/null; the
 fi
 if docker compose exec -T agent sh -c 'echo x > /corpus/_probe' 2>/dev/null; then
   echo "FAIL: /corpus is writable"; exit 1
+fi
+
+echo "==> every file under /books is readable by the agent"
+unreadable=$(docker compose exec -T agent find /books ! -readable)
+if [ -n "$unreadable" ]; then
+  echo "FAIL: the agent cannot read:"
+  printf '%s\n' "$unreadable"
+  exit 1
 fi
 
 echo "==> /sense is present in the agent and read-only"
@@ -355,6 +617,18 @@ print(r.status_code)
 "
 docker compose exec -T recorder sh -c 'grep -q ping /transcripts/agent_life_transcript.jsonl'
 
+echo "==> a completion over each further host's socket is recorded by that host's recorder"
+for n in $further_hosts; do
+  docker compose exec -T agent python -c "
+import httpx
+t = httpx.HTTPTransport(uds='/llm/sock$n/core.sock')
+with httpx.Client(transport=t, base_url='http://localhost') as c:
+    r = c.post('/api/v1/chat/completions', json={'model':'m','messages':[{'role':'user','content':'host${n}ping'}]}, timeout=20)
+print(r.status_code)
+"
+  docker compose exec -T "recorder_$n" sh -c "grep -q host${n}ping /transcripts/agent_life_transcript.jsonl"
+done
+
 echo "==> agent declares a stream in the llm console; the recorder binds it"
 docker compose exec -T agent sh -c 'printf "{\"enable_streams\":true,\"streams\":{\"aux\":{\"budget\":1,\"model\":\"stream-model\"}}}" > /llm/console/console.json'
 i=0
@@ -455,24 +729,36 @@ assert names and names[0] == 'core', names
 # tier ladder, which would corrupt these very checks.
 RECOVERY_WAIT=90
 
-echo "==> tier-1 recovery: corrupt agent.py, watchdog restores from baseline"
-docker compose exec -T agent sh -c 'printf "def (:\n" > /work/agent.py'
+echo "==> baseline and rescue bootstrap together; experimental is absent"
+docker compose exec -T agent sh -c '
+  test "$(git -C /work rev-parse baseline)" = "$(git -C /work rev-parse rescue)" &&
+  ! git -C /work show-ref --verify --quiet refs/tags/experimental &&
+  test ! -e /work/agent_stock.py
+'
+
+echo "==> full baseline recovery restores agent and other tracked code"
+docker compose exec -T agent sh -c '
+  printf "\nAGENT_EDIT_MARKER\n" >> /work/system_prompt.txt
+  printf "def (:\n" > /work/agent.py
+'
 sleep "$RECOVERY_WAIT"
 docker compose exec -T agent python -c "import ast; ast.parse(open('/work/agent.py').read()); print('recovered')" | grep -qx recovered
-
-echo "==> tier-2 recovery: two crashes in window trigger git reset --hard"
-# durable edit to a TRACKED file (system_prompt.txt) simulating the agent reshaping its env
-docker compose exec -T agent sh -c 'printf "\nAGENT_EDIT_MARKER\n" >> /work/system_prompt.txt'
-# first crash -> tier 1 (restores agent.py only; the marker survives)
-docker compose exec -T agent sh -c 'printf "def (:\n" > /work/agent.py'
-sleep "$RECOVERY_WAIT"
-# second crash within the window -> tier 2 (git reset --hard baseline reverts ALL tracked files)
-docker compose exec -T agent sh -c 'printf "def (:\n" > /work/agent.py'
-sleep "$RECOVERY_WAIT"
 if docker compose exec -T agent grep -q AGENT_EDIT_MARKER /work/system_prompt.txt 2>/dev/null; then
-  echo "FAIL: tier-2 git reset did not revert tracked system_prompt.txt (git recovery broken)"; exit 1
+  echo "FAIL: full baseline recovery did not revert tracked system_prompt.txt"; exit 1
 fi
-docker compose exec -T agent python -c "import ast; ast.parse(open('/work/agent.py').read()); print('tier2-recovered')" | grep -qx tier2-recovered
+
+echo "==> failed baseline same/fresh falls through to rescue"
+docker compose exec -T agent sh -c '
+  cd /work
+  printf "def (:\n" > agent.py
+  git add agent.py
+  git -c commit.gpgsign=false commit -qm "broken verification checkpoint"
+  git tag -f baseline >/dev/null
+'
+sleep "$RECOVERY_WAIT"
+sleep "$RECOVERY_WAIT"
+docker compose exec -T agent python -c "import json; s=json.load(open('/work/.git/aurora-recovery.json')); assert s['selected']['ref']=='refs/tags/rescue'; print('rescue-selected')" | grep -qx rescue-selected
+docker compose exec -T agent python -c "import ast; ast.parse(open('/work/agent.py').read()); print('rescue-recovered')" | grep -qx rescue-recovered
 
 echo "==> state survives tracked-code recovery"
 docker compose exec -T agent sh -c 'grep -qx durable-marker /state/durable-marker'
@@ -641,6 +927,33 @@ PY
   fi
 else
   echo "    skipped: no declared stream socket is bound"
+fi
+
+echo "==> an empty volumes root refuses to start the agent"
+# A second project on a root holding no data/ directories, as a host looks
+# when its images are not mounted: the agent must not start, so nothing is
+# written to the host disk in their place. Compose may refuse at create or at
+# start; either passes, and the line printed below records which.
+mkdir -m 0755 "$VERIFY_ROOT/closed"
+if closed_out=$(closed_compose up -d --no-deps agent 2>&1); then
+  echo "FAIL: the agent started on an empty volumes root"; exit 1
+fi
+case "$closed_out" in
+  *"$VERIFY_ROOT/closed/"*) ;;
+  *)
+    echo "FAIL: the refusal names no path under the empty root:"
+    printf '%s\n' "$closed_out"
+    exit 1
+    ;;
+esac
+closed_label="label=com.docker.compose.project=${AURORA_VERIFY_PROJECT}_closed"
+if [ -n "$(docker ps -q --filter "$closed_label" --filter status=running)" ]; then
+  echo "FAIL: an agent container is running on the empty root"; exit 1
+fi
+if [ -n "$(docker ps -a -q --filter "$closed_label")" ]; then
+  echo "    refused at start: the container was created and did not run"
+else
+  echo "    refused at create: no container was created"
 fi
 
 echo "ALL CONTAINER CHECKS PASSED"

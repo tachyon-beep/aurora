@@ -22,6 +22,10 @@ DIAG_PAGE_HTML = r"""<!doctype html>
   #rail { border-right: 1px solid #303941; display: flex; flex-direction: column; }
   .rail-section { display: flex; flex-direction: column; min-height: 0; }
   #rail-lives { flex: 3; border-bottom: 1px solid #303941; }
+  #rail-volumes { flex: 0 0 auto; border-bottom: 1px solid #303941; }
+  #rail-volumes .rail-list { flex: none; overflow-y: visible; }
+  .vol .warn { color: #e3b341; }
+  .vol .gone { color: #ff7b72; }
   #rail-lanes { flex: 2; }
   .rail-head { padding: 6px 12px; color: #79848c; letter-spacing: 0.08em; }
   .rail-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 8px; }
@@ -103,6 +107,10 @@ DIAG_PAGE_HTML = r"""<!doctype html>
     <div class="rail-section" id="rail-lives">
       <div class="rail-head">INCARNATIONS</div>
       <div class="rail-list" id="lives"></div>
+    </div>
+    <div class="rail-section" id="rail-volumes">
+      <div class="rail-head">VOLUMES</div>
+      <div class="rail-list" id="volumes"></div>
     </div>
     <div class="rail-section" id="rail-lanes">
       <div class="rail-head">STREAMS</div>
@@ -467,6 +475,50 @@ function renderLaneSummary(lane) {
     box.appendChild(span);
   });
 }
+function volumeRow(vol) {
+  var row = document.createElement("div");
+  row.className = "row vol";
+  var title = document.createElement("div");
+  title.className = "title";
+  var name = document.createElement("span");
+  name.textContent = vol.name;
+  var state = document.createElement("span");
+  if (vol.status === "unavailable") {
+    state.className = "gone";
+    state.textContent = "unavailable";
+  } else {
+    state.className = vol.status === "warn" ? "warn" : "";
+    state.textContent = vol.percent + "% full";
+  }
+  title.append(name, state);
+  row.appendChild(title);
+  if (vol.status !== "unavailable") {
+    var meta = document.createElement("div");
+    meta.className = "meta";
+    meta.textContent = fmtBytes(vol.used_bytes) + " of " + fmtBytes(vol.capacity_bytes);
+    row.appendChild(meta);
+  }
+  if (vol.shared_with && vol.shared_with.length) {
+    var note = document.createElement("div");
+    note.className = "note warn";
+    note.textContent = "not separately bounded: shares a filesystem with "
+      + vol.shared_with.join(", ");
+    row.appendChild(note);
+  }
+  return row;
+}
+function fmtBytes(n) {
+  var units = ["B", "KiB", "MiB", "GiB", "TiB"], i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i += 1; }
+  return (i ? n.toFixed(1) : String(n)) + " " + units[i];
+}
+function loadVolumes() {
+  return api("/api/diag/volumes").then(function (d) {
+    var box = document.getElementById("volumes");
+    box.textContent = "";
+    d.volumes.forEach(function (vol) { box.appendChild(volumeRow(vol)); });
+  }).catch(fail);
+}
 function loadLanes() {
   return api("/api/diag/streams").then(function (d) {
     if (selLane === null && d.streams.length) {
@@ -603,7 +655,9 @@ function tick() {
 }
 loadLives();
 loadLanes();
+loadVolumes();
 setInterval(tick, 5000);
+setInterval(loadVolumes, 60000);
 </script>
 </body>
 </html>

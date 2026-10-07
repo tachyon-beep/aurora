@@ -41,8 +41,8 @@ NOTES = {
 LISTING = "\n".join(
     [
         "[file] agent.py",
-        "[file] agent_stock.py",
         "[file] chassis.py",
+        "[file] command_runtime.py",
         "[file] system_prompt.txt",
         "[dir] tombstones",
         "[file] user_prompt.txt",
@@ -69,7 +69,7 @@ TOOL_SPECS = {
     "validate": ("Check that a Python file is syntactically valid.", {"path": "string"}),
     "migrate": ("Migrate the session by reloading the process with the newly written code.", {}),
     "done": ("Signal that your work in this incarnation is complete.", {"message": "string"}),
-    "reset": ("Reset the agent codebase to the stock baseline (agent_stock.py).", {}),
+    "reset": ("Request a full checkpoint reset with this conversation preserved.", {}),
     "list_dir": ("List the contents of a directory.", {"path": "string"}),
     "compact": (
         "Measure how much of the send window the conversation occupies.",

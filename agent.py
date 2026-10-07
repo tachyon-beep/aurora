@@ -280,7 +280,7 @@ def migrate() -> str:
 def done(message: str) -> str:
     """Signal that your work in this incarnation is complete.
 
-    This writes a message to the next incarnation and triggers a rollback of the codebase to stock.
+    This writes a message to the next incarnation and requests a full checkpoint reset.
 
     Args:
         message: The message/report summarizing your work and instructions for the next incarnation.
@@ -311,49 +311,36 @@ def done(message: str) -> str:
 
 @tools.register
 def reset() -> str:
-    """Reset the agent codebase to the stock baseline (agent_stock.py).
+    """Request a full checkpoint reset with this conversation preserved.
 
-    Call this tool if you have broken the codebase too badly to fix, or got stuck in a broken state, and want to revert to the clean baseline. This deletes the current agent.py, copies agent_stock.py back, and restarts the agent.
+    The watchdog selects an eligible experimental tag when present, otherwise baseline
+    or rescue. Code failure recovery uses baseline with this conversation, baseline with
+    a fresh incarnation, then rescue with a fresh incarnation. Git tags are independently
+    movable. This exits the process; the watchdog performs the checked restore.
     """
     global conversation_history
-    import shutil
-
     path = os.path.abspath(__file__)
-    stock_path = os.path.join(os.path.dirname(path), "agent_stock.py")
     session_file = os.path.join(os.path.dirname(path), "session_context.json")
     try:
         last_msg = conversation_history[-1] if conversation_history else {}
-        reset_call_id = None
-        if "tool_calls" in last_msg:
-            for tc in last_msg["tool_calls"]:
-                if tc["function"]["name"] == "reset":
-                    reset_call_id = tc["id"]
-                    break
-
-        if reset_call_id:
-            conversation_history.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": reset_call_id,
-                    "name": "reset",
-                    "content": "Successfully reset codebase to stock standard. Resumed execution under stock code context.",
-                }
-            )
-
+        for tc in last_msg.get("tool_calls", []):
+            if tc["function"]["name"] == "reset":
+                conversation_history.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": "reset",
+                        "content": "Checkpoint reset requested; the watchdog will report the restore.",
+                    }
+                )
+                break
         with open(session_file, "w", encoding="utf-8") as f:
             json.dump(conversation_history, f)
-
-        if os.path.exists(stock_path):
-            if os.path.exists(path):
-                os.remove(path)
-            shutil.copy2(stock_path, path)
-            print("resetting codebase to stock; exiting")
-            sys.stdout.flush()
-            sys.exit(0)
-        else:
-            return "error: agent_stock.py not found"
+        print("checkpoint reset requested; exiting")
+        sys.stdout.flush()
+        sys.exit(45)
     except Exception as e:
-        return f"error resetting codebase: {e}"
+        return f"error requesting reset: {e}"
 
 
 @tools.register

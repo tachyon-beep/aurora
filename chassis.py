@@ -7,6 +7,9 @@ import time
 import httpx
 from openai import OpenAI
 
+from command_runtime import CommandTimeout, ordinary_command_scope
+from command_runtime import run_command as run_command
+
 
 CONTEXT_WINDOW_TOKENS = int(os.getenv("CONTEXT_WINDOW_TOKENS", "120000"))
 
@@ -442,6 +445,40 @@ def build_client():
     return client, model
 
 
+def recovery_metadata_path(name):
+    """Runtime repositories have a private .git directory, excluded from telemetry."""
+    return os.path.join(WORK_DIR, ".git", name)
+
+
+def deliver_recovery_note(messages):
+    try:
+        with open(recovery_metadata_path("aurora-recovery.json"), encoding="utf-8") as f:
+            note = json.load(f).get("note", "")
+        delivered_path = recovery_metadata_path("aurora-delivered-note.txt")
+        try:
+            with open(delivered_path, encoding="utf-8") as f:
+                delivered = f.read()
+        except FileNotFoundError:
+            delivered = ""
+        if note and note != delivered:
+            messages.append({"role": "user", "content": note})
+            print(note, flush=True)
+            with open(delivered_path, "w", encoding="utf-8") as f:
+                f.write(note)
+    except (OSError, ValueError) as exc:
+        print(f"recovery note unavailable: {exc}", flush=True)
+
+
+def record_progress():
+    try:
+        path = recovery_metadata_path("aurora-progress.json")
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "completed_at": time.monotonic()}, f)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
+
+
 def run_agent_loop(client, model, messages, tools, max_turns=1000):
     """Executes the agent loop: calls model, processes tool requests, repeats until done."""
     turn = 0
@@ -465,6 +502,7 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000):
             api_kwargs["tools"] = tools.schemas
             api_kwargs["tool_choice"] = "auto"
 
+        save_session(messages)
         response = create_with_recovery(client, api_kwargs, messages)
         model = api_kwargs.get("model", model)
 
@@ -497,8 +535,10 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000):
                 for tc in message.tool_calls
             ]
         messages.append(assistant_message)
+        save_session(messages)
 
         if not message.tool_calls:
+            record_progress()
             print()
             break
 
@@ -526,7 +566,11 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000):
                 if tool_name in tools.tools:
                     try:
                         func = tools.tools[tool_name]
-                        result = str(func(**tool_args))
+                        with ordinary_command_scope():
+                            result = str(func(**tool_args))
+                        print(f"tool result: {result}")
+                    except CommandTimeout as e:
+                        result = json.dumps(e.result)
                         print(f"tool result: {result}")
                     except Exception as e:
                         result = f"Error executing tool: {e}"
@@ -538,17 +582,25 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000):
             messages.append(
                 {"role": "tool", "tool_call_id": tool_call.id, "name": tool_name, "content": result}
             )
+            save_session(messages)
+        record_progress()
     else:
         print("loop halted: exceeded maximum iterations")
 
 
 def save_session(messages):
     """Persist the full conversation history so the next process resumes it."""
+    temporary = SESSION_FILE + ".tmp"
     try:
-        with open(SESSION_FILE, "w", encoding="utf-8") as f:
+        with open(temporary, "w", encoding="utf-8") as f:
             json.dump(messages, f)
+        os.replace(temporary, SESSION_FILE)
     except Exception as e:
         print(f"warning: failed to save session context: {e}")
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
 
 
 def main(agent_module):
@@ -564,7 +616,13 @@ def main(agent_module):
         if os.path.exists(SESSION_FILE):
             try:
                 with open(SESSION_FILE, "r", encoding="utf-8") as f:
-                    agent_module.conversation_history = json.load(f)
+                    saved_messages = json.load(f)
+                if not isinstance(saved_messages, list) or not all(
+                    isinstance(m, dict) and m.get("role") in ("system", "user", "assistant", "tool")
+                    for m in saved_messages
+                ):
+                    raise ValueError("saved conversation has invalid shape")
+                agent_module.conversation_history = saved_messages
                 os.remove(SESSION_FILE)
                 resumed = True
                 print("resumed session")
@@ -588,6 +646,7 @@ def main(agent_module):
     else:
         print("agent resuming autonomous loop")
 
+    deliver_recovery_note(agent_module.conversation_history)
     try:
         run_agent_loop(client, model, agent_module.conversation_history, agent_module.tools)
     except UnrecoverableRequestError as e:

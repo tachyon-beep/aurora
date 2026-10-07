@@ -27,6 +27,9 @@ BLIND_TEXT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "blin
 
 POLL_SECONDS = 5
 FETCH_TIMEOUT = 15
+# Hosts that answer correctly but slowly get longer. export.arxiv.org often takes well
+# over a minute (2026-10-05), and at 15 seconds every arxiv command timed out.
+SLOW_HOST_TIMEOUTS = {"export.arxiv.org": 120}
 MAX_RESPONSE_BYTES = 2_000_000
 DEFAULT_FETCH_LIMIT = 1
 FETCH_WINDOW = 3600
@@ -153,12 +156,13 @@ def check_rate_limit(history, now, limit, window):
     return True, history
 
 
-def budget_status(history, now, window, limit=None):
+def budget_status(history, now, window, limit=None, ceiling=None):
     """Use of the network operation budget over the window.
 
     Prunes the history to the window rather than trusting the caller's list, so a
     quiet period lowers the count with no command having run. A limit, when
-    given, is carried so the allowance is readable without spending against it.
+    given, is carried so the allowance is readable without spending against it;
+    a ceiling, when given, is the operator maximum the console value is clamped to.
     """
     recent = [t for t in history if now - t < window]
     oldest = None
@@ -171,6 +175,8 @@ def budget_status(history, now, window, limit=None):
     }
     if limit is not None:
         status["limit"] = limit
+    if ceiling is not None:
+        status["ceiling"] = ceiling
     return status
 
 
@@ -635,7 +641,10 @@ def write_help(variables):
         lines.append(f"  {COMMANDS[name]['help']}")
     lines.append("")
     lines.append("set variables in console.json to change what is available:")
-    lines.append("  fetch_budget: integer, number of network operations allowed per hour")
+    lines.append(
+        "  fetch_budget: integer, number of network operations allowed per hour,"
+        f" at most {diode_limit_max()}"
+    )
     lines.append("  enable_fetchlinks: true, makes the link-listing command available")
     lines.append("  enable_clock: true, makes the time command available")
     lines.append("  enable_feeds: true, makes the feed-fetching command available")
@@ -1006,10 +1015,11 @@ def _fetch(url):
     ok, reason = classify_url(url)
     if not ok:
         return False, f"refused: {reason}"
+    timeout = SLOW_HOST_TIMEOUTS.get(urlparse(url).hostname, FETCH_TIMEOUT)
     try:
         opener = _make_opener()
         req = urllib.request.Request(url, headers={"User-Agent": "aurora-diode/1"})
-        with opener.open(req, timeout=FETCH_TIMEOUT) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             body = resp.read(MAX_RESPONSE_BYTES)
         return True, body.decode("utf-8", errors="replace")
     except Exception as e:
@@ -1659,6 +1669,7 @@ def run_diode():
                         time.time(),
                         FETCH_WINDOW,
                         limit=min(fetch_limit(variables), diode_limit_max()),
+                        ceiling=diode_limit_max(),
                     ),
                     len(load_pending()),
                     console_error,

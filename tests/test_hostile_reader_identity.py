@@ -6,9 +6,10 @@ import pytest
 import diode
 import pump
 import recorder_streams
+import sense
 import video
 
-MODULES = [recorder_streams, diode, pump, video]
+MODULES = [recorder_streams, diode, pump, video, sense]
 SHARED_HELPERS = ["_read_agent_file", "_reject_float"]
 
 

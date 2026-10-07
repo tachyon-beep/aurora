@@ -329,7 +329,7 @@ def test_code_stats_counts_lines_and_memoises(tmp_path, monkeypatch):
     work = tmp_path / "work"
     work.mkdir()
     assert data.code_stats(str(work)) == {"available": False, "added": 0, "removed": 0}
-    (work / "agent_stock.py").write_text("a\nb\nc\n", encoding="utf-8")
+    (work / "baseline_reference.txt").write_text("a\nb\nc\n", encoding="utf-8")
     (work / "agent.py").write_text("a\nB\nc\nd\n", encoding="utf-8")
     assert data.code_stats(str(work)) == {"available": True, "added": 2, "removed": 1}
     assert data.code_stats(str(work)) == {"available": True, "added": 2, "removed": 1}
@@ -344,7 +344,7 @@ def test_code_stats_reads_at_most_the_cap(tmp_path, monkeypatch):
     monkeypatch.setattr(data, "CODE_READ_BYTES", 10)
     work = tmp_path / "work"
     work.mkdir()
-    (work / "agent_stock.py").write_text("x\n" * 5000, encoding="utf-8")
+    (work / "baseline_reference.txt").write_text("x\n" * 5000, encoding="utf-8")
     (work / "agent.py").write_text("y\n" * 5000, encoding="utf-8")
     stats = data.code_stats(str(work))
     assert stats["available"] is True

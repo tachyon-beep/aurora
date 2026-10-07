@@ -145,7 +145,7 @@ def test_a_change_back_to_the_seed_is_marked_restored(tmp_path):
     the observed change is recorded but marked restored so the page names the
     outcome rather than attributing an edit to the agent."""
     work = _work_dir(tmp_path, source="a\nb\nc\nEXTRA\n")
-    (work / "agent_stock.py").write_text("a\nb\nc\n", encoding="utf-8")
+    (work / "baseline_reference.txt").write_text("a\nb\nc\n", encoding="utf-8")
     assert codewatch.latest_edit(str(work)) is None
 
     _rewrite(work, "a\nb\nc\n", stamp=2)

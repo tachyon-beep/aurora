@@ -1285,6 +1285,14 @@ def test_host_without_a_revision_answers_empty(tmp_path):
 # Host status and the background threads.
 
 
+def test_host_status_reports_a_changed_world():
+    world = {"reason": "world_changed", "detail": "move /state/host-1 aside"}
+    clean = {"tombstones": None, "archives": None, "live": None}
+    result = {"error": world, "errors": clean, "world_changed": True}
+    assert host_status(result) == {"status": "world_changed", "detail": "move /state/host-1 aside"}
+    assert host_status({**result, "world_changed": False, "error": None})["status"] == "ok"
+
+
 def test_host_status_maps_step_errors():
     ok = {"error": None, "errors": {"tombstones": None, "archives": None, "live": None}}
     assert host_status(ok) == {"status": "ok", "detail": None}
@@ -1510,10 +1518,22 @@ def test_a_summary_being_written_does_not_delay_indexing(tmp_path):
             thread.join(timeout=10)
 
 
+def test_removed_copy_of_a_listed_archive_reads_as_before(tmp_path):
+    host = Host(tmp_path)
+    host.index()
+    with serving({1: host.runtime()}) as server:
+        before = get(server, query("/api/field", host=1, key=host.key(4), field="raw"))
+        host.indexer.cache_path(ARCHIVE_NAME).unlink()
+        after = get(server, query("/api/field", host=1, key=host.key(4), field="raw"))
+    assert after == before
+    assert host.indexer.cache_path(ARCHIVE_NAME).exists()
+
+
 def test_record_gone_from_its_segment_reads_unavailable(tmp_path):
     host = Host(tmp_path)
     host.index()
     host.indexer.cache_path(ARCHIVE_NAME).unlink()
+    (host.fixture.transcripts / ARCHIVE_NAME).unlink()
     with serving({1: host.runtime()}) as server:
         for field in ("raw", "request"):
             refused = get(server, query("/api/field", host=1, key=host.key(4), field=field), 404)

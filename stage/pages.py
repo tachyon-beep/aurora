@@ -141,7 +141,7 @@ document.getElementById("up").onclick = () => {
 };
 document.getElementById("diff").onclick = () => {
   api("/api/diff").then(d => {
-    document.getElementById("viewbar").textContent = "agent.py vs agent_stock.py";
+    document.getElementById("viewbar").textContent = "agent.py vs baseline tag";
     document.getElementById("content").textContent = d.diff || "(no differences)";
   }).catch(err => { document.getElementById("content").textContent = String(err); });
 };
@@ -1396,7 +1396,7 @@ function renderColdStart() {
         (before === 1 ? " that came before it." : " that came before it.")
       : "";
     setText($("cold-body"), when +
-      " The harness is seeding a new one from agent_stock.py — the clean copy it is not allowed to edit." +
+      " The harness is starting a new incarnation from an eligible checkpoint." +
       tail);
   } else {
     setText($("cold-head"), "INCARNATION " + (st.incarnation || 1) + " HAS NOT SPOKEN YET.");

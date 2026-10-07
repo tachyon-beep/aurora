@@ -2008,7 +2008,7 @@ def test_back_and_pin_links_keep_a_fields_loaded_pages(tmp_path):
             read = json.loads(
                 driven.run(
                     """
-                    const insp = document.getElementById("insp");
+                    const insp = await until(() => document.getElementById("insp"));
                     const more = () => [...insp.querySelectorAll("button")]
                       .find((b) => b.textContent.startsWith("Load more") && !b.hidden);
                     for (let i = 0; i < 2; i += 1) {

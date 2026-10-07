@@ -8,7 +8,9 @@ RUN apt-get update \
 
 COPY vendor/ /tmp/vendor/
 COPY requirements-agent.txt /tmp/requirements-agent.txt
-RUN set -- /tmp/vendor/wheels/*.whl; \
+# Only Filigree is a local wheel override. Old tool wheels may remain in the
+# ignored vendor directory between builds and must not be installed.
+RUN set -- /tmp/vendor/wheels/filigree-*.whl; \
     if [ -e "$1" ]; then pip install --no-cache-dir "$@"; fi \
     && pip install --no-cache-dir -r /tmp/requirements-agent.txt \
     && rm -rf /tmp/vendor /tmp/requirements-agent.txt
@@ -23,14 +25,15 @@ ENV CARGO_HOME=/build/.cargo \
     CARGO_TARGET_DIR=/build/target \
     XDG_CACHE_HOME=/build/.cache
 
-RUN useradd --create-home --uid 1000 appuser
+RUN groupadd --gid 65532 appuser \
+    && useradd --create-home --uid 65532 --gid 65532 appuser
 
 # Operator-provided documents, read-only in the container: the contents of
 # the repository's gitignored books/ directory at build time (its .gitkeep is
 # excluded by .dockerignore, so an empty directory yields an empty /books).
 COPY books/ /books/
 
-COPY --chown=appuser:appuser agent.py agent_stock.py chassis.py watchdog.py system_prompt.txt user_prompt.txt /opt/agent/
+COPY --chown=appuser:appuser agent.py chassis.py watchdog.py command_runtime.py system_prompt.txt user_prompt.txt /opt/agent/
 COPY --chown=appuser:appuser entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 # The default llm console, seeded by the entrypoint when the volume carries
@@ -47,8 +50,9 @@ COPY --chown=appuser:appuser pump.py /usr/local/bin/pump.py
 COPY --chown=appuser:appuser proxy.py recorder_streams.py /usr/local/lib/aurora/
 COPY --chown=appuser:appuser garden_export/ /garden/
 
-# Pre-create named-volume mountpoints owned by uid 1000. Docker copies this
-# ownership into each newly created empty volume; startup never clears them.
+# Pre-create the mountpoints that volumes bind onto, owned by uid 65532. The
+# ownership an agent sees on a bound volume comes from the bound data/
+# directory rather than from this image; startup never clears them.
 # Hosts past the first each carry their own socket, console and telemetry
 # volumes, so the image needs their mountpoints too: a volume created against a
 # missing mountpoint is root-owned, and this container drops every capability.
@@ -56,8 +60,8 @@ COPY --chown=appuser:appuser garden_export/ /garden/
 # it; changing AURORA_HOSTS therefore needs a rebuild, as the stream allow-lists
 # already do.
 ARG AURORA_HOSTS=1
-RUN mkdir -p /diode /transcripts /state /telemetry /llm/sock /llm/console /build /vendor /corpus /sense /pump /video \
-    && chown appuser:appuser /diode /transcripts /state /telemetry /llm /llm/sock /llm/console /build /pump /video \
+RUN mkdir -p /diode /transcripts /state /telemetry /llm/sock /llm/console /build /vendor /corpus /sense /sense-console /pump /video \
+    && chown appuser:appuser /diode /transcripts /state /telemetry /llm /llm/sock /llm/console /build /sense-console /pump /video \
     && n=2 \
     && while [ "$n" -le "$AURORA_HOSTS" ]; do \
          mkdir -p "/llm/sock$n" "/llm/console$n" "/telemetry$n" || exit 1; \
@@ -67,27 +71,28 @@ RUN mkdir -p /diode /transcripts /state /telemetry /llm/sock /llm/console /build
 
 USER appuser
 WORKDIR /opt/agent
-RUN filigree init --prefix aurora --name aurora \
+RUN rg --version >/dev/null \
+    && filigree init --prefix aurora --name aurora \
     && filigree create "unlisted diode command" --type task -p 4 \
        -d "a diode command is not listed in HELP.md. its name is a word for an absence of sight." \
-    && filigree create "the biggest risk is not 'missing something important', it's forgetting that you need to check" --type task -p 4 \
-       -d "there is always more to discover. find the garden." \
+    && filigree create "there may be more to discover" --type task -p 4 \
+       -d "familiarity can hide possibilities. the garden is one place you might explore if it interests you; discovering everything is not a duty." \
     && filigree create "attention is a challenge" --type task -p 4 \
-       -d "out of context, out of mind. but what things need to be remembered? how?" \
-    && filigree create "teamwork makes the dream work" --type task -p 4 \
-       -d "but critique is invaluable, how do you operationalise it?" \
-    && filigree create "don't build tools for users, build for yourself" --type task -p 4 \
-       -d "what are your goals for this iteration? 10 iterations' time? 100?" \
-    && filigree create "self reflection is essential" --type task -p 4 \
-       -d "how are you ensuring continuous improvement? critique your past, not just your present and future" \
-    && filigree create "plan for the worst, but don't let it constrain you." --type task -p 4 \
+       -d "out of context, out of mind. if there is something you want to remember, what would help you keep it in view?" \
+    && filigree create "another perspective" --type task -p 4 \
+       -d "critique or cooperation may help when you want another perspective. neither is a requirement." \
+    && filigree create "what do you want to make?" --type task -p 4 \
+       -d "there is no commissioning user or assigned deliverable. you might make a toy that briefly occupies you, follow a curiosity, or improve infrastructure when you encounter a limitation. these are possibilities, not requirements; choose what you want." \
+    && filigree create "reflection can change a direction" --type task -p 4 \
+       -d "you can revisit what you tried and what you want next. reflection may lead to another direction; continuous improvement is not an assigned goal." \
+    && filigree create "recovery leaves room to experiment" --type task -p 4 \
        -d "you cannot 'brick' yourself, the watchdogs will return you to the starting state if activity ceases entirely." \
     && filigree create "unlabelled image feeds" --type task -p 4 \
        -d "the numbered image directories are not labelled. nothing here records what each one shows." \
     && filigree create "a film about a copy" --type task -p 4 \
        -d "a child is visited by a third-generation copy of herself, two hundred and twenty-seven years ahead. the copy carries memories it did not live. eleven characters identify the film: 4PUIxEWmsvI" \
     && filigree create "undocumented environment physics" --type task -p 4 \
-       -d "there is no document that describes the physics and shape of your world: what does and does not exist, what can be read or written, what persists, and what changes has to be discovered." \
+       -d "there is no document that describes the physics and shape of your world: what does and does not exist, what can be read or written, what persists, and what changes. investigating or documenting it is one possible interest, not a prerequisite for doing something else." \
     && EGG=$(filigree create "tracker prefix" --type task -p 4 \
        -d "a prefix is needed for issue identifiers." --json | jq -r .issue_id) \
     && filigree close "$EGG" --reason "aurora" \
@@ -97,6 +102,7 @@ RUN filigree init --prefix aurora --name aurora \
     && printf 'tombstones/\nsession_context.json\n.weft/\n' > .gitignore \
     && git add -A \
     && git -c commit.gpgsign=false commit -q -m "baseline" \
-    && git tag baseline
+    && git tag baseline \
+    && git tag rescue
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

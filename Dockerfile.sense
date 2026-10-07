@@ -5,19 +5,22 @@ FROM python:3.13-slim
 # by an install script.
 COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
 
+# fonts-dejavu-core supplies the monospace font the search feed's id stamp is
+# drawn in; ffmpeg's own dependencies are not relied on for it.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir yt-dlp pillow
 
-RUN useradd --create-home --uid 1000 senseuser
+RUN groupadd --gid 65532 senseuser \
+    && useradd --create-home --uid 65532 --gid 65532 senseuser
 
 COPY --chown=senseuser:senseuser sense.py /opt/sense/
 
 # Pre-create the /sense mountpoint. The bind-mounted host directory supplies
-# runtime ownership; senseuser (uid 1000) matches the host owner so the
-# service can write frames with cap_drop:[ALL] and no-new-privileges.
+# runtime ownership; senseuser (uid 65532) must own it so the service can
+# write frames with cap_drop:[ALL] and no-new-privileges.
 RUN mkdir -p /sense && chown senseuser:senseuser /sense
 
 USER senseuser

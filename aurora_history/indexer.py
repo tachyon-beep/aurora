@@ -16,6 +16,17 @@ and the new one is read.
 
 Each cycle ends by recording a revision whenever the entry bound, the segment inventory
 or the tombstone manifest changed, with the lives and placement computed for it.
+
+An index belongs to one world. When the source holds none of the archives or notes it was
+built from and a live generation it has not seen, for as long as an archive is waited
+for, the source is another world's (the experiment was reset) and the index stops rather
+than joining the two: see Indexer._world.
+
+Archives are kept decompressed so that reading one entry is a seek. The copies are a
+cache bounded by cache_bytes: the least recently read copy of an archive the source
+still lists is removed first and fetched again, checked against its recorded digest,
+when it is next read. A copy whose archive the source no longer lists is never removed,
+since it is the only one left.
 """
 
 import datetime
@@ -23,8 +34,11 @@ import difflib
 import gzip
 import hashlib
 import json
+import os
 import re
 import shutil
+import tempfile
+import threading
 import time
 import zlib
 from collections.abc import Callable
@@ -65,6 +79,12 @@ ARCHIVE_NOT_FOUND = "archive not found; entries retained"
 WAIT_FOR_ARCHIVE_SECONDS = 300
 CORRUPT_TEXT = "archive could not be decompressed"
 CORRUPT_ARCHIVE = (gzip.BadGzipFile, EOFError, zlib.error)
+WORLD_CHANGED = "world_changed"
+WORLD_META = "world_changed"
+DEFAULT_CACHE_BYTES = 2 * 2**30
+CACHE_SUFFIX = ".jsonl"
+TOUCH_SECONDS = 300
+STALE_TEMP_SECONDS = 3600
 _TOMBSTONE_STAMP = re.compile(r"^incarnation-(\d{8}_\d{6}_\d{6})-")
 
 
@@ -192,6 +212,10 @@ def _write(conn):
         yield
 
 
+def _reported(exc: SourceUnavailable) -> dict:
+    return {"reason": exc.reason, "detail": exc.detail[:ERROR_DETAIL_CHARS]}
+
+
 def _copy_state(state: dict) -> dict:
     """A cycle result a caller can keep or change without touching the indexer's own."""
     return {**state, "errors": dict(state["errors"])}
@@ -208,13 +232,22 @@ class Indexer:
         clock: Callable[[], float] = time.time,
         live_chunk_bytes: int = 8 * 2**20,
         live_bytes_per_cycle: int = 64 * 2**20,
+        cache_bytes: int = DEFAULT_CACHE_BYTES,
     ):
+        if cache_bytes <= 0:
+            raise ValueError("cache_bytes must be greater than 0")
         self.store = store
         self.source = source
         self.cache_dir = Path(cache_dir)
         self.clock = clock
         self.live_chunk_bytes = live_chunk_bytes
         self.live_bytes_per_cycle = live_bytes_per_cycle
+        self.cache_bytes = cache_bytes
+        self._suspect_since: float | None = None
+        self._locks: dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
+        self._touched: dict[str, float] = {}
+        self._heads: dict[tuple[str, int], str | None] = {}
         self._state: dict | None = None
         self._new = 0
         self._error: dict | None = None
@@ -229,7 +262,7 @@ class Indexer:
 
     def cache_path(self, name: str) -> Path:
         """Where an archive is kept decompressed, so reading one entry is a seek."""
-        return self.cache_dir / f"{name}.jsonl"
+        return self.cache_dir / f"{name}{CACHE_SUFFIX}"
 
     def state(self) -> dict:
         """The last cycle's result; before the first, what the store last recorded.
@@ -250,6 +283,7 @@ class Indexer:
                 "live_complete": False,
                 "error": None,
                 "errors": dict.fromkeys(STEPS),
+                "world_changed": self.store.get_meta(conn, WORLD_META) is not None,
             }
         finally:
             conn.close()
@@ -265,13 +299,17 @@ class Indexer:
         of each step, keyed tombstones, archives and live, and ``error`` the first one
         of the cycle. What was committed stays indexed and is covered by this cycle's
         revision. A single note that cannot be read is a boundary, not an error (see
-        _tombstones), so it fills neither.
+        _tombstones), so it fills neither. A source that may be another world's runs no
+        step at all (see _world).
         """
         conn = self.store.connect()
         try:
             self._new = 0
             self._error = None
             self._errors = dict.fromkeys(STEPS)
+            run, unread, changed = self._world(conn)
+            if not run:
+                return self._stopped(conn, unread, changed)
             self._step("tombstones", self._tombstones, conn)
             self._step("archives", self._archives, conn)
             waiting, complete = self._step("live", self._live, conn) or (None, False)
@@ -291,6 +329,7 @@ class Indexer:
                 "live_complete": complete,
                 "error": self._error,
                 "errors": self._errors,
+                "world_changed": False,
             }
             return _copy_state(self._state)
         finally:
@@ -320,6 +359,127 @@ class Indexer:
         if self._current is not None and self._errors[self._current] is None:
             self._errors[self._current] = dict(error)
 
+    # The world.
+
+    def _world(self, conn) -> tuple[bool, dict[str, dict], dict | None]:
+        """Whether this cycle may run its steps, and what to report if it may not.
+
+        Returns (run, what could not be read by step, the world_changed error). The source is another world's when the index knows
+        at least one archive or note, the source lists none of them, no listed archive
+        holds a generation the index knows, and its live file has a first line that is
+        neither the generation being read nor an archived one. A rotation looks like
+        that for a moment, before its archive is listed, so no step runs while it lasts;
+        only once it has lasted WAIT_FOR_ARCHIVE_SECONDS is the change recorded, in meta,
+        where it stays: indexing never resumes into the old world's index, and the
+        operator moves the host's state aside so a fresh index reads the new world.
+
+        Evidence that cannot be gathered, and a live file with no first line yet, hold
+        without counting towards the change: it is recorded only after the evidence has
+        been complete and pointed the same way for the whole wait. What could not be
+        read is reported under the step it belongs to.
+        """
+        recorded = self.store.get_meta(conn, WORLD_META)
+        if recorded is not None:
+            return False, {}, {"reason": WORLD_CHANGED, "detail": recorded}
+        verdict, unread = self._suspect(conn)
+        if verdict != "yes":
+            self._suspect_since = None
+            return verdict == "no", unread, None
+        now = self.clock()
+        if self._suspect_since is None:
+            self._suspect_since = now
+        if now - self._suspect_since < WAIT_FOR_ARCHIVE_SECONDS:
+            return False, {}, None
+        detail = (
+            "the console holds none of the archives or notes this index was built from,"
+            " and a live generation it has not seen. Stop the history service and move"
+            f" {self.cache_dir.parent} aside to index the current world."
+        )
+        with _write(conn):
+            self.store.set_meta(conn, WORLD_META, detail)
+        return False, {}, {"reason": WORLD_CHANGED, "detail": detail}
+
+    def _suspect(self, conn) -> tuple[str, dict[str, dict]]:
+        """("no" | "yes" | "unsure", what could not be read by step): whether the source
+        looks like another world's this cycle (see _world).
+
+        Any evidence of the same world settles it, even when other evidence cannot be
+        read, so a console that serves no live file still has its archives and notes
+        indexed. "unsure" is evidence that could not be completed, or a live file with
+        no first line. The live file is read first, so a cycle whose live generation is
+        known costs one small read.
+        """
+        archives = {
+            row["name"] for row in conn.execute("SELECT name FROM segments WHERE kind = 'archive'")
+        }
+        notes = {row["label"] for row in conn.execute("SELECT label FROM tombstones")}
+        if not archives and not notes:
+            return "no", {}
+        live_head = self.store.get_meta(conn, "live_head")
+        known = {live_head, *self.store.get_meta(conn, "archived_heads", [])} - {None}
+        unread: dict[str, dict] = {}
+        try:
+            head = self.source.read_live(0, 1).head
+        except SourceUnavailable as exc:
+            head, unread["live"] = None, _reported(exc)
+        if head in known:
+            return "no", {}
+        try:
+            listed = sorted(self.source.list_archives(), key=lambda info: info.name)
+            if any(info.name in archives for info in listed):
+                return "no", {}
+            if listed and self._archive_head(listed[0]) in known:
+                return "no", {}
+        except SourceUnavailable as exc:
+            unread["archives"] = _reported(exc)
+        try:
+            if any(info.label in notes for info in self.source.list_tombstones() or []):
+                return "no", {}
+        except SourceUnavailable as exc:
+            unread["tombstones"] = _reported(exc)
+        if unread:
+            return "unsure", unread
+        return ("yes" if head is not None else "unsure"), {}
+
+    def _archive_head(self, info: ArchiveInfo) -> str | None:
+        """The generation an archive starts, read from a download that is then removed;
+        None when it is empty or cannot be decompressed. Remembered per name and size,
+        since a suspect cycle repeats until the question is settled."""
+        key = (info.name, info.size)
+        if key not in self._heads:
+            part = self._temp(info.name, ".part")
+            try:
+                self._download(info.name, info.size, part)
+                try:
+                    with gzip.open(part, "rb") as f:
+                        first = f.readline(sources.MAX_LINE_BYTES)
+                except CORRUPT_ARCHIVE:
+                    first = b""
+            finally:
+                part.unlink(missing_ok=True)
+            line = first[:-1] if first.endswith(b"\n") else first
+            self._heads[key] = _sha(line) if line else None
+        return self._heads[key]
+
+    def _stopped(self, conn, unread: dict[str, dict], changed: dict | None) -> dict:
+        """The result of a cycle that ran no step: held while the source may be another
+        world's (with what could not be read, if anything), or stopped once it is."""
+        for step in STEPS:
+            if step in unread:
+                self._errors[step] = dict(unread[step])
+        error = changed or next((dict(unread[s]) for s in STEPS if s in unread), None)
+        self._state = {
+            "new_entries": 0,
+            "revision": self.store.latest_revision(conn),
+            "changed": False,
+            "waiting_for_archive": bool(self.store.get_meta(conn, "waiting_for_archive", False)),
+            "live_complete": False,
+            "error": error,
+            "errors": self._errors,
+            "world_changed": changed is not None,
+        }
+        return _copy_state(self._state)
+
     def raw_line(self, conn, seq: int) -> bytes:
         """An entry's exact line, read from where the index says it now is.
 
@@ -336,15 +496,190 @@ class Indexer:
             chunk = self.source.read_live(row["offset"], row["length"] + 1)
             raw = chunk.data.split(b"\n", 1)[0]
         else:
-            try:
-                with open(self.cache_path(row["segment"]), "rb") as f:
-                    f.seek(row["offset"])
-                    raw = f.read(row["length"])
-            except OSError as exc:
-                raise LookupError(f"segment {row['segment']} is not cached") from exc
+            raw = self._cached(conn, row["segment"], row["offset"], row["length"])
         if _sha(raw) != row["sha"]:
             raise LookupError(f"entry {seq} is no longer at its recorded offset")
         return raw
+
+    # The archive cache.
+
+    def _lock(self, name: str) -> threading.Lock:
+        with self._locks_guard:
+            return self._locks.setdefault(name, threading.Lock())
+
+    def _cached(self, conn, name: str, offset: int, length: int) -> bytes:
+        """Bytes from an archive's decompressed copy, fetched again first if it was removed.
+
+        Readers run on the page's threads while copies are pruned. A copy that is gone
+        is restored and opened under its lock, and a copy once open stays readable
+        whatever is pruned afterwards.
+        """
+        path = self.cache_path(name)
+        try:
+            f = open(path, "rb")
+        except FileNotFoundError:
+            f = self._restore(conn, name)
+        except OSError as exc:
+            raise LookupError(f"segment {name} is not cached") from exc
+        with f:
+            f.seek(offset)
+            raw = f.read(length)
+        self._touch(name, path)
+        return raw
+
+    def _touch(self, name: str, path: Path) -> None:
+        """Mark a copy as read, at most once per TOUCH_SECONDS, for the pruning order."""
+        now = time.monotonic()
+        if now - self._touched.get(name, now - TOUCH_SECONDS) < TOUCH_SECONDS:
+            return
+        self._touched[name] = now
+        try:
+            os.utime(path)
+        except OSError:
+            pass
+
+    def _restore(self, conn, name: str):
+        """Fetch a removed archive again into the cache and return the copy, open for
+        reading; LookupError when it cannot be.
+
+        Only an archive the index holds as listed and indexed without error is fetched,
+        and the download must have the size and digest it had when it was indexed.
+        """
+        row = conn.execute(
+            "SELECT size, sha256, present, error FROM segments WHERE name = ? AND kind = 'archive'",
+            (name,),
+        ).fetchone()
+        if row is None or not row["present"] or row["error"] is not None or not row["sha256"]:
+            raise LookupError(f"segment {name} is not cached")
+        path = self.cache_path(name)
+        with self._lock(name):
+            try:
+                f = open(path, "rb")
+            except FileNotFoundError:
+                part = self._temp(name, ".part")
+                try:
+                    digest = self._download(name, row["size"], part)
+                    if digest != row["sha256"]:
+                        raise LookupError(f"archive {name} changed since it was indexed")
+                    self._decompress(part, name)
+                except SourceUnavailable as exc:
+                    raise LookupError(f"segment {name} is not cached: {exc.reason}") from exc
+                except CORRUPT_ARCHIVE as exc:
+                    raise LookupError(f"segment {name}: {CORRUPT_TEXT}") from exc
+                finally:
+                    part.unlink(missing_ok=True)
+                try:
+                    f = open(path, "rb")
+                except OSError as exc:
+                    raise LookupError(f"segment {name} is not cached") from exc
+        try:
+            self._prune(keep=name)
+        except Exception:
+            pass
+        return f
+
+    def _temp(self, name: str, suffix: str) -> Path:
+        """A new, uniquely named file in the cache directory for one download or copy."""
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        fd, path = tempfile.mkstemp(dir=self.cache_dir, prefix=f"{name}.", suffix=suffix)
+        os.close(fd)
+        return Path(path)
+
+    def _download(self, name: str, size: int, part: Path) -> str:
+        """Download an archive into part and return its digest; a download of another
+        size is a transfer fault (SourceUnavailable)."""
+        self.source.fetch_archive(name, part)
+        digest, got = _file_digest(part)
+        if got != size:
+            raise SourceUnavailable("bad_response", f"incomplete download: {name}")
+        return digest
+
+    def _decompress(self, part: Path, name: str) -> None:
+        """Decompress a download into the cache under a temporary name, then rename it
+        into place, so a reader never opens a partial copy."""
+        tmp = self._temp(name, ".tmp")
+        try:
+            with gzip.open(part, "rb") as src, open(tmp, "wb") as dst:
+                shutil.copyfileobj(src, dst, COPY_CHUNK)
+            os.replace(tmp, self.cache_path(name))
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _scan(self) -> tuple[list[tuple[float, str, int]], int]:
+        """(mtime, name, size) of every copy, oldest first, and their total size; a
+        temporary left by an interrupted download is removed once STALE_TEMP_SECONDS old.
+        Files removed while they are scanned are skipped."""
+        try:
+            entries = list(os.scandir(self.cache_dir))
+        except FileNotFoundError:
+            return [], 0
+        copies, total, now = [], 0, time.time()
+        for entry in entries:
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if entry.name.endswith((".part", ".tmp")):
+                if now - info.st_mtime > STALE_TEMP_SECONDS:
+                    Path(entry.path).unlink(missing_ok=True)
+                continue
+            if entry.name.endswith(CACHE_SUFFIX):
+                total += info.st_size
+                copies.append((info.st_mtime, entry.name[: -len(CACHE_SUFFIX)], info.st_size))
+        copies.sort()
+        return copies, total
+
+    _REFETCHABLE = (
+        "SELECT name FROM segments WHERE kind = 'archive' AND present = 1"
+        " AND error IS NULL AND sha256 IS NOT NULL"
+    )
+
+    def _refetchable(self, name: str | None = None) -> set[str]:
+        """The archives whose copies could be fetched again, by the index as it is now: read
+        on a connection of its own, never a reader's older snapshot."""
+        conn = self.store.connect()
+        try:
+            if name is None:
+                return {row["name"] for row in conn.execute(self._REFETCHABLE)}
+            sql = self._REFETCHABLE + " AND name = ?"
+            return {row["name"] for row in conn.execute(sql, (name,))}
+        finally:
+            conn.close()
+
+    def _prune(self, keep: str | None = None) -> None:
+        """Remove the least recently read copies until the cache fits cache_bytes.
+
+        A copy is removed only when it can be fetched again, checked under its lock just
+        before it is removed: the index holds its archive as listed and indexed without
+        error, and the source lists it at that moment (a listing that fails removes
+        nothing). keep and the most recently read copy are never removed.
+        """
+        copies, total = self._scan()
+        if total <= self.cache_bytes:
+            return
+        evictable = self._refetchable()
+        for mtime, name, size in copies[:-1]:
+            if total <= self.cache_bytes:
+                break
+            if name == keep or name not in evictable:
+                continue
+            with self._lock(name):
+                path = self.cache_path(name)
+                try:
+                    if not self._refetchable(name):
+                        continue
+                    if name not in {info.name for info in self.source.list_archives()}:
+                        continue
+                    if os.stat(path).st_mtime != mtime:
+                        continue
+                    path.unlink()
+                except SourceUnavailable:
+                    return
+                except FileNotFoundError:
+                    pass
+            total -= size
 
     # Step 1: tombstones.
 
@@ -477,6 +812,7 @@ class Indexer:
                     )
                 continue
             self._ingest_archive(conn, info)
+        self._prune()
 
     def _fetch_archive(self, conn, info: ArchiveInfo) -> tuple[Path, str] | None:
         """Download and decompress an archive into the cache; None when it is corrupt.
@@ -485,28 +821,25 @@ class Indexer:
         again next cycle. An archive that arrives whole but cannot be decompressed is
         recorded with its error and fetched again only once its listed size changes.
         """
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        part = self.cache_dir / f"{info.name}.part"
         cache = self.cache_path(info.name)
-        try:
-            self.source.fetch_archive(info.name, part)
-            digest, size = _file_digest(part)
-            if size != info.size:
-                raise SourceUnavailable("bad_response", f"incomplete download: {info.name}")
+        with self._lock(info.name):
+            part = self._temp(info.name, ".part")
             try:
-                with gzip.open(part, "rb") as src, open(cache, "wb") as dst:
-                    shutil.copyfileobj(src, dst, COPY_CHUNK)
-            except CORRUPT_ARCHIVE as exc:
-                cache.unlink(missing_ok=True)
-                with _write(conn):
-                    conn.execute(
-                        "INSERT OR REPLACE INTO segments(name, kind, size, sha256, present, error)"
-                        " VALUES (?, 'archive', ?, ?, 1, ?)",
-                        (info.name, size, digest, f"{CORRUPT_TEXT}: {type(exc).__name__}"),
-                    )
-                return None
-        finally:
-            part.unlink(missing_ok=True)
+                digest = self._download(info.name, info.size, part)
+                try:
+                    self._decompress(part, info.name)
+                except CORRUPT_ARCHIVE as exc:
+                    cache.unlink(missing_ok=True)
+                    with _write(conn):
+                        conn.execute(
+                            "INSERT OR REPLACE INTO segments"
+                            "(name, kind, size, sha256, present, error)"
+                            " VALUES (?, 'archive', ?, ?, 1, ?)",
+                            (info.name, info.size, digest, f"{CORRUPT_TEXT}: {type(exc).__name__}"),
+                        )
+                    return None
+            finally:
+                part.unlink(missing_ok=True)
         return cache, digest
 
     def _ingest_archive(self, conn, info: ArchiveInfo) -> None:
@@ -573,6 +906,7 @@ class Indexer:
                 heads.append(live_head)
                 self._retire_generation(conn, live_head, ARCHIVE_NOT_FOUND)
             self.store.set_meta(conn, "archived_heads", heads)
+        self._prune(keep=info.name)
 
     def _retired(self, conn, head: str) -> bool:
         """Whether a generation was retired because its archive was not found."""

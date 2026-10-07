@@ -77,11 +77,11 @@ def latest_edit(work_dir, now=None):
 
 
 def _seed_lines(work_dir):
-    """The mirrored agent_stock.py lines, or None when they cannot be read."""
-    seed = data.contained_file(work_dir, os.path.join(work_dir, "agent_stock.py"))
-    if seed is None:
+    """The exported baseline agent source lines, or None when they cannot be read."""
+    reference = data.contained_file(work_dir, os.path.join(work_dir, "baseline_reference.txt"))
+    if reference is None:
         return None
-    return _read_lines(work_dir, seed)
+    return _read_lines(work_dir, reference)
 
 
 def _current_edit():

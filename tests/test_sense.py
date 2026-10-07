@@ -1,6 +1,12 @@
+import functools
 import json
 import os
+import signal
 import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -239,7 +245,8 @@ def test_status_is_written_atomically_with_exact_content(tmp_path):
     sense.write_status(tmp_path, states)
     status = tmp_path / "status.json"
     assert status.read_text(encoding="utf-8") == (
-        '{"0":{"state":"active","lively":null},"1":{"state":"inactive","lively":1200}}'
+        '{"0":{"state":"active","lively":null,"kind":"camera"},'
+        '"1":{"state":"inactive","lively":1200,"kind":"camera"}}'
     )
     assert not (tmp_path / "status.json.tmp").exists()
     assert [p.name for p in tmp_path.iterdir()] == ["status.json"]
@@ -249,7 +256,7 @@ def test_status_replaces_a_previous_file(tmp_path):
     sense.write_status(tmp_path, {"0": sense.FeedState()})
     sense.write_status(tmp_path, {"0": sense.FeedState(active=False)})
     assert (tmp_path / "status.json").read_text(encoding="utf-8") == (
-        '{"0":{"state":"inactive","lively":null}}'
+        '{"0":{"state":"inactive","lively":null,"kind":"camera"}}'
     )
 
 
@@ -283,7 +290,7 @@ def test_run_cycle_threads_its_clock_into_last_lively(tmp_path, monkeypatch):
     )
     assert states["0"].last_lively == 600.0
     status = json.loads((tmp_path / "status.json").read_text(encoding="utf-8"))
-    assert status == {"0": {"state": "active", "lively": 600}}
+    assert status == {"0": {"state": "active", "lively": 600, "kind": "camera"}}
 
 
 def test_run_cycle_writes_status_without_network(tmp_path, monkeypatch):
@@ -292,7 +299,7 @@ def test_run_cycle_writes_status_without_network(tmp_path, monkeypatch):
     states = {}
     sense.run_cycle(feeds, states, tmp_path, now=0.0, interval_minutes=10, slots=288, threshold=2.0)
     assert json.loads((tmp_path / "status.json").read_text(encoding="utf-8")) == {
-        "0": {"state": "active", "lively": None}
+        "0": {"state": "active", "lively": None, "kind": "camera"}
     }
 
 
@@ -413,7 +420,9 @@ def test_main_carries_on_when_storage_cannot_be_reconciled(tmp_path, monkeypatch
         sense.main()
 
     assert calls == ["cycle"]
-    assert "reconcile failed" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "reconcile failed" in err
+    assert "kind publication failed" in err
 
 
 # cycle scheduling
@@ -699,3 +708,916 @@ def test_resolve_manifest_asks_for_that_selector(monkeypatch) -> None:
     assert sense.resolve_manifest("abcdefghijk") == "https://manifest.example/hls_playlist"
     assert seen["cmd"][:3] == ["yt-dlp", "-g", "-f"]
     assert seen["cmd"][3] == sense.FORMAT_SELECTOR
+
+
+def test_read_search_word_reads_the_variable(tmp_path):
+    p = tmp_path / "console.json"
+    p.write_text('{"variables": {"search": "  lighthouse  "}}')
+    assert sense.read_search_word(str(p)) == "lighthouse"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"variables": {"search": ""}}',
+        '{"variables": {"search": 7}}',
+        '{"variables": {"search": "a\\u0007b"}}',
+        '{"variables": {"search": "' + "x" * 201 + '"}}',
+        '{"variables": {"search": NaN}}',
+        '{"variables": []}',
+        "[]",
+        "not json",
+        '{"variables": {}}',
+    ],
+)
+def test_read_search_word_rejects_hostile_files(tmp_path, body):
+    p = tmp_path / "console.json"
+    p.write_text(body)
+    assert sense.read_search_word(str(p)) is None
+
+
+def test_read_search_word_refuses_links_large_files_and_absence(tmp_path):
+    target = tmp_path / "real.json"
+    target.write_text('{"variables": {"search": "x"}}')
+    link = tmp_path / "console.json"
+    link.symlink_to(target)
+    assert sense.read_search_word(str(link)) is None
+    big = tmp_path / "big.json"
+    big.write_text('{"variables": {"search": "x"}, "pad": "' + "y" * 5000 + '"}')
+    assert sense.read_search_word(str(big)) is None
+    assert sense.read_search_word(str(tmp_path / "absent.json")) is None
+
+
+def test_choose_word_prefers_the_console():
+    assert sense.choose_word("harbour") == ("harbour", "console")
+    assert sense.choose_word(None) == ("pineapple", "default")
+
+
+# the search slot
+
+
+class FakeRun:
+    """A stand-in for run_binary that records the argument list and returns canned output."""
+
+    def __init__(self):
+        self.argv = None
+        self.timeout = None
+        self.stdout = ""
+        self.returncode = 0
+
+    def __call__(self, argv, timeout):
+        self.argv = argv
+        self.timeout = timeout
+        return self.returncode, self.stdout
+
+
+@pytest.fixture
+def fake_run(monkeypatch):
+    fake = FakeRun()
+    monkeypatch.setattr(sense, "run_binary", fake)
+    return fake
+
+
+PUBLIC_ADDRESS = "142.250.80.46"
+
+
+def _resolve_publicly(monkeypatch):
+    """classify_manifest with its resolver stubbed, so no lookup leaves the test."""
+    monkeypatch.setattr(
+        sense,
+        "classify_manifest",
+        functools.partial(sense.classify_manifest, resolver=lambda host: [PUBLIC_ADDRESS]),
+    )
+
+
+def _fake_grab(filters, shade=90):
+    def grab(manifest, out_path, vf=None):
+        filters.append((manifest, vf))
+        Image.new("RGB", (64, 48), (shade, shade, shade)).save(out_path, format="JPEG")
+        return True
+
+    return grab
+
+
+def _sense_root(tmp_path):
+    root = tmp_path / "sense"
+    root.mkdir()
+    return root
+
+
+def test_load_feeds_accepts_one_search_entry():
+    feeds = sense.load_feeds('[{"dir":"3","id":"abbR-Ttd-cA"},{"dir":"16","search":true}]')
+    assert feeds[1]["search"] is True
+    for bad in (
+        '[{"dir":"16","search":true,"id":"abbR-Ttd-cA"}]',
+        '[{"dir":"16","search":false}]',
+        '[{"dir":"15","search":true},{"dir":"16","search":true}]',
+    ):
+        with pytest.raises(ValueError):
+            sense.load_feeds(bad)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '[{"dir":"16","search":1}]',
+        '[{"dir":"16","search":"true"}]',
+        '[{"dir":"16","search":true,"id":""}]',
+        '[{"id":"abbR-Ttd-cA","search":false}]',
+        '[{"dir":"../x","search":true}]',
+        '[{"dir":"3","id":"abbR-Ttd-cA"},{"dir":"3","search":true}]',
+    ],
+)
+def test_load_feeds_rejects_malformed_search_entries(raw):
+    with pytest.raises(ValueError):
+        sense.load_feeds(raw)
+
+
+def test_a_search_entry_defaults_its_dir_to_the_position():
+    assert sense.load_feeds('[{"id":"abbR-Ttd-cA"},{"search":true}]')[1] == {
+        "search": True,
+        "dir": "1",
+    }
+
+
+@pytest.mark.parametrize(
+    "word", ["a&sp=x", "../../", "https://evil.example/", "%" * 200, "café night"]
+)
+def test_live_search_url_encodes_the_word_and_fixes_the_rest(word):
+    url = sense.live_search_url(word)
+    parsed = urllib.parse.urlparse(url)
+    assert (parsed.scheme, parsed.netloc, parsed.path) == ("https", "www.youtube.com", "/results")
+    q = urllib.parse.parse_qs(parsed.query)
+    assert q["search_query"] == [word + " stream"] and q["sp"] == ["EgJAAQ%3D%3D"]
+    assert set(q) == {"search_query", "sp"}
+
+
+def test_live_search_url_is_exactly_the_composed_form():
+    assert sense.live_search_url("lighthouse") == (
+        "https://www.youtube.com/results?search_query=lighthouse+stream&sp=EgJAAQ%253D%253D"
+    )
+
+
+def test_search_live_id_outcomes(fake_run):
+    fake_run.stdout = json.dumps(
+        {
+            "entries": [
+                {"id": "bad", "live_status": "is_live"},
+                {"id": "AAAAAAAAAA1", "live_status": "was_live"},
+                {"id": "BBBBBBBBBB2", "live_status": "is_live"},
+            ]
+        }
+    )
+    assert sense.search_live_id("harbour") == ("BBBBBBBBBB2", "")
+    assert "--flat-playlist" in fake_run.argv and "--playlist-end" in fake_run.argv
+    fake_run.stdout = json.dumps({"entries": [{"id": "AAAAAAAAAA1", "live_status": None}]})
+    assert sense.search_live_id("harbour") == (None, "no live result")
+    fake_run.stdout = "not json"
+    assert sense.search_live_id("harbour") == (None, "failed")
+    fake_run.returncode = 1
+    assert sense.search_live_id("harbour") == (None, "failed")
+
+
+def test_search_live_id_runs_the_composed_search(fake_run):
+    fake_run.stdout = json.dumps({"entries": []})
+    assert sense.search_live_id("harbour") == (None, "no live result")
+    assert fake_run.argv == [
+        "yt-dlp",
+        "--dump-single-json",
+        "--flat-playlist",
+        "--playlist-end",
+        "20",
+        "--no-warnings",
+        sense.live_search_url("harbour"),
+    ]
+    assert fake_run.timeout == sense.RESOLVE_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("stdout", "outcome"),
+    [
+        ("[]", "failed"),
+        ('{"entries": null}', "failed"),
+        ('{"title": "x"}', "failed"),
+        ("", "failed"),
+        ('{"entries": ["BBBBBBBBBB2", 7, null]}', "no live result"),
+        ('{"entries": [{"id": 12345678901, "live_status": "is_live"}]}', "no live result"),
+        ('{"entries": [{"id": "BBBBBBBBBB2:", "live_status": "is_live"}]}', "no live result"),
+    ],
+)
+def test_search_live_id_handles_odd_shapes(fake_run, stdout, outcome):
+    fake_run.stdout = stdout
+    assert sense.search_live_id("harbour") == (None, outcome)
+
+
+def test_search_live_id_fails_when_the_search_exits_nonzero(fake_run):
+    fake_run.stdout = json.dumps({"entries": [{"id": "BBBBBBBBBB2", "live_status": "is_live"}]})
+    fake_run.returncode = 1
+    assert sense.search_live_id("harbour") == (None, "failed")
+
+
+def test_search_live_id_fails_when_the_search_cannot_run(monkeypatch):
+    # run_binary reports a child it could not start, timed out or killed as -1.
+    monkeypatch.setattr(sense, "run_binary", lambda args, timeout: (-1, ""))
+    assert sense.search_live_id("harbour") == (None, "failed")
+
+
+def _child_in_place_of_the_search(monkeypatch, script):
+    """Start a local Python child wherever the search would start yt-dlp.
+
+    The real run_binary runs against it; nothing leaves the machine. Returns
+    the list the spawned process is appended to.
+    """
+    real_popen = subprocess.Popen
+    spawned = []
+
+    def popen(args, **kwargs):
+        assert args[0] == "yt-dlp"
+        process = real_popen([sys.executable, "-c", script], **kwargs)
+        spawned.append(process)
+        return process
+
+    monkeypatch.setattr(sense.subprocess, "Popen", popen)
+    return spawned
+
+
+def test_search_output_over_the_cap_fails_and_kills_the_child(monkeypatch):
+    # 64 MiB, far past sense's cap; a child left to finish would exit 0.
+    spawned = _child_in_place_of_the_search(
+        monkeypatch, "import os\nfor _ in range(1024):\n    os.write(1, b'x' * 65536)"
+    )
+    assert sense.MAX_STDOUT_BYTES == 4 * 1024 * 1024
+    assert sense.search_live_id("harbour") == (None, "failed")
+    (process,) = spawned
+    assert process.returncode == -signal.SIGKILL
+
+
+def test_a_search_past_its_deadline_fails_and_is_killed(monkeypatch):
+    monkeypatch.setattr(sense, "RESOLVE_TIMEOUT_SECONDS", 1)
+    spawned = _child_in_place_of_the_search(monkeypatch, "import time\ntime.sleep(30)")
+    started = time.monotonic()
+    assert sense.search_live_id("harbour") == (None, "failed")
+    assert time.monotonic() - started < 10
+    (process,) = spawned
+    assert process.returncode == -signal.SIGKILL
+
+
+def test_undecodable_search_output_is_replaced_not_raised(monkeypatch):
+    payload = b'{"entries": [{"id": "BBBBBBBBBB2", "live_status": "is_live", "title": "\xff\xfe"}]}'
+    spawned = _child_in_place_of_the_search(monkeypatch, f"import os\nos.write(1, {payload!r})")
+    assert sense.search_live_id("harbour") == ("BBBBBBBBBB2", "")
+    (process,) = spawned
+    assert process.returncode == 0
+
+
+def test_stamp_filter_order_and_text():
+    f = sense.stamp_filter("BBBBBBBBBB2", "crop=1280:690:0:0")
+    assert f.startswith("scale=1280:-2,crop=1280:690:0:0,drawtext=")
+    assert "text=BBBBBBBBBB2:" in f and sense.STAMP_FONT in f
+    assert sense.stamp_filter("BBBBBBBBBB2", None).startswith("scale=1280:-2,drawtext=")
+    with pytest.raises(ValueError):
+        sense.stamp_filter("x:y", None)
+
+
+def test_stamp_filter_is_exactly_the_stamp():
+    assert sense.stamp_filter("BBBBBBBBBB2", None) == (
+        "scale=1280:-2,drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+        ":text=BBBBBBBBBB2:fontsize=28:fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=8"
+        ":x=w-tw-24:y=h-th-24"
+    )
+
+
+@pytest.mark.parametrize(
+    ("manifest", "address"),
+    [
+        ("https://evil.example/x.m3u8", PUBLIC_ADDRESS),
+        ("http://rr1.googlevideo.com/x.m3u8", PUBLIC_ADDRESS),
+        ("https://rr1.googlevideo.com.evil.example/x.m3u8", PUBLIC_ADDRESS),
+        ("https://rr1.googlevideo.com/x.m3u8", "10.1.2.3"),
+        ("https://rr1.googlevideo.com/x.m3u8", "127.0.0.1"),
+    ],
+)
+def test_search_slot_refuses_an_unvalidated_manifest(monkeypatch, tmp_path, manifest, address):
+    monkeypatch.setattr(sense, "SENSE_CONSOLE_FILE", str(tmp_path / "absent.json"))
+    monkeypatch.setattr(sense, "search_live_id", lambda word: ("BBBBBBBBBB2", ""))
+    monkeypatch.setattr(sense, "resolve_manifest", lambda video_id: manifest)
+    monkeypatch.setattr(
+        sense,
+        "classify_manifest",
+        functools.partial(sense.classify_manifest, resolver=lambda host: [address]),
+    )
+    monkeypatch.setattr(sense, "grab_frame", lambda *a, **k: pytest.fail("ffmpeg was reached"))
+    monkeypatch.setattr(sense, "pause_until", lambda moment: None)
+    root = _sense_root(tmp_path)
+    states = {}
+
+    sense.run_cycle([{"dir": "16", "search": True}], states, root, 1200.0, 10, 144, 2.0)
+
+    state = states["16"]
+    assert state.result == "refused"
+    assert state.video_id == "BBBBBBBBBB2"
+    assert not list((root / "16").glob("*.jpg"))
+    status = json.loads((root / "status.json").read_text(encoding="utf-8"))
+    assert status["16"]["result"] == "refused"
+    assert status["16"]["video_id"] == "BBBBBBBBBB2"
+
+
+def test_search_slot_snaps_and_publishes(monkeypatch, tmp_path):
+    console = tmp_path / "console.json"
+    console.write_text('{"variables": {"search": "harbour"}}', encoding="utf-8")
+    monkeypatch.setattr(sense, "SENSE_CONSOLE_FILE", str(console))
+    searched, filters = [], []
+    monkeypatch.setattr(
+        sense, "search_live_id", lambda word: searched.append(word) or ("BBBBBBBBBB2", "")
+    )
+    monkeypatch.setattr(
+        sense,
+        "resolve_manifest",
+        lambda video_id: (
+            "https://rr1.googlevideo.com/x.m3u8" if video_id == "BBBBBBBBBB2" else None
+        ),
+    )
+    _resolve_publicly(monkeypatch)
+    monkeypatch.setattr(sense, "grab_frame", _fake_grab(filters, shade=90))
+    monkeypatch.setattr(sense, "grab_feed", lambda *a, **k: flat(10))
+    monkeypatch.setattr(sense, "pause_until", lambda moment: None)
+    feeds = sense.load_feeds(
+        '[{"dir":"3","id":"abbR-Ttd-cA"},{"dir":"16","search":true,"vf":"crop=1280:690:0:0"}]'
+    )
+    root = _sense_root(tmp_path)
+    states = {}
+
+    sense.run_cycle(feeds, states, root, 1200.0, 10, 144, 2.0)
+
+    status = json.loads((root / "status.json").read_text(encoding="utf-8"))
+    assert status["16"] == {
+        "state": "active",
+        "lively": None,
+        "kind": "search",
+        "search": "harbour",
+        "word_source": "console",
+        "video_id": "BBBBBBBBBB2",
+        "result": "snapped",
+    }
+    assert status["3"] == {"state": "active", "lively": None, "kind": "camera"}
+    assert searched == ["harbour"]
+    assert filters == [
+        (
+            "https://rr1.googlevideo.com/x.m3u8",
+            sense.stamp_filter("BBBBBBBBBB2", "crop=1280:690:0:0"),
+        )
+    ]
+    slot = sense.slot_name(sense.slot_index(1200.0, 10, 144))
+    assert sorted(p.name for p in (root / "16").iterdir()) == [slot]
+
+    # A changed picture on the next cycle stamps lively exactly as for a camera.
+    monkeypatch.setattr(sense, "grab_frame", _fake_grab(filters, shade=200))
+    sense.run_cycle(feeds, states, root, 1800.0, 10, 144, 2.0)
+    status = json.loads((root / "status.json").read_text(encoding="utf-8"))
+    assert status["16"]["lively"] == 1800
+
+
+def test_search_slot_uses_the_default_word_without_a_console(monkeypatch, tmp_path):
+    monkeypatch.setattr(sense, "SENSE_CONSOLE_FILE", str(tmp_path / "absent.json"))
+    searched = []
+    monkeypatch.setattr(
+        sense, "search_live_id", lambda word: searched.append(word) or (None, "no live result")
+    )
+    monkeypatch.setattr(sense, "resolve_manifest", lambda *a: pytest.fail("resolved"))
+    monkeypatch.setattr(sense, "pause_until", lambda moment: None)
+    root = _sense_root(tmp_path)
+
+    sense.run_cycle([{"dir": "16", "search": True}], {}, root, 1200.0, 10, 144, 2.0)
+
+    assert searched == ["pineapple"]
+    status = json.loads((root / "status.json").read_text(encoding="utf-8"))
+    assert status["16"] == {
+        "state": "active",
+        "lively": None,
+        "kind": "search",
+        "search": "pineapple",
+        "word_source": "default",
+        "video_id": None,
+        "result": "no live result",
+    }
+
+
+def test_search_slot_records_a_failed_resolve_and_grab(monkeypatch, tmp_path):
+    monkeypatch.setattr(sense, "SENSE_CONSOLE_FILE", str(tmp_path / "absent.json"))
+    monkeypatch.setattr(sense, "search_live_id", lambda word: ("BBBBBBBBBB2", ""))
+    monkeypatch.setattr(sense, "pause_until", lambda moment: None)
+    _resolve_publicly(monkeypatch)
+    root = _sense_root(tmp_path)
+    states = {}
+
+    monkeypatch.setattr(sense, "resolve_manifest", lambda video_id: None)
+    sense.run_cycle([{"dir": "16", "search": True}], states, root, 1200.0, 10, 144, 2.0)
+    assert (states["16"].result, states["16"].video_id) == ("failed", "BBBBBBBBBB2")
+
+    monkeypatch.setattr(sense, "resolve_manifest", lambda video_id: "https://rr1.googlevideo.com/x")
+    monkeypatch.setattr(sense, "grab_frame", lambda *a, **k: False)
+    sense.run_cycle([{"dir": "16", "search": True}], states, root, 1800.0, 10, 144, 2.0)
+    assert (states["16"].result, states["16"].video_id) == ("failed", "BBBBBBBBBB2")
+    assert not list((root / "16").iterdir())
+
+
+def test_search_slot_is_never_deactivated(monkeypatch, tmp_path):
+    monkeypatch.setattr(sense, "SENSE_CONSOLE_FILE", str(tmp_path / "absent.json"))
+    monkeypatch.setattr(sense, "pause_until", lambda moment: None)
+    feeds = [{"dir": "16", "search": True}]
+    root = _sense_root(tmp_path)
+    states = {}
+    searches = []
+
+    monkeypatch.setattr(
+        sense, "search_live_id", lambda word: searches.append(word) or (None, "no live result")
+    )
+    for cycle in range(20):
+        now = 600.0 * cycle
+        assert cycle == 0 or sense.should_attempt(states["16"], now)
+        sense.run_cycle(feeds, states, root, now, 10, 144, 2.0)
+        assert states["16"].active and states["16"].result == "no live result"
+    assert len(searches) == 20
+
+    monkeypatch.setattr(sense, "search_live_id", lambda word: ("BBBBBBBBBB2", ""))
+    monkeypatch.setattr(sense, "resolve_manifest", lambda video_id: "https://rr1.googlevideo.com/x")
+    _resolve_publicly(monkeypatch)
+    filters = []
+    monkeypatch.setattr(sense, "grab_frame", _fake_grab(filters, shade=90))
+    for cycle in range(20, 40):
+        now = 600.0 * cycle
+        assert sense.should_attempt(states["16"], now)
+        sense.run_cycle(feeds, states, root, now, 10, 144, 2.0)
+        assert states["16"].active and states["16"].result == "snapped"
+    assert len(filters) == 20
+    assert (states["16"].static_run, states["16"].failure_run) == (0, 0)
+    status = json.loads((root / "status.json").read_text(encoding="utf-8"))
+    assert status["16"]["state"] == "active"
+    assert status["16"]["lively"] is None
+
+
+def test_search_slot_stays_out_of_the_capture_guard(monkeypatch, tmp_path):
+    monkeypatch.setattr(sense, "SENSE_CONSOLE_FILE", str(tmp_path / "absent.json"))
+    monkeypatch.setattr(sense, "pause_until", lambda moment: None)
+    monkeypatch.setattr(sense, "grab_feed", lambda *a, **k: None)
+    monkeypatch.setattr(sense, "search_live_id", lambda word: ("BBBBBBBBBB2", ""))
+    monkeypatch.setattr(sense, "resolve_manifest", lambda video_id: "https://rr1.googlevideo.com/x")
+    _resolve_publicly(monkeypatch)
+    monkeypatch.setattr(sense, "grab_frame", _fake_grab([]))
+    root = _sense_root(tmp_path)
+
+    # Two cameras failing beside a search that snaps is still a voided cycle.
+    states = {}
+    feeds = [{"dir": "0", "id": "x"}, {"dir": "1", "id": "y"}, {"dir": "16", "search": True}]
+    sense.run_cycle(feeds, states, root, 1200.0, 10, 144, 2.0)
+    assert states["16"].result == "snapped"
+    assert (states["0"].failure_run, states["1"].failure_run) == (0, 0)
+
+    # A lone camera failing beside a failed search is counted.
+    monkeypatch.setattr(sense, "search_live_id", lambda word: (None, "failed"))
+    states = {}
+    sense.run_cycle(feeds[1:], states, root, 1800.0, 10, 144, 2.0)
+    assert states["1"].failure_run == 1
+    assert states["16"].failure_run == 0 and states["16"].active
+
+
+def test_readme_states_the_facts(tmp_path):
+    sense.write_readme(tmp_path, "16", 10, 144)
+    text = (tmp_path / "README.md").read_text()
+    for fact in (
+        "16",
+        '"<word> stream"',
+        "variables.search",
+        "/sense-console/console.json",
+        "status.json",
+        "every 10 minutes",
+    ):
+        assert fact in text
+    assert "youtube" not in text.lower()
+
+
+README_FEEDS_144_EVERY_10 = (
+    "this directory holds frames from live video feeds.\n"
+    "\n"
+    "each numbered directory is one feed. frames are named 000.jpg to 143.jpg and are"
+    " overwritten in rotation. an active feed is attempted every 10 minutes and an inactive"
+    " one less often; an attempt can fail and leave no new frame. status.json gives each"
+    " feed's kind (camera or search), its state, and when a frame last differed measurably"
+    " from the one before it.\n"
+)
+
+README_SEARCH_16 = (
+    "\n"
+    "directory 16 is the search feed. its frames come from a live search for"
+    ' "<word> stream", taking the first live result, and each of its frames shows the'
+    " 11-character id of the stream it came from. the word is read from variables.search in"
+    " /sense-console/console.json; when that is unset or unusable, the word pineapple is"
+    " used. status.json gives this feed's current word, where the word came from, the id,"
+    " and the result of the last attempt.\n"
+)
+
+
+def test_readme_is_exactly_the_published_copy(tmp_path):
+    sense.write_readme(tmp_path, "16", 10, 144)
+    assert (tmp_path / "README.md").read_text(encoding="utf-8") == (
+        README_FEEDS_144_EVERY_10 + README_SEARCH_16
+    )
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["README.md"]
+
+
+def test_readme_omits_the_search_paragraph_without_a_search_feed(tmp_path):
+    sense.write_readme(tmp_path, None, 5, 288)
+    assert (tmp_path / "README.md").read_text(encoding="utf-8") == (
+        "this directory holds frames from live video feeds.\n"
+        "\n"
+        "each numbered directory is one feed. frames are named 000.jpg to 287.jpg and are"
+        " overwritten in rotation. an active feed is attempted every 5 minutes and an inactive"
+        " one less often; an attempt can fail and leave no new frame. status.json gives each"
+        " feed's kind (camera or search), its state, and when a frame last differed measurably"
+        " from the one before it.\n"
+    )
+
+
+def test_main_writes_the_readme_at_start_and_each_cycle(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(sense, "SENSE_DIR", str(tmp_path))
+    monkeypatch.setenv("SENSE_FEEDS", '[{"dir":"3","id":"x"},{"dir":"16","search":true}]')
+    monkeypatch.setenv("SENSE_RING_SLOTS", "144")
+    monkeypatch.setattr(sense, "reconcile_storage", lambda *args: None)
+    monkeypatch.setattr(sense, "run_cycle", lambda *args, **kwargs: calls.append("cycle"))
+    monkeypatch.setattr(sense, "write_readme", lambda *args: calls.append(("readme",) + args))
+    monkeypatch.setattr(sense.time, "time", lambda: 0.0)
+    monkeypatch.setattr(sense.time, "sleep", lambda _seconds: (_ for _ in ()).throw(StopIteration))
+
+    with pytest.raises(StopIteration):
+        sense.main()
+
+    readme = ("readme", tmp_path, "16", 10, 144)
+    assert calls == [readme, "cycle", readme]
+
+
+# hostile words and the search slot's fault barrier
+
+
+@pytest.mark.parametrize("word", ["\\ud800", "\\udfff", "a\\ud800b"])
+def test_read_search_word_refuses_a_word_that_cannot_be_encoded(tmp_path, word):
+    # A lone surrogate passes the query rules but has no UTF-8 encoding, so it
+    # could never be percent-encoded into the search URL.
+    p = tmp_path / "console.json"
+    p.write_text('{"variables": {"search": "' + word + '"}}', encoding="utf-8")
+    assert sense.read_search_word(str(p)) is None
+
+
+def test_read_search_word_keeps_an_escaped_surrogate_pair(tmp_path):
+    p = tmp_path / "console.json"
+    p.write_text('{"variables": {"search": "\\ud83c\\udf0a"}}', encoding="utf-8")
+    assert sense.read_search_word(str(p)) == "\U0001f30a"
+
+
+def test_a_lone_surrogate_in_the_console_falls_back_to_the_default(monkeypatch, tmp_path):
+    console = tmp_path / "console.json"
+    console.write_text('{"variables": {"search": "\\ud800"}}', encoding="utf-8")
+    monkeypatch.setattr(sense, "SENSE_CONSOLE_FILE", str(console))
+    monkeypatch.setattr(sense, "pause_until", lambda moment: None)
+    fake = FakeRun()
+    fake.stdout = json.dumps({"entries": []})
+    monkeypatch.setattr(sense, "run_binary", fake)
+    root = _sense_root(tmp_path)
+
+    sense.run_cycle([{"dir": "16", "search": True}], {}, root, 1200.0, 10, 144, 2.0)
+
+    assert fake.argv[-1] == sense.live_search_url("pineapple")
+    status = json.loads((root / "status.json").read_text(encoding="utf-8"))
+    assert status["16"]["search"] == "pineapple"
+    assert status["16"]["word_source"] == "default"
+    assert status["16"]["result"] == "no live result"
+
+
+def _raise(error):
+    def fail(*args, **kwargs):
+        raise error
+
+    return fail
+
+
+@pytest.mark.parametrize(
+    ("target", "error"),
+    [
+        ("search_live_id", RuntimeError("search")),
+        ("search_live_id", UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")),
+        ("resolve_manifest", KeyError("resolve")),
+        ("classify_manifest", TypeError("classify")),
+        ("stamp_filter", ValueError("stamp")),
+        ("grab_frame", RuntimeError("grab")),
+        ("read_search_word", RecursionError("read")),
+    ],
+)
+def test_a_fault_in_the_search_turn_is_contained(monkeypatch, tmp_path, target, error):
+    monkeypatch.setattr(sense, "SENSE_CONSOLE_FILE", str(tmp_path / "absent.json"))
+    monkeypatch.setattr(sense, "pause_until", lambda moment: None)
+    monkeypatch.setattr(sense, "search_live_id", lambda word: ("BBBBBBBBBB2", ""))
+    monkeypatch.setattr(sense, "resolve_manifest", lambda video_id: "https://rr1.googlevideo.com/x")
+    _resolve_publicly(monkeypatch)
+    monkeypatch.setattr(sense, "grab_frame", _fake_grab([]))
+    monkeypatch.setattr(sense, target, _raise(error))
+    grabbed = []
+    monkeypatch.setattr(
+        sense, "grab_feed", lambda feed, *a, **k: grabbed.append(feed["dir"]) or flat(10)
+    )
+    root = _sense_root(tmp_path)
+    feeds = [{"dir": "3", "id": "x"}, {"dir": "16", "search": True}, {"dir": "17", "id": "y"}]
+    states = {"16": sense.FeedState(kind="search", video_id="AAAAAAAAAA1", result="snapped")}
+
+    sense.run_cycle(feeds, states, root, 1200.0, 10, 144, 2.0)
+
+    assert grabbed == ["3", "17"]
+    status = json.loads((root / "status.json").read_text(encoding="utf-8"))
+    assert status["16"]["result"] == "failed"
+    assert status["16"]["state"] == "active"
+    # A fault before the search chose an id leaves no earlier cycle's id behind.
+    if target in ("search_live_id", "read_search_word"):
+        assert status["16"]["video_id"] is None
+    else:
+        assert status["16"]["video_id"] == "BBBBBBBBBB2"
+    assert not list((root / "16").glob("*.jpg"))
+
+
+def test_undecodable_search_output_is_contained(monkeypatch, tmp_path):
+    # Bytes that are not UTF-8 are replaced by the runner, so the turn ends in
+    # an ordinary failed result and the next feed is still grabbed.
+    monkeypatch.setattr(sense, "SENSE_CONSOLE_FILE", str(tmp_path / "absent.json"))
+    monkeypatch.setattr(sense, "pause_until", lambda moment: None)
+    _child_in_place_of_the_search(monkeypatch, "import os\nos.write(1, b'\\xff\\xfe{')")
+    grabbed = []
+    monkeypatch.setattr(
+        sense, "grab_feed", lambda feed, *a, **k: grabbed.append(feed["dir"]) or flat(10)
+    )
+    root = _sense_root(tmp_path)
+
+    sense.run_cycle(
+        [{"dir": "16", "search": True}, {"dir": "17", "id": "y"}], {}, root, 1200.0, 10, 144, 2.0
+    )
+
+    assert grabbed == ["17"]
+    status = json.loads((root / "status.json").read_text(encoding="utf-8"))
+    assert status["16"]["result"] == "failed"
+    assert status["16"]["search"] == "pineapple"
+
+
+def test_the_main_loop_writes_status_and_readme_through_a_search_fault(monkeypatch, tmp_path):
+    monkeypatch.setattr(sense, "SENSE_DIR", str(tmp_path))
+    monkeypatch.setattr(sense, "SENSE_CONSOLE_FILE", str(tmp_path / "absent.json"))
+    monkeypatch.setenv("SENSE_FEEDS", '[{"dir":"16","search":true},{"dir":"17","id":"y"}]')
+    monkeypatch.setattr(sense, "pause_until", lambda moment: None)
+    monkeypatch.setattr(sense, "search_live_id", _raise(RuntimeError("search")))
+    monkeypatch.setattr(sense, "grab_feed", lambda *a, **k: flat(10))
+    monkeypatch.setattr(sense.time, "time", lambda: 1200.0)
+    monkeypatch.setattr(sense.time, "sleep", lambda _seconds: (_ for _ in ()).throw(StopIteration))
+
+    with pytest.raises(StopIteration):
+        sense.main()
+
+    status = json.loads((tmp_path / "status.json").read_text(encoding="utf-8"))
+    assert status["16"]["result"] == "failed"
+    assert (tmp_path / "README.md").is_file()
+
+
+# feed-kind transitions at startup
+
+
+def _slot_frames(feed_dir, count=2):
+    feed_dir.mkdir(parents=True, exist_ok=True)
+    for index in range(count):
+        (feed_dir / sense.slot_name(index)).write_bytes(b"frame")
+
+
+def _frame_names(feed_dir):
+    return sorted(p.name for p in feed_dir.iterdir() if p.suffix == ".jpg")
+
+
+def _start_main(monkeypatch, root, feeds_json, run_cycle=None):
+    """Run main() through its startup and first cycle, stopping at the first sleep."""
+    monkeypatch.setattr(sense, "SENSE_DIR", str(root))
+    monkeypatch.setattr(sense, "SENSE_CONSOLE_FILE", str(root.parent / "absent.json"))
+    monkeypatch.setenv("SENSE_FEEDS", feeds_json)
+    monkeypatch.setenv("SENSE_RING_SLOTS", "144")
+    if run_cycle is not None:
+        monkeypatch.setattr(sense, "run_cycle", run_cycle)
+    monkeypatch.setattr(sense, "pause_until", lambda moment: None)
+    monkeypatch.setattr(sense.time, "time", lambda: 1200.0)
+    monkeypatch.setattr(sense.time, "sleep", lambda _seconds: (_ for _ in ()).throw(StopIteration))
+    with pytest.raises(StopIteration):
+        sense.main()
+
+
+def _published_kinds(root):
+    status = json.loads((root / "status.json").read_text(encoding="utf-8"))
+    return {name: entry["kind"] for name, entry in status.items()}
+
+
+def test_a_camera_turned_search_is_cleared_and_published_before_any_grab(monkeypatch, tmp_path):
+    root = _sense_root(tmp_path)
+    (root / "status.json").write_text(
+        '{"3":{"state":"active","lively":null,"kind":"camera"},'
+        '"16":{"state":"active","lively":null,"kind":"camera"}}',
+        encoding="utf-8",
+    )
+    _slot_frames(root / "3")
+    _slot_frames(root / "16")
+    seen = []
+
+    def look(*args, **kwargs):
+        seen.append((_published_kinds(root), _frame_names(root / "16")))
+        return None
+
+    monkeypatch.setattr(sense, "grab_feed", look)
+    monkeypatch.setattr(sense, "grab_search_feed", look)
+
+    _start_main(monkeypatch, root, '[{"dir":"3","id":"x"},{"dir":"16","search":true}]')
+
+    # Both grabs ran, and the first already saw slot 16 published as search
+    # with none of its camera frames left.
+    assert seen == [({"3": "camera", "16": "search"}, [])] * 2
+    assert _frame_names(root / "3") == ["000.jpg", "001.jpg"]
+
+
+def _entry(kind):
+    return {"state": "active", "lively": None, "kind": kind}
+
+
+CAMERA_16 = '[{"dir":"16","id":"x"}]'
+SEARCH_16 = '[{"dir":"16","search":true}]'
+
+
+@pytest.mark.parametrize(
+    ("previous", "feeds", "kept"),
+    [
+        pytest.param(json.dumps({"16": _entry("camera")}), SEARCH_16, False, id="camera-to-search"),
+        pytest.param(json.dumps({"16": _entry("search")}), CAMERA_16, False, id="search-to-camera"),
+        pytest.param(
+            '{"16":{"state":"active","lively":null}}', SEARCH_16, False, id="old-to-search"
+        ),
+        pytest.param(None, SEARCH_16, False, id="absent-to-search"),
+        pytest.param(
+            '{"16":{"state":"active","lively":null}}', CAMERA_16, True, id="old-to-camera"
+        ),
+        pytest.param(None, CAMERA_16, True, id="absent-to-camera"),
+        pytest.param(json.dumps({"16": _entry("camera")}), CAMERA_16, True, id="camera-to-camera"),
+        pytest.param(json.dumps({"16": _entry("search")}), SEARCH_16, True, id="search-to-search"),
+        pytest.param('{"16":', SEARCH_16, False, id="malformed-to-search"),
+        pytest.param('{"16":', CAMERA_16, True, id="malformed-to-camera"),
+        pytest.param('[{"kind":"search"}]', CAMERA_16, True, id="non-object-to-camera"),
+        pytest.param('{"16":{"kind":"lamp"}}', CAMERA_16, True, id="unknown-kind-to-camera"),
+    ],
+)
+def test_startup_retires_frames_across_a_search_transition(
+    monkeypatch, tmp_path, previous, feeds, kept
+):
+    root = _sense_root(tmp_path)
+    if previous is not None:
+        (root / "status.json").write_text(previous, encoding="utf-8")
+    _slot_frames(root / "16")
+    cycles = []
+
+    def cycle(feeds, states, *args, **kwargs):
+        cycles.append((_published_kinds(root), _frame_names(root / "16")))
+
+    _start_main(monkeypatch, root, feeds, run_cycle=cycle)
+
+    configured = "search" if "search" in feeds else "camera"
+    frames = ["000.jpg", "001.jpg"] if kept else []
+    assert cycles == [({"16": configured}, frames)]
+
+
+def test_startup_publishes_every_configured_feed_before_the_first_cycle(monkeypatch, tmp_path):
+    root = _sense_root(tmp_path)
+    published = []
+
+    def cycle(*args, **kwargs):
+        published.append(sorted(p.name for p in root.iterdir()))
+        published.append(json.loads((root / "status.json").read_text(encoding="utf-8")))
+
+    _start_main(
+        monkeypatch, root, '[{"dir":"3","id":"x"},{"dir":"16","search":true}]', run_cycle=cycle
+    )
+
+    assert published == [
+        ["README.md", "status.json"],
+        {
+            "3": {"state": "active", "lively": None, "kind": "camera"},
+            "16": {
+                "state": "active",
+                "lively": None,
+                "kind": "search",
+                "search": None,
+                "word_source": None,
+                "video_id": None,
+                "result": None,
+            },
+        },
+    ]
+
+
+def test_a_moved_search_slot_is_named_in_the_readme_before_any_grab(monkeypatch, tmp_path):
+    root = _sense_root(tmp_path)
+    (root / "status.json").write_text(
+        json.dumps({"15": _entry("camera"), "16": _entry("search")}), encoding="utf-8"
+    )
+    sense.write_readme(root, "16", 10, 144)
+    seen = []
+
+    def look(*args, **kwargs):
+        seen.append((root / "README.md").read_text(encoding="utf-8"))
+        return None
+
+    monkeypatch.setattr(sense, "grab_feed", look)
+    monkeypatch.setattr(sense, "grab_search_feed", look)
+
+    _start_main(monkeypatch, root, '[{"dir":"15","search":true},{"dir":"16","id":"x"}]')
+
+    moved = README_FEEDS_144_EVERY_10 + README_SEARCH_16.replace("directory 16", "directory 15")
+    assert seen == [moved, moved]
+
+
+def test_retiring_frames_unlinks_symlinks_and_never_follows_them(tmp_path):
+    root = _sense_root(tmp_path)
+    feed_dir = root / "16"
+    _slot_frames(feed_dir, count=1)
+    target = tmp_path / "elsewhere.jpg"
+    target.write_bytes(b"not sense's")
+    (feed_dir / "001.jpg").symlink_to(target)
+    (feed_dir / "notes.txt").write_bytes(b"kept")
+
+    sense.retire_changed_kinds(root, [{"dir": "16", "search": True}], {"16": "camera"})
+
+    assert sorted(p.name for p in feed_dir.iterdir()) == ["notes.txt"]
+    assert target.read_bytes() == b"not sense's"
+
+
+def test_retiring_frames_unlinks_a_symlinked_feed_directory(tmp_path):
+    root = _sense_root(tmp_path)
+    outside = tmp_path / "outside"
+    _slot_frames(outside)
+    (root / "16").symlink_to(outside, target_is_directory=True)
+
+    sense.retire_changed_kinds(root, [{"dir": "16", "id": "x"}], {"16": "search"})
+
+    assert not (root / "16").exists() and not (root / "16").is_symlink()
+    assert _frame_names(outside) == ["000.jpg", "001.jpg"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b"", id="empty"),
+        pytest.param(b"{", id="truncated"),
+        pytest.param(b"[]", id="list"),
+        pytest.param(b'"camera"', id="string"),
+        pytest.param(b"\xff\xfe", id="undecodable"),
+        pytest.param(b"[" * 30_000 + b"]" * 30_000, id="deeply-nested"),
+        pytest.param(b'{"16":{"kind":"search"}}' + b" " * 70_000, id="over-cap"),
+    ],
+)
+def test_a_malformed_previous_status_has_no_kinds(tmp_path, body):
+    (tmp_path / "status.json").write_bytes(body)
+    assert sense.previous_kinds(tmp_path) == {}
+
+
+def test_previous_kinds_keeps_only_recognised_kinds(tmp_path):
+    (tmp_path / "status.json").write_text(
+        '{"1":{"kind":"camera"},"2":{"kind":"search"},"3":{"kind":"lamp"},"4":{},"5":"camera",'
+        '"6":{"kind":null}}',
+        encoding="utf-8",
+    )
+    assert sense.previous_kinds(tmp_path) == {"1": "camera", "2": "search"}
+
+
+def test_previous_kinds_does_not_follow_a_symlinked_status(tmp_path):
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text('{"16":{"kind":"search"}}', encoding="utf-8")
+    root = _sense_root(tmp_path)
+    (root / "status.json").symlink_to(elsewhere)
+    assert sense.previous_kinds(root) == {}
+
+
+# the stamp font
+
+
+def test_the_sense_image_installs_the_stamp_font():
+    dockerfile = (Path(__file__).resolve().parent.parent / "Dockerfile.sense").read_text(
+        encoding="utf-8"
+    )
+    install = [line for line in dockerfile.splitlines() if "apt-get install" in line]
+    assert len(install) == 1
+    assert "fonts-dejavu-core" in install[0].split()
+    assert "ffmpeg" in install[0].split()
+    assert sense.STAMP_FONT.startswith("/usr/share/fonts/truetype/dejavu/")
+
+
+def test_env_example_has_one_search_slot_at_16():
+    with open(".env.example", "r", encoding="utf-8") as f:
+        line = next(x for x in f.read().splitlines() if x.startswith("SENSE_FEEDS="))
+    feeds = sense.load_feeds(line.split("=", 1)[1])
+    searches = [feed for feed in feeds if feed.get("search")]
+    assert len(searches) == 1
+    assert searches[0]["dir"] == "16"

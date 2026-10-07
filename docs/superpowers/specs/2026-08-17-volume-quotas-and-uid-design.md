@@ -1,6 +1,6 @@
 # Volume Quotas and Non-Colliding UID — Design
 
-**Status:** approved design, ready for implementation planning
+**Status:** approved design, ready for implementation planning; planned 2026-10-03, amended 2026-10-04: Phase 1c superseded by the retention ruling; the migration superseded by the fresh start; `/build` in the layout
 **Date:** 2026-08-17
 **Origin:** `docs/security-audit-2026-08-17.md`, findings D1 and the structural addendum item 2.
 

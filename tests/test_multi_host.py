@@ -14,6 +14,18 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import build_compose  # noqa: E402
 import compose_text  # noqa: E402
 
+SOURCE_ROOT = "${AURORA_VOLUMES_DIR:-./volumes}"
+
+
+def _image(name: str) -> str:
+    """The bind source of one bounded image's data/ directory."""
+    return f"{SOURCE_ROOT}/{name}/data"
+
+
+def _mounts(text: str, service: str) -> list[tuple[str, str, bool]]:
+    """One service's (source, target, read_only) mounts, sorted."""
+    return sorted(compose_text.mount_flags(compose_text.services(text)[service]))
+
 
 def _write_env(tmp_path: Path, body: str) -> Path:
     source = tmp_path / ".env"
@@ -124,12 +136,13 @@ def test_the_generated_override_is_not_committed() -> None:
     assert "docker-compose.override.yml" in ignored
 
 
-def test_verification_runs_against_a_single_host_stack() -> None:
+def test_verification_runs_the_override_it_generates_into_its_scratch_root() -> None:
     script = (ROOT / "scripts/verify_container.sh").read_text(encoding="utf-8")
-    pin = "export COMPOSE_FILE=docker-compose.yml"
+    pin = 'export COMPOSE_FILE="docker-compose.yml:$VERIFY_ROOT/override.yml"'
 
     assert pin in script
     assert script.index(pin) < script.index("docker compose build")
+    assert "docker-compose.override.yml" not in script
 
 
 def test_host_ports_are_offset_by_ten_per_host() -> None:
@@ -156,11 +169,14 @@ def test_two_hosts_generate_the_second_host_services() -> None:
         assert absent not in text
 
 
-def test_two_hosts_generate_the_second_host_volumes() -> None:
-    text = build_compose.build_text(2)
+def test_two_hosts_bind_the_second_host_images() -> None:
+    services = compose_text.services(build_compose.build_text(2))
+    sources = {
+        source for body in services.values() for source, _, _ in compose_text.mount_flags(body)
+    }
 
-    for volume in ("transcripts_2", "llm_sock_2", "llm_console_2", "telemetry_2", "stage_state_2"):
-        assert f"  {volume}: {{}}" in text
+    for image in ("transcripts_2", "llm_sock_2", "llm_console_2", "telemetry_2", "stage_state_2"):
+        assert _image(image) in sources
 
 
 def test_three_hosts_generate_both_further_hosts() -> None:
@@ -177,9 +193,10 @@ def test_three_hosts_generate_both_further_hosts() -> None:
 
 
 def test_the_second_recorder_carries_its_own_upstream_and_transcripts() -> None:
-    # Each mount is pinned as a whole line. A bare substring would also match a
-    # read-only variant of the same mount, and a recorder that cannot write its
-    # transcripts or bind its socket is a host that never reaches a model.
+    # Each mount is pinned with its flag. A source and target alone would also
+    # match a read-only variant of the same mount, and a recorder that cannot
+    # write its transcripts or bind its socket is a host that never reaches a
+    # model.
     text = build_compose.build_text(2)
     block = _override_block(text, "recorder_2")
 
@@ -187,9 +204,11 @@ def test_the_second_recorder_carries_its_own_upstream_and_transcripts() -> None:
     assert "      LLM_API_KEY: ${LLM_API_KEY:-}\n" in block
     assert "      HOST_LLM_BASE_URL: ${HOST2_LLM_BASE_URL:-}\n" in block
     assert "      HOST_LLM_API_KEY: ${HOST2_LLM_API_KEY:-}\n" in block
-    assert "      - transcripts_2:/transcripts\n" in block
-    assert "      - llm_sock_2:/llm/sock\n" in block
-    assert "      - llm_console_2:/llm/console:ro\n" in block
+    assert _mounts(text, "recorder_2") == [
+        (_image("llm_console_2"), "/llm/console", True),
+        (_image("llm_sock_2"), "/llm/sock", False),
+        (_image("transcripts_2"), "/transcripts", False),
+    ]
 
 
 def test_each_generated_recorder_is_told_its_own_hosts_console() -> None:
@@ -207,10 +226,13 @@ def test_the_second_stage_reads_its_own_lineage_and_the_shared_diode() -> None:
     text = build_compose.build_text(2)
     block = _override_block(text, "stage_2")
 
-    assert "      - transcripts_2:/transcripts:ro\n" in block
-    assert "      - telemetry_2:/telemetry:ro\n" in block
-    assert "      - diode:/diode:ro\n" in block
-    assert "      - stage_state_2:/stage-state\n" in block
+    assert _mounts(text, "stage_2") == [
+        (_image("diode"), "/diode", True),
+        (f"{SOURCE_ROOT}/sense", "/sense", True),
+        (_image("stage_state_2"), "/stage-state", False),
+        (_image("telemetry_2"), "/telemetry", True),
+        (_image("transcripts_2"), "/transcripts", True),
+    ]
     assert "      SENSE_DIR: /sense\n" in block
 
 
@@ -237,7 +259,9 @@ def test_each_generated_stage_serves_the_stream_page_alone() -> None:
         assert "networks: [stream]" in _override_block(text, f"stage_{n}")
 
 
-def test_each_generated_console_carries_its_hosts_token_and_nothing_else() -> None:
+def test_each_generated_console_carries_its_hosts_token_and_warning_threshold_and_nothing_else() -> (
+    None
+):
     services = compose_text.services(build_compose.build_text(3))
 
     for n in (2, 3):
@@ -247,7 +271,9 @@ def test_each_generated_console_carries_its_hosts_token_and_nothing_else() -> No
             "TRANSCRIPT_DIR": "/transcripts",
             "DIODE_DIR": "/diode",
             "TELEMETRY_DIR": "/telemetry",
+            "SENSE_DIR": "/sense",
             "STAGE_CONSOLE_TOKEN": build_compose.fallback(n, "STAGE_CONSOLE_TOKEN"),
+            "AURORA_VOLUME_WARN_PERCENT": build_compose.fallback(n, "AURORA_VOLUME_WARN_PERCENT"),
         }
 
 
@@ -257,9 +283,10 @@ def test_each_generated_console_reads_its_own_lineage_and_the_shared_diode_read_
     for n in (2, 3):
         mounts = compose_text.mount_flags(services[f"stage_console_{n}"])
         assert sorted(mounts) == [
-            ("diode", "/diode", True),
-            (f"telemetry_{n}", "/telemetry", True),
-            (f"transcripts_{n}", "/transcripts", True),
+            (_image("diode"), "/diode", True),
+            (f"{SOURCE_ROOT}/sense", "/sense", True),
+            (_image(f"telemetry_{n}"), "/telemetry", True),
+            (_image(f"transcripts_{n}"), "/transcripts", True),
         ]
 
 
@@ -275,7 +302,11 @@ def test_each_generated_console_runs_from_the_stage_image_after_its_stage() -> N
 
 def test_no_generated_service_reaches_the_state_volume() -> None:
     # The stage never mounts /state; nor does any viewer.
-    assert "state:/state" not in build_compose.build_text(4)
+    services = compose_text.services(build_compose.build_text(4))
+    for name, body in services.items():
+        for source, target, _ in compose_text.mount_flags(body):
+            assert target != "/state", f"{name} mounts /state"
+            assert source != _image("state"), f"{name} mounts the state image"
 
 
 def test_the_generated_override_carries_no_environment_value(monkeypatch) -> None:
@@ -291,33 +322,35 @@ def test_the_generated_override_carries_no_environment_value(monkeypatch) -> Non
 
 
 def test_the_agent_service_gains_each_further_host_mount() -> None:
-    # Whole lines, flag field included. The socket directory is read-only so
-    # the agent cannot unlink or shadow another host's socket; the console and
-    # telemetry mounts must stay writable, and a bare substring check would be
+    # Flag field included. The socket directory is read-only so the agent
+    # cannot unlink or shadow another host's socket; the console and telemetry
+    # mounts must stay writable, and a source and target alone would be
     # satisfied by a read-only variant of either.
-    text = build_compose.build_text(3)
-    block = _override_block(text, "agent")
+    mounts = _mounts(build_compose.build_text(3), "agent")
 
     for n in (2, 3):
-        assert f"      - llm_sock_{n}:/llm/sock{n}:ro\n" in block
-        assert f"      - llm_console_{n}:/llm/console{n}\n" in block
-        assert f"      - telemetry_{n}:/telemetry{n}\n" in block
+        assert (_image(f"llm_sock_{n}"), f"/llm/sock{n}", True) in mounts
+        assert (_image(f"llm_console_{n}"), f"/llm/console{n}", False) in mounts
+        assert (_image(f"telemetry_{n}"), f"/telemetry{n}", False) in mounts
 
 
 def test_the_agent_service_gains_a_working_tree_for_each_further_host() -> None:
     text = build_compose.build_text(3)
 
-    assert "- /work2:size=4g,uid=1000,gid=1000" in text
-    assert "- /work3:size=4g,uid=1000,gid=1000" in text
+    assert "- /work2:size=4g,uid=65532,gid=65532" in text
+    assert "- /work3:size=4g,uid=65532,gid=65532" in text
 
 
 def test_the_agent_service_does_not_restate_its_own_mounts() -> None:
     # Compose appends list entries, so restating host 1's mounts would duplicate
     # them. The override adds and never replaces.
     text = build_compose.build_text(2)
+    base = compose_text.services((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    own = {target for _, target, _ in compose_text.mount_flags(base["agent"])}
+    added = {target for _, target, _ in _mounts(text, "agent")}
 
-    assert "- llm_sock:/llm/sock:ro" not in text
-    assert "- state:/state" not in text
+    assert own, "the base agent mounts nothing"
+    assert not own & added, f"the override restates {sorted(own & added)}"
     assert "- /work:size=8g" not in text
 
 
@@ -335,7 +368,7 @@ def test_agent_memory_and_trees_scale_with_hosts(count: int, mem: int) -> None:
     text = build_compose.build_text(count)
     assert f"    mem_limit: {mem}g\n" in _override_block(text, "agent")
     for n in range(2, count + 1):
-        assert f"- /work{n}:size=4g,uid=1000,gid=1000" in text
+        assert f"- /work{n}:size=4g,uid=65532,gid=65532" in text
     assert "size=8g" not in text
     resources = build_compose.agent_resources(count)
     assert resources.mem_gib == mem
@@ -1189,12 +1222,12 @@ def test_the_agent_patch_extends_the_work_tmpfs_list(count: int) -> None:
     # uses the list form, so the base /work entry survives the merge.
     patch = compose_text.services(build_compose.build_text(count))["agent"]
     assert isinstance(patch["tmpfs"], list)
-    assert patch["tmpfs"] == [f"/work{n}:size=4g,uid=1000,gid=1000" for n in range(2, count + 1)]
+    assert patch["tmpfs"] == [f"/work{n}:size=4g,uid=65532,gid=65532" for n in range(2, count + 1)]
     merged = _merged(count)["agent"]["tmpfs"]
-    assert "/work:size=8g,uid=1000,gid=1000" in merged
+    assert "/work:size=8g,uid=65532,gid=65532" in merged
     assert "/tmp" in merged
     for n in range(2, count + 1):
-        assert f"/work{n}:size=4g,uid=1000,gid=1000" in merged
+        assert f"/work{n}:size=4g,uid=65532,gid=65532" in merged
 
 
 @pytest.mark.parametrize("count", [2, 4, build_compose.MAX_HOSTS])

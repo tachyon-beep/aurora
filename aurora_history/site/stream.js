@@ -896,7 +896,7 @@ export async function goTo(target, opts) {
   setLoading(describeTarget(target));
   let page;
   try {
-    page = await api(
+    page = options.page || await api(
       query("/api/stream", { host: S.host, rev: S.rev, ...targetParams(target), limit: STREAM_PAGE }),
       { channel: "target" },
     );
@@ -1000,6 +1000,7 @@ export function showEmptyHost() {
   const row = hostRow(S.host);
   if (row && row.status === "no_token") lines.push(noTokenText(S.host));
   else if (row && row.status === "unreachable") lines.push(`Host ${S.host}'s console is unreachable.`);
+  else if (row && row.status === "world_changed") lines.push(`Host ${S.host}'s index was built from an earlier world. ${row.detail || ""}`);
   else if (row && row.indexing) lines.push("Indexing is in progress; Check for new records shows entries as they are indexed.");
   showPanel(`Host ${S.host}`, lines, [button("btn", "Check for new records", checkNew), ...otherHostButtons()]);
 }

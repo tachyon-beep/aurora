@@ -11,8 +11,14 @@ import pytest
 import proxy
 from aurora_history import sources
 from aurora_history.fixtures import ARCHIVE_NAME, LIVE_NAME, UNREADABLE_LINE, build_fixture
-from aurora_history.indexer import ARCHIVE_NOT_FOUND, WAIT_FOR_ARCHIVE_SECONDS, Indexer
+from aurora_history.indexer import (
+    ARCHIVE_NOT_FOUND,
+    STALE_TEMP_SECONDS,
+    WAIT_FOR_ARCHIVE_SECONDS,
+    Indexer,
+)
 from aurora_history.records import entry_key
+from aurora_history.server import host_status
 from aurora_history.sources import DirectorySource, SourceUnavailable
 from aurora_history.store import Store
 from tests.test_history_summaries import Clock
@@ -1316,3 +1322,341 @@ def test_segment_inventory_changes_still_make_a_new_segments_manifest(host):
     assert indexer.cycle()["changed"] is True
     second = _rows(host.store, "SELECT segments FROM revisions ORDER BY id DESC LIMIT 1")[0]
     assert second["segments"] != first["segments"]
+
+
+# One world per index.
+
+
+def _reset_world(host: Host, *lines: bytes, folder: bool = True) -> None:
+    """The experiment reset: every archive and note gone, and a fresh live file."""
+    for path in host.fixture.transcripts.iterdir():
+        path.unlink()
+    for path in host.tombstones.iterdir():
+        path.unlink()
+    if not folder:
+        host.tombstones.rmdir()
+    _append(host.live, *lines)
+
+
+@pytest.mark.parametrize("folder", [True, False], ids=["empty-folder", "no-folder"])
+def test_a_reset_world_stops_the_index_after_the_wait(host, folder):
+    clock = Clock(1_000_000.0)
+    indexer = host.indexer(clock=clock)
+    first = indexer.cycle()
+    keys = _keys(host.store)
+    notes = _tombstone_rows(host.store)
+    segments = _rows(host.store, "SELECT * FROM segments ORDER BY name")
+    _reset_world(host, _extra(1), _extra(2), folder=folder)
+
+    held = indexer.cycle()
+    assert held["error"] is None and held["world_changed"] is False
+    assert held["new_entries"] == 0 and held["revision"] == first["revision"]
+    clock.now += WAIT_FOR_ARCHIVE_SECONDS - 1
+    assert indexer.cycle()["world_changed"] is False
+    assert _keys(host.store) == keys
+    assert _tombstone_rows(host.store) == notes
+    assert _rows(host.store, "SELECT * FROM segments ORDER BY name") == segments
+
+    clock.now += 1
+    stopped = indexer.cycle()
+
+    assert stopped["world_changed"] is True
+    assert stopped["error"]["reason"] == "world_changed"
+    assert str(host.state) in stopped["error"]["detail"]
+    assert stopped["new_entries"] == 0 and stopped["revision"] == first["revision"]
+    assert _keys(host.store) == keys and _tombstone_rows(host.store) == notes
+    assert host_status(stopped) == {"status": "world_changed", "detail": stopped["error"]["detail"]}
+    restarted = host.indexer(clock=clock)
+    assert restarted.state()["world_changed"] is True
+    assert restarted.cycle()["world_changed"] is True
+
+    fresh = Indexer(Store(host.root / "aside" / "index.sqlite"), host.source, host.root / "aside")
+    result = fresh.cycle()
+    assert result["world_changed"] is False and result["error"] is None
+    assert result["new_entries"] == 2
+
+
+def test_a_first_rotation_with_no_notes_left_is_not_taken_for_a_new_world(host):
+    (host.fixture.transcripts / ARCHIVE_NAME).unlink()
+    clock = Clock(1_000_000.0)
+    indexer = host.indexer(clock=clock)
+    indexer.cycle()
+    for path in host.tombstones.iterdir():
+        path.unlink()
+    indexer.cycle()
+    generation = host.live.read_bytes()
+    host.live.write_bytes(b"")
+    _append(host.live, _extra(1))
+
+    held = indexer.cycle()
+    assert held["world_changed"] is False and held["new_entries"] == 0
+    clock.now += WAIT_FOR_ARCHIVE_SECONDS - 1
+    assert indexer.cycle()["world_changed"] is False
+    _archive(host, generation)
+
+    result = indexer.cycle()
+
+    assert result["world_changed"] is False and result["error"] is None
+    assert result["new_entries"] == 1
+    clock.now += WAIT_FOR_ARCHIVE_SECONDS
+    assert indexer.cycle()["world_changed"] is False
+
+
+def test_a_reset_world_that_already_rotated_is_still_caught(host):
+    (host.fixture.transcripts / ARCHIVE_NAME).unlink()
+    clock = Clock(1_000_000.0)
+    indexer = host.indexer(clock=clock)
+    first = indexer.cycle()
+    keys = _keys(host.store)
+    _reset_world(host, _extra(1), _extra(2))
+    _archive(host, host.live.read_bytes())
+    host.live.write_bytes(b"")
+    _append(host.live, _extra(3))
+
+    assert indexer.cycle()["world_changed"] is False
+    clock.now += WAIT_FOR_ARCHIVE_SECONDS
+    stopped = indexer.cycle()
+
+    assert stopped["world_changed"] is True
+    assert stopped["revision"] == first["revision"] and _keys(host.store) == keys
+
+
+def test_notes_that_cannot_be_listed_keep_the_hold_and_are_reported(host):
+    class Unlisted(_PassThrough):
+        listing = False
+
+        def list_tombstones(self):
+            if not self.listing:
+                raise SourceUnavailable("unreachable", "notes unavailable")
+            return self.inner.list_tombstones()
+
+    clock = Clock(1_000_000.0)
+    source = Unlisted(host.source)
+    source.listing = True
+    indexer = Indexer(host.store, source, host.state / "segments", clock=clock)
+    first = indexer.cycle()
+    keys = _keys(host.store)
+    _reset_world(host, _extra(1))
+    source.listing = False
+
+    held = indexer.cycle()
+    assert held["world_changed"] is False and held["new_entries"] == 0
+    assert held["errors"]["tombstones"] == {"reason": "unreachable", "detail": "notes unavailable"}
+    assert host_status(held)["status"] == "unreachable"
+    clock.now += 2 * WAIT_FOR_ARCHIVE_SECONDS
+    assert indexer.cycle()["world_changed"] is False
+    assert _keys(host.store) == keys and indexer.cycle()["revision"] == first["revision"]
+
+    source.listing = True
+    assert indexer.cycle()["world_changed"] is False
+    clock.now += WAIT_FOR_ARCHIVE_SECONDS
+    assert indexer.cycle()["world_changed"] is True
+
+
+def test_a_live_file_with_no_first_line_holds_without_counting(host):
+    clock = Clock(1_000_000.0)
+    indexer = host.indexer(clock=clock)
+    first = indexer.cycle()
+    notes = _tombstone_rows(host.store)
+    _reset_world(host)
+    host.live.unlink(missing_ok=True)
+
+    for _ in range(3):
+        result = indexer.cycle()
+        assert result["world_changed"] is False and result["error"] is None
+        clock.now += WAIT_FOR_ARCHIVE_SECONDS
+    assert _tombstone_rows(host.store) == notes and result["revision"] == first["revision"]
+
+    _append(host.live, _extra(1))
+    assert indexer.cycle()["world_changed"] is False
+    clock.now += WAIT_FOR_ARCHIVE_SECONDS
+    assert indexer.cycle()["world_changed"] is True
+
+
+def test_an_empty_live_file_restarts_the_wait(host):
+    clock = Clock(1_000_000.0)
+    indexer = host.indexer(clock=clock)
+    indexer.cycle()
+    _reset_world(host, _extra(1))
+    assert indexer.cycle()["world_changed"] is False
+    host.live.write_bytes(b"")
+    clock.now += WAIT_FOR_ARCHIVE_SECONDS
+    assert indexer.cycle()["world_changed"] is False
+
+    _append(host.live, _extra(2))
+    assert indexer.cycle()["world_changed"] is False
+    clock.now += WAIT_FOR_ARCHIVE_SECONDS - 1
+    assert indexer.cycle()["world_changed"] is False
+    clock.now += 1
+    assert indexer.cycle()["world_changed"] is True
+
+
+def test_a_live_file_that_cannot_be_read_lets_no_reset_world_in(host):
+    class NoLive(_PassThrough):
+        failing = False
+
+        def read_live(self, offset, max_bytes):
+            if self.failing:
+                raise SourceUnavailable("unreachable", "live file unavailable")
+            return self.inner.read_live(offset, max_bytes)
+
+    (host.fixture.transcripts / ARCHIVE_NAME).unlink()
+    source = NoLive(host.source)
+    indexer = Indexer(host.store, source, host.state / "segments")
+    indexer.cycle()
+    keys = _keys(host.store)
+    segments = _rows(host.store, "SELECT * FROM segments ORDER BY name")
+    _reset_world(host, _extra(1))
+    _archive(host, host.live.read_bytes())
+    source.failing = True
+
+    for _ in range(2):
+        result = indexer.cycle()
+        assert result["world_changed"] is False and result["new_entries"] == 0
+        assert result["errors"]["live"] == {
+            "reason": "unreachable",
+            "detail": "live file unavailable",
+        }
+    assert _keys(host.store) == keys
+    assert _rows(host.store, "SELECT * FROM segments ORDER BY name") == segments
+
+
+def test_a_replaced_transcript_volume_with_its_notes_is_the_same_world(host):
+    clock = Clock(1_000_000.0)
+    indexer = host.indexer(clock=clock)
+    indexer.cycle()
+    _replace_volume(host, _extra(1))
+
+    assert indexer.cycle()["waiting_for_archive"] is True
+    clock.now += WAIT_FOR_ARCHIVE_SECONDS
+    result = indexer.cycle()
+
+    assert result["world_changed"] is False and result["new_entries"] == 1
+
+
+# The archive cache.
+
+
+def _rotate(host: Host, indexer: Indexer, stamp: str, *lines: bytes) -> dict:
+    _archive(host, host.live.read_bytes(), stamp=stamp)
+    host.live.write_bytes(b"")
+    _append(host.live, *lines)
+    return indexer.cycle()
+
+
+def _copies(host: Host) -> list[str]:
+    return sorted(p.name for p in (host.state / "segments").glob("*.jsonl"))
+
+
+def test_the_cache_keeps_to_its_budget_and_fetches_a_removed_copy_again(host):
+    source = _CountingFetches(host.source)
+    indexer = Indexer(host.store, source, host.state / "segments", cache_bytes=1)
+    indexer.cycle()
+    _rotate(host, indexer, NEXT_STAMP, _extra(1), _extra(2))
+    third = "20260928_140000"
+    _rotate(host, indexer, third, _extra(3))
+    newest = [name for name in _copies(host)]
+    assert len(newest) == 1 and third in newest[0]
+
+    rows = _rows(host.store, "SELECT seq, sha FROM entries ORDER BY seq")
+    with closing(host.store.connect()) as conn:
+        assert _sha(indexer.raw_line(conn, 1)) == rows[0]["sha"]
+        assert source.fetched.count(ARCHIVE_NAME) == 2
+        assert _copies(host) == [f"{ARCHIVE_NAME}.jsonl"]
+        for row in rows:
+            assert _sha(indexer.raw_line(conn, row["seq"])) == row["sha"]
+    assert not list((host.state / "segments").glob("*.part"))
+    assert not list((host.state / "segments").glob("*.tmp"))
+
+
+def test_the_least_recently_read_copy_is_removed_first(host):
+    indexer = host.indexer()
+    indexer.cycle()
+    _rotate(host, indexer, NEXT_STAMP, _extra(1))
+    _rotate(host, indexer, "20260928_140000", _extra(2))
+    segments = host.state / "segments"
+    first, second, third = (segments / name for name in _copies(host))
+    for age, path in ((300, first), (200, second), (100, third)):
+        os.utime(path, (path.stat().st_mtime - age,) * 2)
+    budget = first.stat().st_size + third.stat().st_size + 1
+    reader = host.indexer(cache_bytes=budget)
+    with closing(host.store.connect()) as conn:
+        reader.raw_line(conn, 1)
+    reader._prune()
+
+    assert first.exists() and third.exists() and not second.exists()
+
+
+def test_the_copy_of_an_archive_no_longer_listed_is_never_removed(host):
+    indexer = host.indexer(cache_bytes=1)
+    indexer.cycle()
+    (host.fixture.transcripts / ARCHIVE_NAME).unlink()
+    indexer.cycle()
+    _rotate(host, indexer, NEXT_STAMP, _extra(1))
+
+    assert f"{ARCHIVE_NAME}.jsonl" in _copies(host)
+    with closing(host.store.connect()) as conn:
+        expected = _rows(host.store, "SELECT sha FROM entries WHERE seq = 1")[0]["sha"]
+        assert _sha(indexer.raw_line(conn, 1)) == expected
+
+
+def test_a_copy_is_kept_when_the_source_has_just_stopped_listing_its_archive(host):
+    indexer = host.indexer()
+    indexer.cycle()
+    _rotate(host, indexer, NEXT_STAMP, _extra(1))
+    (host.fixture.transcripts / ARCHIVE_NAME).unlink()
+    (row,) = _rows(host.store, "SELECT present FROM segments WHERE name = ?", ARCHIVE_NAME)
+    assert row["present"] == 1
+    old = indexer.cache_path(ARCHIVE_NAME)
+    os.utime(old, (old.stat().st_mtime - 100,) * 2)
+
+    indexer.cache_bytes = 1
+    indexer._prune()
+
+    assert old.exists()
+
+
+def test_a_restored_copy_is_read_even_when_pruned_before_the_read(host):
+    indexer = host.indexer()
+    indexer.cycle()
+    indexer.cache_path(ARCHIVE_NAME).unlink()
+
+    def prune_everything(keep=None):
+        for path in (host.state / "segments").glob("*.jsonl"):
+            path.unlink()
+
+    indexer._prune = prune_everything
+    expected = _rows(host.store, "SELECT sha FROM entries WHERE seq = 1")[0]["sha"]
+    with closing(host.store.connect()) as conn:
+        assert _sha(indexer.raw_line(conn, 1)) == expected
+
+
+def test_a_removed_copy_whose_archive_changed_is_not_fetched_back(host):
+    indexer = host.indexer()
+    indexer.cycle()
+    indexer.cache_path(ARCHIVE_NAME).unlink()
+    archive = host.fixture.transcripts / ARCHIVE_NAME
+    data = bytearray(archive.read_bytes())
+    data[-5] ^= 0xFF
+    archive.write_bytes(bytes(data))
+
+    with closing(host.store.connect()) as conn:
+        with pytest.raises(LookupError, match="changed since it was indexed"):
+            indexer.raw_line(conn, 1)
+    assert not indexer.cache_path(ARCHIVE_NAME).exists()
+    assert not list((host.state / "segments").glob(f"{ARCHIVE_NAME}.*.*"))
+
+
+def test_a_stale_download_temporary_is_removed(host):
+    indexer = host.indexer()
+    indexer.cycle()
+    segments = host.state / "segments"
+    stale, fresh = segments / f"{ARCHIVE_NAME}.x.part", segments / f"{ARCHIVE_NAME}.y.tmp"
+    stale.write_bytes(b"x")
+    fresh.write_bytes(b"y")
+    old = stale.stat().st_mtime - STALE_TEMP_SECONDS - 1
+    os.utime(stale, (old, old))
+
+    indexer.cycle()
+
+    assert not stale.exists() and fresh.exists()
