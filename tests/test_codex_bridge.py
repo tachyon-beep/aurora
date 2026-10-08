@@ -109,7 +109,7 @@ def test_original_caller_disconnect_cancels_cli_through_recorder(tmp_path, monke
 def test_closed_output_pipes_still_honor_cancellation_and_hold_future_calls(tmp_path):
     before = """
 print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':'{\"content\":\"ok\",\"tool_calls\":[]}'}}))
-print(json.dumps({'type':'turn.completed'}))
+print(json.dumps({'type':'turn.completed','usage':{'input_tokens':0,'output_tokens':0}}))
 sys.stdout.flush()
 os.close(1)
 os.close(2)

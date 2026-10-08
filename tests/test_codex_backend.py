@@ -233,7 +233,7 @@ def test_disconnect_and_shutdown_release_capacity(tmp_path):
     backend.close()
     with pytest.raises(BackendError) as error:
         backend.complete(REQUEST)
-    assert error.value.status == 499
+    assert error.value.status == 503
 
 
 def test_thirty_adjustable_workers_have_bounded_backpressure_and_cleanup(tmp_path):

@@ -29,7 +29,23 @@ Vision, temperature, top-p, seed, output-token caps and other unsupported fields
 return 400 before spawning. Unsupported stream declarations are refused early.
 `exec` does not provide an established hard output-token/billing ceiling; byte,
 CPU, memory and wall-clock limits are resource controls. Admission token budgets
-are retained, and actual CLI usage replaces reservations when it is available.
+are retained, and validated CLI usage replaces reservations. Missing or invalid
+usage fails the completion and holds subsequent execution. Only a refusal proven
+to precede execution refunds a reservation; an HTTP error alone proves nothing.
+Unresolved declared-stream reservations survive hourly and rolling-window expiry,
+including deletion and redeclaration. Late known usage is charged in the hour
+and rolling window of settlement. Successfully settled usage still ages out.
+
+Accounting and operator holds remain in memory: restarting a recorder resets its
+ledger and restarting the bridge clears its hold. Pools remain per recorder;
+`core.sock` has no token budget. Other already-running requests may incur usage
+after a hold is raised, and killing the local CLI does not establish that remote
+generation or billing stopped. Context clipping, 1,000 turns per incarnation,
+watchdog restarts and caller/provider retries supply no cumulative account or run
+spend ceiling. A durable account-wide ledger and an explicit run policy are not
+implemented. **Live agent launch remains blocked pending an operator decision on
+these limits or a separately reviewed durable run policy.** No hard output-cost
+cap is claimed.
 
 Streaming emits pending comments, followed by buffered SSE after the complete
 assistant response has been validated. It does not provide token-by-token
@@ -101,7 +117,8 @@ confirms his separate-account login and authorizes a controlled live smoke.
    first. Make one benign text request over `core.sock`, then one function-call
    request whose tool is represented as data; confirm usage, schema, process
    cleanup and model entitlement. Start one Aurora host only after those checks.
-   No population of 5–30 agents is authorized by this checkpoint.
+   Agent launch remains blocked by the accounting/run-policy decision above;
+   no population of 5–30 agents is authorized by this checkpoint.
 
 The singleton bridge enforces `CODEX_MAX_CONCURRENT` (1–30) and
 `CODEX_MAX_WAITING` (0–60) across all recorders; connection admission is bounded
@@ -113,6 +130,19 @@ measurement; 30 fake workers passing is not evidence that 30 real models are
 sustainable. Original per-host workspace/memory allocations remain unchanged:
 the existing agent formula requests 132 GiB for 30 hosts, before bridge and other
 services. Capacity must be checked before provisioning that population.
+
+Keep host population and CLI concurrency separate. A later authorized trial
+should start with `AURORA_HOSTS=1`, `CODEX_MAX_CONCURRENT=1`,
+`CODEX_MAX_WAITING=0` and the existing 180-second timeout. Measure peak memory,
+latency and useful completions before trying two, three, then five hosts; raise
+worker concurrency independently. Agent ceilings are 16/20/24/32/52/132 GiB for
+1/2/3/5/10/30 hosts, while agent CPU stays at two cores and PIDs at 1024.
+Recorder/viewer/stage/console ceilings add 1.25 GiB per host, plus shared services
+and the bridge. These are limits, not measured allocation or capacity. Agent
+memory follows the generator's fixed formula; it has no operator environment
+knob. CLI concurrency, waiting, timeout and container memory/CPU do have explicit
+configuration knobs. A controlled trial duration is an operator stop condition,
+not an implemented cumulative run timer or spend ceiling.
 
 The bridge refuses an existing socket so it cannot replace an active listener.
 After an abrupt container kill, inspect the dedicated bridge container and remove

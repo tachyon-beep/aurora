@@ -46,3 +46,15 @@ before a controlled live smoke; account model access, credential refresh and rea
 capacity have not been tested. Buffered SSE and the CLI parameter subset are
 documented in `PRIME.md`. The default is one worker and one host; support for 30
 workers is a bounded capacity setting, not evidence of sustainable real throughput.
+
+The subsequent accounting correction is documented in
+`2026-10-08-codex-accounting-review.md` and its metadata-only evidence. Its final
+full host suite passed 3,848 tests in 318.39 seconds, with 400 focused tests and
+98 independent security-review tests also passing. Both images built and the
+six-case real-CLI probes passed on host and inside the network-disabled bridge
+image against fake Responses providers. The correction preserves uncertain
+reservations and validates usage; it adds no hard output or account spend cap.
+Live agent launch remains blocked by the documented operator limits decision or
+a separately reviewed durable run policy. The earlier full stack containment
+result above is historical; it was not rerun because agent launch is prohibited
+for this correction.

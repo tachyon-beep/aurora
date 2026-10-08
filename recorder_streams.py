@@ -390,17 +390,26 @@ def rate_limited_message(allowance, history, now, window=BUDGET_WINDOW):
     return message
 
 
-def token_status(history, now, window=BUDGET_WINDOW):
+def token_status(history, now, window=BUDGET_WINDOW, pending=()):
     """Use of a stream's token allowance over the window.
 
     The history is (timestamp, tokens, ticket) triples and is pruned here rather
     than
     trusted, so a stream that went quiet reports its true in-window spend.
     """
-    recent = [entry for entry in history if now - entry[0] < window]
+    recent = [
+        entry
+        for entry in history
+        if now - entry[0] < window or (len(entry) > 2 and entry[2] in pending)
+    ]
     if not recent:
         return {"used": 0, "window_seconds": window, "oldest_expires_in_seconds": None}
-    expires = max(0, math.ceil(window - (now - min(entry[0] for entry in recent))))
+    settled = [entry for entry in recent if len(entry) < 3 or entry[2] not in pending]
+    expires = (
+        max(0, math.ceil(window - (now - min(entry[0] for entry in settled))))
+        if len(settled) == len(recent)
+        else None
+    )
     return {
         "used": sum(entry[1] for entry in recent),
         "window_seconds": window,
@@ -408,22 +417,25 @@ def token_status(history, now, window=BUDGET_WINDOW):
     }
 
 
-def check_token_budget(history, now, allowance, window=BUDGET_WINDOW):
+def check_token_budget(history, now, allowance, window=BUDGET_WINDOW, pending=()):
     """Rolling-window check. Returns (allowed, new_history).
 
     Drops entries older than the window; allows while the tokens spent inside
     it remain below allowance.
     """
-    recent = [entry for entry in history if now - entry[0] < window]
+    recent = [
+        entry
+        for entry in history
+        if now - entry[0] < window or (len(entry) > 2 and entry[2] in pending)
+    ]
     return sum(entry[1] for entry in recent) < allowance, recent
 
 
 def estimate_prompt_tokens(body_bytes, divisor=PROMPT_BYTES_PER_TOKEN):
     """A coarse token count for a request body, from its size.
 
-    The recorder holds no tokenizer, and a reservation only has to be a
-    defensible upper-bound stand-in until the response reports its usage. Four
-    bytes per token is the usual rough ratio for this family of models.
+    The recorder holds no tokenizer. Four bytes per token is a pacing estimate,
+    not an upper bound on billed input or output tokens.
     """
     return max(1, len(body_bytes) // divisor)
 
@@ -456,10 +468,10 @@ def reservation_for(composed_bytes, allowance):
     return reserved + allowance
 
 
-def token_limited_message(allowance, history, now, window=BUDGET_WINDOW):
+def token_limited_message(allowance, history, now, window=BUDGET_WINDOW, pending=()):
     """The refusal sentence, with a countdown when a pruned stamp supplies one."""
     message = f"rate limited: at most {allowance} token(s) per hour on this socket"
-    status = token_status(history, now, window)
+    status = token_status(history, now, window, pending)
     if status["oldest_expires_in_seconds"] is not None:
         message += f"; next available in {status['oldest_expires_in_seconds']} seconds"
     return message
@@ -586,12 +598,34 @@ def readme_text(console_path=None):
     """
     text = README_TEMPLATE.replace("%CONSOLE%", console_path or AGENT_CONSOLE_FILE)
     if os.environ.get("LLM_BACKEND") == "codex":
+        text = (
+            text.replace(
+                "a request in flight counts the most it is permitted to spend",
+                "a request in flight holds a pacing estimate, not a maximum spend",
+            )
+            .replace(
+                "  max_tokens: positive integer. it bounds the response; reasoning does not\n"
+                "  count against it unless reasoning_effort is none.\n",
+                "  max_tokens: unsupported by the Codex CLI backend; refused.\n",
+            )
+            .replace(
+                "the top of each hour rather than rolling.",
+                "the top of each hour rather than rolling. unresolved Codex reservations\n"
+                "survive this reset and rolling expiry until usage is known; late known\n"
+                "usage is charged in the settlement hour. recorder restart clears this\n"
+                "in-memory accounting, so it is not a durable or account-wide ledger.",
+            )
+        )
         text += (
             "\nThis recorder uses the text-only Codex CLI backend. Core and declared sockets "
             "share one operator-bounded backend. temperature, top_p and max_tokens are "
             "unsupported and refused. Stream output is buffered until a complete, validated "
             "assistant response is available. reasoning_effort supports low, medium, high. "
             "Token budgets pace admission; they do not cap CLI generation.\n"
+            "Missing or invalid usage fails the completion and holds further CLI execution. "
+            "Only a proven refusal before execution refunds a reservation. Restart is not "
+            "budget recovery; core.sock has no token budget. Live launch remains blocked "
+            "until the operator accepts these limits or a durable run policy is added.\n"
         )
     return text
 
@@ -609,6 +643,7 @@ def render_state(
     token_histories=None,
     absent=None,
     models=None,
+    pending=(),
 ):
     """The streams.json document describing every socket in the directory.
 
@@ -630,7 +665,7 @@ def render_state(
             },
             "tokens": {
                 "allowance": effective_token_allowance(settings),
-                **token_status(token_histories.get(name, []), now),
+                **token_status(token_histories.get(name, []), now, pending=pending),
             },
         }
         record = models.get(name)
@@ -711,6 +746,8 @@ class StreamRegistry:
         self._token_histories = {}
         self._shared_hour = None
         self._shared_entries = []
+        self._retain_pending = os.environ.get("LLM_BACKEND") == "codex"
+        self._pending = set()
         self._absent = {}
         self._models = {}
         self._clock = clock
@@ -718,15 +755,16 @@ class StreamRegistry:
     def _shared_roll(self, now):
         """Empty the shared pool when the clock hour has turned.
 
-        The pool's window is the clock hour, not a rolling one. A reservation
-        in flight across the boundary is simply forgotten with the old hour's
-        entries; its settle then finds no entry and changes nothing. Called
-        with the lock already held.
+        CLI reservations remain until usage is known, including across the hour.
+        Other backends retain the original clock-hour reset. Called with the
+        lock already held.
         """
         hour = int(now // BUDGET_WINDOW)
         if hour != self._shared_hour:
             self._shared_hour = hour
-            self._shared_entries = []
+            self._shared_entries = [
+                entry for entry in self._shared_entries if entry[0] in self._pending
+            ]
 
     def _shared_used(self):
         """Tokens held against the shared pool this hour. Lock already held."""
@@ -750,7 +788,11 @@ class StreamRegistry:
         self._histories = kept
         kept = {}
         for name, history in self._token_histories.items():
-            recent = [entry for entry in history if now - entry[0] < BUDGET_WINDOW]
+            recent = [
+                entry
+                for entry in history
+                if now - entry[0] < BUDGET_WINDOW or entry[2] in self._pending
+            ]
             if recent or name in self._settings:
                 kept[name] = recent
         self._token_histories = kept
@@ -836,10 +878,19 @@ class StreamRegistry:
         with self._lock:
             now = self._clock()
             tokens = self._token_histories.get(stream, [])
-            allowed, tokens = check_token_budget(tokens, now, token_allowance)
+            allowed, tokens = check_token_budget(
+                tokens, now, token_allowance, pending=self._pending
+            )
             self._token_histories[stream] = tokens
             if not allowed:
-                return body, (429, token_limited_message(token_allowance, tokens, now)), None
+                return (
+                    body,
+                    (
+                        429,
+                        token_limited_message(token_allowance, tokens, now, pending=self._pending),
+                    ),
+                    None,
+                )
             self._shared_roll(now)
             shared_allowance = global_token_limit_max()
             if self._shared_used() >= shared_allowance:
@@ -853,6 +904,8 @@ class StreamRegistry:
             ticket = self._ticket
             tokens.append((now, reserved, ticket))
             self._shared_entries.append((ticket, reserved))
+            if self._retain_pending:
+                self._pending.add(ticket)
         return composed, None, ticket
 
     def settle(self, stream, ticket, tokens):
@@ -869,7 +922,10 @@ class StreamRegistry:
             return
         tokens = int(tokens)
         with self._lock:
-            self._shared_roll(self._clock())
+            now = self._clock()
+            self._shared_roll(now)
+            was_pending = ticket in self._pending
+            self._pending.discard(ticket)
             self._shared_entries = [
                 (held, tokens if held == ticket else spent) for held, spent in self._shared_entries
             ]
@@ -877,7 +933,9 @@ class StreamRegistry:
             if not history:
                 return
             self._token_histories[stream] = [
-                (stamp, tokens, held) if held == ticket else (stamp, spent, held)
+                (now if was_pending else stamp, tokens, held)
+                if held == ticket
+                else (stamp, spent, held)
                 for stamp, spent, held in history
             ]
 
@@ -907,6 +965,7 @@ class StreamRegistry:
                 dict(self._token_histories),
                 dict(self._absent),
                 self._models,
+                self._pending,
             )
             self._shared_roll(now)
             allowance = global_token_limit_max()

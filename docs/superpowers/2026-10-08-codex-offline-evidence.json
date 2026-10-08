@@ -4,7 +4,7 @@
   "production_argv": "Backend._argv unchanged except appended custom loopback provider",
   "production_process_wrapper_and_collector": true,
   "production_sha256": {
-    "codex_backend.py": "8abf1e65d272ab30593e6d7496675ad0a4f7f0ea890e17209501fe65e97a762e",
+    "codex_backend.py": "8cb85547bda02d8b229df05f7193c49855c11d29a10c95979d1b94892692ed38",
     "codex_worker.py": "c4f499cbfe55486a1cbe724c565b85b84256d2aad294523ba6882d642742708b",
     "codex_models.json": "d61ce2e37402d93e0f69c50ac20664f783e5c3fa56cf23032e45751e69b3b449",
     "codex_instructions.txt": "e522c86b2bc4830e9f9c86f0559c89d222b03a34adaf5d680aa544790644fc14"

@@ -705,7 +705,9 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             response_body, response_headers = sanitised_error(
                 response_code, raw_error, e.headers.items()
             )
-            upstream_refused = True
+            upstream_refused = os.environ.get("LLM_BACKEND") != "codex" or (
+                e.headers.get_all("X-Aurora-Codex-Execution", []) == ["not-started"]
+            )
         except Exception as e:
             detail = repr(e)
             if target_key:
@@ -753,10 +755,8 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         log_event("close", stream, **close_fields)
 
         if registry is not None and stream != "core":
-            # An upstream that answered with an error status generated nothing,
-            # so the request settles at zero. A request whose usage is unknown
-            # for any other reason - a relay that broke, a transport failure
-            # after the request may have been received - keeps its reservation.
+            # CLI HTTP failures can follow inference. Only a proven refusal before
+            # dispatch releases the reservation; uncertain usage stays reserved.
             spent = usage.get("total_tokens") if isinstance(usage, dict) else None
             if isinstance(spent, bool) or not isinstance(spent, (int, float)):
                 spent = 0 if upstream_refused else None

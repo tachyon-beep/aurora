@@ -1,0 +1,57 @@
+{
+  "base_commit": "51544c113fabfe467962bb239331ae7f2470dcf5",
+  "source_sha256": {
+    "codex_backend.py": "8cb85547bda02d8b229df05f7193c49855c11d29a10c95979d1b94892692ed38",
+    "codex_bridge.py": "5b202c30315ce6aa13b261be65d5ca042eb91d3c6fe41ffb4c821a532d4636b7",
+    "proxy.py": "e650a481fea2fed4effe567a125de54d82919dce494ed87e9acd8a9af01e94a7",
+    "recorder_streams.py": "0a95dca7150db1b6793f383689b15c1cd7414b48f89796c464aef5beaa8e672d"
+  },
+  "focused_tests": {
+    "passed": 400,
+    "seconds": 56.96
+  },
+  "independent_security_tests": {
+    "passed": 98,
+    "seconds": 8.19
+  },
+  "real_cli_host_probe_passed": true,
+  "real_cli_container_probe_passed": true,
+  "bridge_image_build_passed": true,
+  "recorder_image_build_passed": true,
+  "compose_checks": [
+    {
+      "hosts": 1,
+      "agent_network_none": true,
+      "auth_users": [
+        "codex_bridge"
+      ],
+      "provider_keys_blank": true,
+      "live_disabled": true,
+      "agent_memory_bytes": "17179869184"
+    },
+    {
+      "hosts": 30,
+      "agent_network_none": true,
+      "auth_users": [
+        "codex_bridge"
+      ],
+      "provider_keys_blank": true,
+      "live_disabled": true,
+      "agent_memory_bytes": "141733920768"
+    }
+  ],
+  "credentials_read": false,
+  "external_inference": false,
+  "agents_launched": false,
+  "fd_core_source_unchanged": true,
+  "restart_durable_ledger": false,
+  "account_wide_token_cap": false,
+  "live_agent_launch_blocked": true,
+  "full_host_suite": {
+    "passed": 3848,
+    "seconds": 318.39,
+    "command": "PYTHONDONTWRITEBYTECODE=1 /home/john/aurora/.venv/bin/python -m pytest -q -p no:cacheprovider --ignore=tests/test_container_smoke.py"
+  },
+  "ruff_check_passed": true,
+  "ruff_changed_files_format_passed": true
+}

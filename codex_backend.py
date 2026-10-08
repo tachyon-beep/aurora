@@ -77,10 +77,11 @@ INSTRUCTIONS = (
 
 
 class BackendError(Exception):
-    def __init__(self, status, category):
+    def __init__(self, status, category, *, execution_not_started=False):
         super().__init__(category)
         self.status = status
         self.category = category
+        self.execution_not_started = execution_not_started
 
 
 def _json(text):
@@ -205,13 +206,18 @@ def prepare_request(request, models):
     if not isinstance(messages, list) or not messages:
         raise BackendError(400, "messages must be a nonempty array")
     for message in messages:
-        if not isinstance(message, dict) or message.get("role") not in {
-            "system",
-            "developer",
-            "user",
-            "assistant",
-            "tool",
-        }:
+        if (
+            not isinstance(message, dict)
+            or not isinstance(message.get("role"), str)
+            or message["role"]
+            not in {
+                "system",
+                "developer",
+                "user",
+                "assistant",
+                "tool",
+            }
+        ):
             raise BackendError(400, "unsupported message")
         content = message.get("content")
         if isinstance(content, list):
@@ -263,6 +269,7 @@ def prepare_request(request, models):
         if (
             choice.get("type") != "function"
             or not isinstance(choice.get("function"), dict)
+            or not isinstance(choice["function"].get("name"), str)
             or choice["function"].get("name") not in functions
         ):
             raise BackendError(400, "invalid tool choice")
@@ -465,37 +472,48 @@ class Backend:
             raise BackendError(499, "request cancelled")
 
     def complete(self, request, cancelled=lambda: False, pulse=lambda: None):
-        self._check(cancelled)
-        if self._operator_hold.is_set():
-            raise BackendError(503, "CLI requires operator reset")
-        prompt, functions, effort = prepare_request(request, self.config.models)
-        if len(prompt) > self.config.request_bytes + 2048:
-            raise BackendError(413, "request size limit")
-        if not self._admitted.acquire(blocking=False):
-            raise BackendError(429, "CLI capacity exhausted")
+        admitted = False
         acquired = False
+        dispatched = False
         try:
+            if self._operator_hold.is_set():
+                raise BackendError(503, "CLI requires operator reset")
+            self._check(cancelled)
+            prompt, functions, effort = prepare_request(request, self.config.models)
+            if len(prompt) > self.config.request_bytes + 2048:
+                raise BackendError(413, "request size limit")
+            admitted = self._admitted.acquire(blocking=False)
+            if not admitted:
+                raise BackendError(429, "CLI capacity exhausted")
             deadline = time.monotonic() + self.config.queue_seconds
             while not acquired:
-                self._check(cancelled)
                 if self._operator_hold.is_set():
                     raise BackendError(503, "CLI requires operator reset")
+                self._check(cancelled)
                 acquired = self._active.acquire(timeout=0.05)
                 if not acquired and time.monotonic() >= deadline:
                     raise BackendError(429, "CLI capacity exhausted")
-            self._check(cancelled)
             if self._operator_hold.is_set():
                 raise BackendError(503, "CLI requires operator reset")
+            self._check(cancelled)
+            dispatched = True
             final, usage = self._run(prompt, request["model"], effort, cancelled, pulse)
-            try:
-                return render_completion(request, functions, final, usage)
-            except BackendError:
+            return render_completion(request, functions, final, usage)
+        except BackendError as error:
+            if not dispatched:
+                error.execution_not_started = True
+            elif not error.execution_not_started:
                 self._operator_hold.set()
-                raise
+            raise
+        except BaseException:
+            if dispatched:
+                self._operator_hold.set()
+            raise
         finally:
             if acquired:
                 self._active.release()
-            self._admitted.release()
+            if admitted:
+                self._admitted.release()
 
     def _argv(self, directory, model, effort):
         args = [
@@ -581,7 +599,7 @@ class Backend:
                     start_new_session=True,
                 )
             except OSError:
-                raise BackendError(503, "CLI unavailable") from None
+                raise BackendError(503, "CLI unavailable", execution_not_started=True) from None
             with self._lock:
                 self._processes.add(process)
             try:
@@ -680,20 +698,28 @@ class Backend:
                             if kind == "item.completed" and item.get("type") == "agent_message":
                                 final = item.get("text")
                         if kind == "turn.completed":
+                            if completed:
+                                raise BackendError(502, "duplicate CLI completion")
                             completed = True
-                            raw = event.get("usage", {})
-                            if isinstance(raw, dict) and all(
+                            raw = event.get("usage")
+                            if not isinstance(raw, dict) or not all(
                                 type(raw.get(k)) is int and raw[k] >= 0
                                 for k in ("input_tokens", "output_tokens")
                             ):
-                                usage = {
-                                    "prompt_tokens": raw["input_tokens"],
-                                    "completion_tokens": raw["output_tokens"],
-                                    "total_tokens": raw["input_tokens"] + raw["output_tokens"],
-                                }
-                                cached = raw.get("cached_input_tokens")
-                                if type(cached) is int and 0 <= cached <= raw["input_tokens"]:
-                                    usage["prompt_tokens_details"] = {"cached_tokens": cached}
+                                raise BackendError(502, "invalid CLI usage")
+                            usage = {
+                                "prompt_tokens": raw["input_tokens"],
+                                "completion_tokens": raw["output_tokens"],
+                                "total_tokens": raw["input_tokens"] + raw["output_tokens"],
+                            }
+                            if "cached_input_tokens" in raw:
+                                cached = raw["cached_input_tokens"]
+                                if (
+                                    type(cached) is not int
+                                    or not 0 <= cached <= raw["input_tokens"]
+                                ):
+                                    raise BackendError(502, "invalid CLI usage")
+                                usage["prompt_tokens_details"] = {"cached_tokens": cached}
                     if len(buffer) > self.config.line_bytes:
                         raise BackendError(502, "CLI event limit")
             if buffer or not completed or not isinstance(final, str):

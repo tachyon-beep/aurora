@@ -26,12 +26,14 @@ class Handler(ProxyHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def _answer(self, status, category):
+    def _answer(self, status, category, *, execution_not_started=False):
         body = json.dumps({"error": {"message": category, "type": "codex_backend_error"}}).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
+        if execution_not_started:
+            self.send_header("X-Aurora-Codex-Execution", "not-started")
         if status == 429:
             self.send_header("Retry-After", "1")
         self.end_headers()
@@ -47,6 +49,7 @@ class Handler(ProxyHTTPRequestHandler):
         status = 500
         streaming = False
         model = None
+        dispatched = False
         try:
             if self.path != "/api/v1/chat/completions":
                 raise BackendError(404, "endpoint not found")
@@ -94,6 +97,7 @@ class Handler(ProxyHTTPRequestHandler):
                     self._chunk(b": CLI pending\n\n")
                     last_pulse = time.monotonic()
 
+            dispatched = True
             result = self.server.backend.complete(
                 request, cancelled=lambda: disconnected(self.connection), pulse=pulse
             )
@@ -128,13 +132,21 @@ class Handler(ProxyHTTPRequestHandler):
                     + b"\n\n"
                 )
             elif status != 499:
-                self._answer(status, error.category)
+                self._answer(
+                    status,
+                    error.category,
+                    execution_not_started=not dispatched or error.execution_not_started,
+                )
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             status = 499
+            if dispatched:
+                self.server.backend._operator_hold.set()
         except Exception:
             status = 500
+            if dispatched:
+                self.server.backend._operator_hold.set()
             if not streaming:
-                self._answer(500, "bridge failure")
+                self._answer(500, "bridge failure", execution_not_started=not dispatched)
         finally:
             print(
                 json.dumps(
@@ -173,7 +185,7 @@ class Server(UnixHTTPServer):
             try:
                 request.settimeout(0.1)
                 request.sendall(
-                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: 1\r\n\r\n"
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\nRetry-After: 1\r\nX-Aurora-Codex-Execution: not-started\r\n\r\n"
                 )
             finally:
                 self.shutdown_request(request)
