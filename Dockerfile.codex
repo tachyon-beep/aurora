@@ -1,0 +1,12 @@
+FROM python:3.13-slim
+RUN groupadd --gid 65532 appuser \
+    && useradd --create-home --uid 65532 --gid 65532 appuser \
+    && mkdir /codex-auth /codex-bridge \
+    && chown appuser:appuser /codex-auth /codex-bridge
+COPY .build/codex /usr/local/bin/codex
+COPY codex_backend.py codex_bridge.py codex_worker.py proxy.py recorder_streams.py /opt/bridge/
+COPY codex_models.json codex_instructions.txt /opt/bridge/
+USER appuser
+WORKDIR /tmp
+ENV CODEX_HOME=/codex-auth
+ENTRYPOINT ["python", "/opt/bridge/codex_bridge.py"]

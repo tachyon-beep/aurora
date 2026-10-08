@@ -38,7 +38,7 @@ HOSTS_KEY = "AURORA_HOSTS"
 # Resource hygiene rather than a boundary: each further host costs four
 # containers and a share of one agent container's cpu and memory, and the port
 # offsets below would reach the next block of host ports beyond this.
-MAX_HOSTS = 8
+MAX_HOSTS = 30
 
 # The agent container's memory limit at one host (it must equal mem_limit on the
 # agent service in docker-compose.yml), the working tree each further host gets,
@@ -225,7 +225,7 @@ def _volumes_patch(role: str, count: int) -> str:
 
 def _recorder(n: int, count: int) -> str:
     return f"""  recorder_{n}:
-    image: aurora-harness
+    image: aurora-prime-harness
     entrypoint: ["python", "/usr/local/lib/aurora/proxy.py"]
     environment:
       OPENROUTER_API_KEY: {fallback(n, "OPENROUTER_API_KEY")}
@@ -276,7 +276,7 @@ def _viewer(n: int, count: int) -> str:
     """
     viewer_port, _, _ = ports(n)
     return f"""  viewer_{n}:
-    image: aurora-viewer
+    image: aurora-prime-viewer
     environment:
       TRANSCRIPT_DIR: /transcripts
       VIEWER_PORT: "8090"
@@ -303,7 +303,7 @@ def _stage(n: int, count: int) -> str:
     """
     _, stream_port, _ = ports(n)
     return f"""  stage_{n}:
-    image: aurora-stage
+    image: aurora-prime-stage
     environment:
       STAGE_ROLE: stream
       TRANSCRIPT_DIR: /transcripts
@@ -347,7 +347,7 @@ def _stage_console(n: int, count: int) -> str:
     """
     _, _, console_port = ports(n)
     return f"""  stage_console_{n}:
-    image: aurora-stage
+    image: aurora-prime-stage
     depends_on: [stage_{n}]
     environment:
       STAGE_ROLE: console
@@ -450,7 +450,7 @@ def _agent(count: int) -> str:
 def _recorder_patch(count: int) -> str:
     """The patch giving the base recorder the same image build argument.
 
-    The recorder and the agent share the aurora-harness image. Both declare
+    The recorder and the agent share the aurora-prime-harness image. Both declare
     build:, so both must pass the same argument or the image would be rebuilt
     with a different set of mountpoints depending on which service built it.
     It also carries host 1's recorder mounts of the kinds the base file lacks.

@@ -20,6 +20,11 @@ aurora_history/
 !blind_eternities.txt
 session_context.json
 .env
+.env.*
+prime-auth
+prime-ipc
+prime.env
+.build
 !garden_export
 volumes
 .verify-*

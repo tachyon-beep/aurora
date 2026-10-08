@@ -557,7 +557,7 @@ def test_the_helpers_get_explicit_inputs_before_the_first_image_build():
 
 
 def test_every_image_build_site_carries_the_verify_host_count():
-    """Both build sites write "aurora-harness", whose per-host mountpoints exist
+    """Both build sites write "aurora-prime-harness", whose per-host mountpoints exist
     only for the hosts its AURORA_HOSTS build argument names. A build site added
     without the argument fails here."""
     text = _script()
@@ -592,7 +592,7 @@ def test_the_scratch_layout_comes_from_the_manifest_and_one_unrecursive_chown():
     assert chown.strip().startswith("docker run --rm --network none --user 0 ")
     assert chown.count(" -v ") == 1
     assert '-v "$VERIFY_ROOT:/scratch"' in chown
-    assert "aurora-harness" in chown
+    assert "aurora-prime-harness" in chown
     assert "65532:65532" in chown
     assert " -R" not in chown
     assert "--recursive" not in chown
@@ -613,7 +613,7 @@ def test_cleanup_reaches_nothing_outside_the_scratch_root():
     assert remover.strip().startswith("docker run --rm --network none --user 0 ")
     assert remover.count(" -v ") == 1
     assert '-v "$VERIFY_ROOT:/scratch"' in remover
-    assert "--entrypoint rm aurora-harness -rf /scratch/volumes /scratch/closed >" in remover
+    assert "--entrypoint rm aurora-prime-harness -rf /scratch/volumes /scratch/closed >" in remover
     removals = [
         line
         for line in lines

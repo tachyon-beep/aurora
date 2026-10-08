@@ -131,6 +131,8 @@ def upstream_for(stream):
     core.sock follows the configured upstream with its key; every declared
     stream follows the stream upstream with the streams' own key.
     """
+    if os.environ.get("LLM_BACKEND") == "codex":
+        return "http://codex-unix/api/v1/chat/completions", ""
     if stream == "core":
         return upstream_url(), upstream_api_key()
     return stream_upstream_url(), stream_api_key()
@@ -675,7 +677,17 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         upstream_refused = False
 
         try:
-            with forward_open(req, timeout=60) as res:
+            if os.environ.get("LLM_BACKEND") == "codex":
+                import codex_transport
+
+                upstream = codex_transport.forward(
+                    req,
+                    os.environ.get("CODEX_BRIDGE_SOCKET", "/codex-bridge/core.sock"),
+                    self.connection,
+                )
+            else:
+                upstream = forward_open(req, timeout=60)
+            with upstream as res:
                 response_code = res.status
                 response_headers = passthrough_headers(res.getheaders())
                 if req_data.get("stream") is True:
@@ -1070,7 +1082,8 @@ def poll_safely(registry, servers, sock_dir, console_path, state_path):
 
 def main():
     if (
-        not os.environ.get("HOST_LLM_BASE_URL", "").strip()
+        os.environ.get("LLM_BACKEND") != "codex"
+        and not os.environ.get("HOST_LLM_BASE_URL", "").strip()
         and not os.environ.get("LLM_BASE_URL", "").strip()
         and not os.environ.get("OPENROUTER_API_KEY")
     ):
@@ -1113,8 +1126,8 @@ def main():
     print("      TRANSCRIPT PROXY SERVER")
     print("=" * 60)
     print(f"Listening on:  {socket_path}")
-    print(f"Forwarding to: {upstream_url()}")
-    print(f"Streams to:    {stream_upstream_url()}")
+    print(f"Forwarding to: {upstream_for('core')[0]}")
+    print(f"Streams to:    {upstream_for('declared')[0]}")
     print(f"Logging to:    {TRANSCRIPT_FILE}")
     print("-" * 60)
 

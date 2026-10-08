@@ -1,0 +1,10 @@
+**
+!.build/
+!.build/codex
+!codex_backend.py
+!codex_bridge.py
+!codex_worker.py
+!codex_models.json
+!codex_instructions.txt
+!proxy.py
+!recorder_streams.py

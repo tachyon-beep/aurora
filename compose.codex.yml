@@ -1,0 +1,39 @@
+services:
+  codex_bridge:
+    image: aurora-prime-codex:0.160.1
+    build:
+      context: .
+      dockerfile: Dockerfile.codex
+    environment:
+      CODEX_HOME: /codex-auth
+      CODEX_LIVE_ENABLE: ${CODEX_LIVE_ENABLE:-0}
+      CODEX_MAX_CONCURRENT: ${CODEX_MAX_CONCURRENT:-1}
+      CODEX_MAX_WAITING: ${CODEX_MAX_WAITING:-4}
+      CODEX_REQUEST_SECONDS: ${CODEX_REQUEST_SECONDS:-180}
+    volumes:
+      - type: bind
+        source: ./prime-auth
+        target: /codex-auth
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./prime-ipc
+        target: /codex-bridge
+        bind:
+          create_host_path: false
+    networks: [egress]
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,uid=65532,gid=65532,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    init: true
+    pids_limit: 1024
+    mem_limit: ${CODEX_MEMORY_LIMIT:-2g}
+    cpus: ${CODEX_CPU_LIMIT:-2}
+    restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

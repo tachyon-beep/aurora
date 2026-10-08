@@ -1,8 +1,8 @@
-name: aurora-public
+name: aurora-prime-public
 
 services:
   public:
-    image: ${AURORA_PUBLIC_IMAGE:-aurora-public:local}
+    image: ${AURORA_PUBLIC_IMAGE:-aurora-prime-public:local}
     build:
       context: .
       dockerfile: Dockerfile.public

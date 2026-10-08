@@ -1,5 +1,10 @@
 # Aurora
 
+This is the `aurora_prime` source fork. Read [PRIME.md](PRIME.md) for the Codex
+CLI backend, offline verification, capacity limits and separate-account operator
+handoff. Live execution is disabled by default. The original fd security boundary
+and autonomous agent behavior remain in place.
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A containerized harness for running **self-modifying LLM agents** under layered containment.

@@ -116,9 +116,9 @@ def service_block(name):
 
 def test_service_block_splitting_is_sound():
     # A block must contain its own image and not the next service's.
-    assert "aurora-video" in service_block("video")
-    assert "aurora-viewer" not in service_block("video")
-    assert "aurora-stage" in service_block("stage")
+    assert "aurora-prime-video" in service_block("video")
+    assert "aurora-prime-viewer" not in service_block("video")
+    assert "aurora-prime-stage" in service_block("stage")
 
 
 # the mount fact

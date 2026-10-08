@@ -83,10 +83,16 @@ def split_models(raw: str | None) -> list[str]:
 def source_path(root: Path = REPO_ROOT) -> Path:
     """The environment file the seed is generated from.
 
-    The live .env governs the running stack. It is not in the repository, so a
-    clone that has none falls back to .env.example, which carries the model set
-    this deployment is known to work against.
+    A Prime checkout uses prime.env or its safe example. Other checkouts use
+    the ordinary .env and .env.example convention.
     """
+    prime_source = os.environ.get("AURORA_PRIME_ENV_FILE")
+    if prime_source:
+        return Path(prime_source)
+    for name in ("prime.env", "prime.env.example"):
+        prime = root / name
+        if prime.is_file():
+            return prime
     live = root / ".env"
     if live.exists():
         return live
@@ -143,6 +149,9 @@ def build(dest: Path | None = None, source: Path | None = None) -> dict:
             split_models(env_value(ALLOW_VISION, source)),
         ),
     }
+    if env_value("LLM_BACKEND", source) == "codex":
+        for declaration in seed["streams"].values():
+            declaration.pop("max_tokens")
     text = json.dumps(seed, indent=2) + "\n"
     dest.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(dir=str(dest.parent), prefix=dest.name, suffix=".tmp")

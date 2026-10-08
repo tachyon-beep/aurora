@@ -295,7 +295,7 @@ def test_each_generated_console_runs_from_the_stage_image_after_its_stage() -> N
 
     for n in (2, 3):
         console = services[f"stage_console_{n}"]
-        assert console["image"] == "aurora-stage"
+        assert console["image"] == "aurora-prime-stage"
         assert "build" not in console
         assert console["depends_on"] == [f"stage_{n}"]
 
@@ -450,7 +450,7 @@ def test_the_agent_environment_carries_each_hosts_cognition_knobs() -> None:
 
 
 def test_both_services_building_the_harness_image_get_the_host_count() -> None:
-    # The agent and the recorder share the aurora-harness image and both
+    # The agent and the recorder share the aurora-prime-harness image and both
     # declare build:, so both must pass the same argument or whichever builds
     # last owns the tag. An image built at the wrong count lacks the per-host
     # mountpoints, and the capability-dropped entrypoint then dies seeding a
@@ -739,7 +739,7 @@ def test_nothing_on_the_stream_network_publishes_or_serves_the_console() -> None
         assert "8092" not in targets, f"{name} publishes the console port"
         environment = body.get("environment") or {}
         assert "STAGE_CONSOLE_TOKEN" not in environment, f"{name} holds the console token"
-        if body.get("image") == "aurora-stage":
+        if body.get("image") == "aurora-prime-stage":
             assert environment.get("STAGE_ROLE") == "stream", f"{name} serves the console"
 
 
@@ -1121,7 +1121,7 @@ def test_no_service_on_the_tunnel_network_serves_the_console(count: int) -> None
         assert "8092" not in published, f"{name} publishes the console port"
         environment = body.get("environment") or {}
         assert "STAGE_CONSOLE_TOKEN" not in environment, f"{name} holds the console token"
-        if body.get("image") == "aurora-stage":
+        if body.get("image") == "aurora-prime-stage":
             assert environment.get("STAGE_ROLE") == "stream", f"{name} serves the console"
 
 

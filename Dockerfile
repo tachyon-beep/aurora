@@ -47,7 +47,7 @@ COPY --chown=appuser:appuser pump.py /usr/local/bin/pump.py
 # The recorder's sources. They ship in this image because the recorder reuses
 # it; they live outside /opt/agent so they are not copied into /work. Both land
 # in one directory because proxy.py imports recorder_streams from its own.
-COPY --chown=appuser:appuser proxy.py recorder_streams.py /usr/local/lib/aurora/
+COPY --chown=appuser:appuser proxy.py recorder_streams.py codex_transport.py /usr/local/lib/aurora/
 COPY --chown=appuser:appuser garden_export/ /garden/
 
 # Pre-create the mountpoints that volumes bind onto, owned by uid 65532. The

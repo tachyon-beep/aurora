@@ -1,6 +1,6 @@
 services:
   recorder:
-    image: aurora-harness
+    image: aurora-prime-harness
     build: .
     entrypoint: ["python", "/usr/local/lib/aurora/proxy.py"]
     environment:
@@ -95,7 +95,7 @@ services:
         max-file: "5"
 
   agent:
-    image: aurora-harness
+    image: aurora-prime-harness
     build: .
     depends_on: [recorder]
     environment:
@@ -209,7 +209,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.diode
-    image: aurora-diode
+    image: aurora-prime-diode
     environment:
       DIODE_DIR: /diode
       # Speech credential. Lives only here: the agent has no network interface,
@@ -256,7 +256,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.sense
-    image: aurora-sense
+    image: aurora-prime-sense
     # docker-init as PID 1: python installs no SIGTERM handler, and without
     # an init a stop would wait out the kill grace period mid-capture.
     init: true
@@ -309,7 +309,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.video
-    image: aurora-video
+    image: aurora-prime-video
     # docker-init as PID 1: python installs no SIGTERM handler, and without an
     # init a stop would wait out the kill grace period mid-capture.
     init: true
@@ -352,7 +352,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.viewer
-    image: aurora-viewer
+    image: aurora-prime-viewer
     environment:
       TRANSCRIPT_DIR: /transcripts
       VIEWER_PORT: "8090"
@@ -385,7 +385,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.stage
-    image: aurora-stage
+    image: aurora-prime-stage
     environment:
       # The stream page alone. The operator console runs as stage_console, on
       # a network of its own, so nothing on the stream network serves it.
@@ -479,7 +479,7 @@ services:
     # builds. It is the sole occupant of the console network, which cloudflared
     # never joins, so the tunnel has no route to it. It reads transcripts,
     # telemetry, the diode and the sense frames only, all read-only, and holds no summary key.
-    image: aurora-stage
+    image: aurora-prime-stage
     # The recreated stage releases host port 8092 before this binds it.
     depends_on: [stage]
     environment:

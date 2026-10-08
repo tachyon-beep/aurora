@@ -142,6 +142,10 @@ def validate_declaration(name, declaration):
     for field in declaration:
         if field not in BUDGET_FIELDS and field not in COMPOSED_FIELDS:
             return None, f"unknown field: {field}"
+    if os.environ.get("LLM_BACKEND") == "codex" and any(
+        field in declaration for field in ("temperature", "top_p", "max_tokens")
+    ):
+        return None, "CLI backend does not support sampling or output-token limits"
     settings = {}
     for field in BUDGET_FIELDS:
         if field in declaration:
@@ -157,6 +161,12 @@ def validate_declaration(name, declaration):
             return None, "model not permitted"
         settings["model"] = model
     if "reasoning_effort" in declaration:
+        if os.environ.get("LLM_BACKEND") == "codex" and declaration["reasoning_effort"] not in (
+            "low",
+            "medium",
+            "high",
+        ):
+            return None, "CLI backend supports reasoning effort low, medium, high"
         if declaration["reasoning_effort"] not in REASONING_EFFORT_LEVELS:
             return None, "reasoning_effort must be one of none, minimal, low, medium, high"
         settings["reasoning_effort"] = declaration["reasoning_effort"]
@@ -241,6 +251,8 @@ def stream_credential_present():
     list is published empty rather than as usable, leaving no socket whose
     requests could only relay authentication failures.
     """
+    if os.environ.get("LLM_BACKEND") == "codex":
+        return True
     base, key = _resolve_pair(
         os.environ.get("HOST_STREAM_BASE_URL"),
         os.environ.get("HOST_STREAM_API_KEY"),
@@ -572,7 +584,16 @@ def readme_text(console_path=None):
     Defaults to AGENT_CONSOLE_FILE, which is the single-host path unless the
     operator's compose override gives this recorder its host's own.
     """
-    return README_TEMPLATE.replace("%CONSOLE%", console_path or AGENT_CONSOLE_FILE)
+    text = README_TEMPLATE.replace("%CONSOLE%", console_path or AGENT_CONSOLE_FILE)
+    if os.environ.get("LLM_BACKEND") == "codex":
+        text += (
+            "\nThis recorder uses the text-only Codex CLI backend. Core and declared sockets "
+            "share one operator-bounded backend. temperature, top_p and max_tokens are "
+            "unsupported and refused. Stream output is buffered until a complete, validated "
+            "assistant response is available. reasoning_effort supports low, medium, high. "
+            "Token budgets pace admission; they do not cap CLI generation.\n"
+        )
+    return text
 
 
 README_TEXT = readme_text("/llm/console/console.json")

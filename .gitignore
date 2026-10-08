@@ -51,3 +51,13 @@ vendor/wheels/
 
 books/*
 !books/.gitkeep
+
+# aurora_prime isolated operator artifacts
+prime-auth/
+prime-ipc/
+prime.env
+prime-volumes/
+.build/
+.codex-sessions/
+.weft/filigree/
+compose.prime.generated.yml

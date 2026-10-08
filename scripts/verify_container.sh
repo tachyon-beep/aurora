@@ -135,7 +135,7 @@ cleanup() {
   # mount is the scratch root. rm -rf removes links as links and follows none.
   if [ "$scratch_owned" = 1 ]; then
     docker run --rm --network none --user 0 -v "$VERIFY_ROOT:/scratch" \
-      --entrypoint rm aurora-harness -rf /scratch/volumes /scratch/closed >/dev/null 2>&1 || true
+      --entrypoint rm aurora-prime-harness -rf /scratch/volumes /scratch/closed >/dev/null 2>&1 || true
   fi
   rm -rf "$VERIFY_ROOT" || echo "warning: could not remove $VERIFY_ROOT" >&2
 }
@@ -233,7 +233,7 @@ build_gib=$("$PY" -c 'import sys; sys.path.insert(0, "scripts"); import volume_i
 "$PY" scripts/build_garden.py --build-gib "$build_gib" --hosts "$VERIFY_HOSTS" >/dev/null
 
 echo "==> build"
-# Both builds write "aurora-harness", and the image's per-host mountpoints
+# Both builds write "aurora-prime-harness", and the image's per-host mountpoints
 # (/llm/sockN, /llm/consoleN, /telemetryN) exist only for the hosts its
 # AURORA_HOSTS build argument names. The count is VERIFY_HOSTS, the count this
 # run's override and scratch layout are generated for, and every build site
@@ -243,7 +243,7 @@ echo "==> build"
 # on the whole-project build: narrowing it to a service list would leave the
 # remaining services unbuilt, and a second arg-free build would retag the
 # harness at the default count again.
-docker build -q --build-arg AURORA_HOSTS="$VERIFY_HOSTS" -t aurora-harness . >/dev/null
+docker build -q --build-arg AURORA_HOSTS="$VERIFY_HOSTS" -t aurora-prime-harness . >/dev/null
 docker compose build --build-arg AURORA_HOSTS="$VERIFY_HOSTS" >/dev/null
 
 echo "==> scratch volume layout"
@@ -265,7 +265,7 @@ done
 mkdir -m 0755 "$AURORA_VOLUMES_DIR/sense"
 scratch_owned=1
 docker run --rm --network none --user 0 -v "$VERIFY_ROOT:/scratch" \
-  --entrypoint chown aurora-harness -h 65532:65532 $scratch_dirs /scratch/volumes/sense
+  --entrypoint chown aurora-prime-harness -h 65532:65532 $scratch_dirs /scratch/volumes/sense
 
 # The agent's bounded mount roots at this host count, from the manifest, and
 # the ones among them it can write.
@@ -309,7 +309,7 @@ docker run -d --name "$STUB_CONTAINER" \
   --log-driver json-file --log-opt max-size=10m --log-opt max-file=5 \
   -e "VERIFY_STUB_PORT=${VERIFY_STUB_PORT}" \
   -v "$(pwd)/scripts/verify_stub_llm.py:/verify_stub_llm.py:ro" \
-  --entrypoint python3 aurora-harness /verify_stub_llm.py >/dev/null
+  --entrypoint python3 aurora-prime-harness /verify_stub_llm.py >/dev/null
 i=0
 until docker exec "$STUB_CONTAINER" python3 -c "
 import urllib.request
@@ -509,7 +509,7 @@ if printf '%s\n' "$video_env" \
   echo "FAIL: a credential is present in the video service environment"; exit 1
 fi
 
-echo "==> stage and stage_console (aurora-stage) do not mount the video volume"
+echo "==> stage and stage_console (aurora-prime-stage) do not mount the video volume"
 stage_cid=$(docker compose ps -q stage)
 [ -n "$stage_cid" ] || { echo "FAIL: stage container not running"; exit 1; }
 if docker inspect "$stage_cid" 2>/dev/null | grep -q '"Destination": "/video"'; then
@@ -826,7 +826,7 @@ else
   echo "    skipped: ENABLE_SPEECH is set in this stack"
 fi
 
-echo "==> stage and stage_console (aurora-stage) do not mount the state volume"
+echo "==> stage and stage_console (aurora-prime-stage) do not mount the state volume"
 stage_cid=$(docker compose ps -q stage)
 [ -n "$stage_cid" ] || { echo "FAIL: stage container not running"; exit 1; }
 if docker inspect "$stage_cid" 2>/dev/null | grep -q '"Destination": "/state"'; then

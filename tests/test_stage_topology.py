@@ -28,7 +28,7 @@ def test_compose_defines_stage_service_and_telemetry_volume():
     assert '"127.0.0.1:${STAGE_STREAM_PORT:-8091}:8091"' in text
     assert '"127.0.0.1:${STAGE_CONSOLE_PORT:-8092}:8092"' in text
     assert "STAGE_CONSOLE_TOKEN" in text
-    assert "aurora-stage" in text
+    assert "aurora-prime-stage" in text
     assert "cloudflared" in text
     for service in ("stage", "stage_console"):
         for source, target, _ in _mounts(service):
@@ -76,7 +76,7 @@ def test_env_example_documents_stage_settings():
 def test_verify_script_checks_stage_containment():
     text = _read("scripts/verify_container.sh")
     assert "8091" in text and "8092" in text
-    assert "aurora-stage" in text
+    assert "aurora-prime-stage" in text
 
 
 def test_speech_credential_is_declared_only_on_the_diode_service():
@@ -312,7 +312,7 @@ def test_no_service_on_the_tunnel_network_serves_the_console():
         assert "8092" not in published, f"{name} publishes the console port"
         environment = body.get("environment") or {}
         assert "STAGE_CONSOLE_TOKEN" not in environment, f"{name} holds the console token"
-        if body.get("image") == "aurora-stage":
+        if body.get("image") == "aurora-prime-stage":
             assert environment.get("STAGE_ROLE") == "stream", f"{name} serves the console"
 
 
@@ -338,7 +338,7 @@ def test_the_stage_console_is_the_sole_occupant_of_a_network_of_its_own():
 
 def test_the_stage_console_serves_the_console_on_loopback_from_the_stage_image():
     console = _services()["stage_console"]
-    assert console["image"] == "aurora-stage"
+    assert console["image"] == "aurora-prime-stage"
     assert "build" not in console
     assert console["environment"]["STAGE_ROLE"] == "console"
     assert console["ports"] == ["127.0.0.1:${STAGE_CONSOLE_PORT:-8092}:8092"]
