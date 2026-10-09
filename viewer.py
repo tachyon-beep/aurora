@@ -3,10 +3,17 @@ import json
 import http.server
 import socketserver
 import urllib.parse
+import re
+import threading
 
 TRANSCRIPT_DIR = os.environ.get("TRANSCRIPT_DIR", "/transcripts")
 TRANSCRIPT_NAME = "agent_life_transcript.jsonl"
 VIEWER_PORT = int(os.environ.get("VIEWER_PORT", "8090"))
+LINE_MAX_BYTES = 262_144
+PAGE_MAX_BYTES = 524_288
+PAGE_MAX_TURNS = 64
+MAX_IN_FLIGHT_REQUESTS = 2
+_LOCAL_AUTHORITY = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?", re.I)
 SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "Pragma": "no-cache",
@@ -71,39 +78,95 @@ def _summarize_turn(entry, index):
     }
 
 
-def load_turns(transcript_path, since):
-    """Summarise the transcript entries from `since` onward; (turns, line count).
+def _unavailable_turn(index, message):
+    return {
+        "index": index,
+        "timestamp": None,
+        "model": None,
+        "request_messages": [],
+        "response": {
+            "reasoning": None,
+            "content": None,
+            "tool_calls": [],
+            "error": {"message": message},
+        },
+    }
 
-    The file is walked one line at a time rather than read whole: the recorder
-    rotates it at a size far larger than this container's memory limit, and
-    every connected page polls this. An unterminated final line is a record
-    still being written, so it is left uncounted for the next poll.
+
+def load_turn_page(transcript_path, since):
+    """A bounded page, physical line count and next undisplayed physical index.
+
+    Oversized records produce visible diagnostics. The full record remains in
+    the transcript; neither physical reads nor page retention depend on its size.
     """
     if not os.path.exists(transcript_path):
-        return [], 0
+        return [], 0, 0
     turns = []
     total = 0
     unparsed = None
+    next_index = None
+    retained = 0
     try:
-        with open(transcript_path, "r", encoding="utf-8") as f:
-            for index, raw in enumerate(f):
+        with open(transcript_path, "rb") as f:
+            while raw := f.readline(LINE_MAX_BYTES + 1):
+                index = total
                 total = index + 1
-                if index < since:
+                oversized = len(raw) > LINE_MAX_BYTES
+                complete = raw.endswith(b"\n")
+                if oversized and not complete:
+                    while tail := f.readline(65_536):
+                        if tail.endswith(b"\n"):
+                            complete = True
+                            break
+                if index < since or next_index is not None:
                     continue
-                line = raw.strip()
-                if not line:
+                if len(turns) >= PAGE_MAX_TURNS:
+                    next_index = index
                     continue
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    unparsed = index
-                    continue
+                if oversized:
+                    if not complete:
+                        unparsed = index
+                        continue
+                    turn = _unavailable_turn(
+                        index, "This transcript record is too large to display."
+                    )
+                else:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except (ValueError, RecursionError):
+                        unparsed = index
+                        continue
+                    try:
+                        turn = _summarize_turn(entry, index)
+                    except (TypeError, AttributeError, RecursionError):
+                        turn = _unavailable_turn(
+                            index, "This transcript record cannot be displayed."
+                        )
                 unparsed = None
-                turns.append(_summarize_turn(entry, index))
+                size = len(json.dumps(turn).encode("utf-8"))
+                if size > PAGE_MAX_BYTES:
+                    turn = _unavailable_turn(
+                        index, "This transcript record is too large to display."
+                    )
+                    size = len(json.dumps(turn).encode("utf-8"))
+                if turns and retained + size > PAGE_MAX_BYTES:
+                    next_index = index
+                    continue
+                retained += size
+                turns.append(turn)
     except OSError:
-        return [], 0
+        return [], 0, 0
     if unparsed is not None and unparsed == total - 1:
         total = unparsed
+    return turns, total, min(next_index, total) if next_index is not None else total
+
+
+def load_turns(transcript_path, since):
+    """The first bounded page from since and the physical line count."""
+    turns, total, _next = load_turn_page(transcript_path, since)
     return turns, total
 
 
@@ -662,13 +725,13 @@ async function poll(){
     if (data.turns && data.turns.length){
       const wasNear = nearBottom();
       for (const t of data.turns) render(t);
-      have = data.total;
+      have = data.next;
       liveEl.textContent = turnCountText(data.total);
       applyFilters();
       if (following && wasNear) window.scrollTo({ top: document.body.scrollHeight, behavior: 'auto' });
       else if (!following){ newWhilePaused += data.turns.length; setStatus(); }
     } else if (typeof data.total === 'number') {
-      have = data.total;
+      have = data.next;
       applyFilters();
     }
   } catch (e) {
@@ -717,6 +780,8 @@ setInterval(poll, 2000);
 
 
 class ViewerHandler(http.server.BaseHTTPRequestHandler):
+    timeout = 10
+
     def log_message(self, *args):
         pass
 
@@ -731,6 +796,13 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(encoded)
 
     def do_GET(self):
+        hosts = self.headers.get_all("Host") or []
+        authority = _LOCAL_AUTHORITY.fullmatch(hosts[0].strip()) if len(hosts) == 1 else None
+        if authority is None or (
+            authority.group(1) is not None and not 1 <= int(authority.group(1)) <= 65535
+        ):
+            self._send(421, '{"error":"misdirected_request"}', "application/json")
+            return
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/":
             self._send(200, PAGE_HTML, "text/html; charset=utf-8")
@@ -744,14 +816,43 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 except ValueError:
                     since = 0
             transcript_path = os.path.join(TRANSCRIPT_DIR, TRANSCRIPT_NAME)
-            turns, total = load_turns(transcript_path, max(0, since))
-            self._send(200, json.dumps({"turns": turns, "total": total}), "application/json")
+            turns, total, next_index = load_turn_page(transcript_path, max(0, since))
+            self._send(
+                200,
+                json.dumps({"turns": turns, "total": total, "next": next_index}),
+                "application/json",
+            )
             return
         self._send(404, "not found", "text/plain")
 
 
 class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        self._permits = threading.BoundedSemaphore(MAX_IN_FLIGHT_REQUESTS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._permits.acquire(blocking=False):
+            try:
+                request.settimeout(1)
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._permits.release()
+            self.shutdown_request(request)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._permits.release()
 
 
 def make_server(port):

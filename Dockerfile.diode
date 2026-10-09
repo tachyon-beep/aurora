@@ -1,6 +1,8 @@
 FROM python:3.13-slim
 
-RUN pip install --no-cache-dir trafilatura
+COPY requirements-diode.lock /tmp/requirements-diode.lock
+RUN pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/requirements-diode.lock \
+    && rm /tmp/requirements-diode.lock
 
 RUN groupadd --gid 65532 diodeuser \
     && useradd --create-home --uid 65532 --gid 65532 diodeuser

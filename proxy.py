@@ -11,6 +11,8 @@ import json
 import os
 import sys
 import datetime
+import hashlib
+from collections import deque
 
 import recorder_streams
 
@@ -25,7 +27,12 @@ EVENTS_MAX_BYTES = 16_777_216
 # a body is refused above this size rather than read into memory. Resource
 # hygiene inside the recorder, which runs under a memory limit; not a ceiling
 # on what a stream may spend.
-REQUEST_MAX_BYTES = int(os.environ.get("REQUEST_MAX_BYTES", str(16_777_216)))
+REQUEST_MAX_BYTES = min(int(os.environ.get("REQUEST_MAX_BYTES", str(2_097_152))), 2_097_152)
+REJECTED_AUDIT_BYTES = 65_536
+REJECTED_PREVIEW_BYTES = 4096
+REQUESTS_PER_MINUTE = 120
+MAX_IN_FLIGHT_REQUESTS = 2
+MAX_CONNECTIONS = 32
 # The most of a streamed body's raw bytes the recorder keeps, for a body that
 # carries no events, and the longest single event line it parses. The
 # reassembled completion is held whole; the body it came from is not.
@@ -34,6 +41,23 @@ STREAM_RETAIN_BYTES = 1_048_576
 _transcript_lock = threading.Lock()
 _events_lock = threading.Lock()
 _active_bindings = set()
+_request_permits = threading.BoundedSemaphore(MAX_IN_FLIGHT_REQUESTS)
+_connection_permits = threading.BoundedSemaphore(MAX_CONNECTIONS)
+_request_times = deque()
+_request_times_lock = threading.Lock()
+
+
+def admit_request_resources():
+    """A shared request-work ceiling, independent of model-spend accounting."""
+    now = time.monotonic()
+    with _request_times_lock:
+        while _request_times and _request_times[0] <= now - 60:
+            _request_times.popleft()
+        if len(_request_times) >= REQUESTS_PER_MINUTE:
+            return False
+        _request_times.append(now)
+        return True
+
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 FRAMING_HEADERS = ("content-length", "transfer-encoding", "connection", "content-encoding")
@@ -590,7 +614,7 @@ def stream_response_data(record):
 
 class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    timeout = 300
+    timeout = 10
 
     def log_message(self, format, *args):
         sys.stdout.write(
@@ -602,7 +626,15 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         if self.path != "/api/v1/chat/completions":
             self.send_error(404, "Not Found")
             return
+        if not _request_permits.acquire(blocking=False):
+            self._refuse_and_close(503, "recorder concurrent request-work limit exceeded")
+            return
+        try:
+            self._post()
+        finally:
+            _request_permits.release()
 
+    def _post(self):
         if self.headers.get("Transfer-Encoding"):
             self._refuse_and_close(411, "request body must carry a content-length")
             return
@@ -619,6 +651,9 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         if content_length > REQUEST_MAX_BYTES:
             self._refuse_and_close(413, f"request body must be at most {REQUEST_MAX_BYTES} bytes")
             return
+        if not admit_request_resources():
+            self._refuse_and_close(429, "recorder request-work limit exceeded; retry later")
+            return
         req_body = self.rfile.read(content_length)
         stream = getattr(self.server, "stream_name", "core")
         registry = getattr(self.server, "registry", None)
@@ -628,12 +663,20 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         if registry is not None and stream != "core":
             req_body, refused, ticket = registry.admit(stream, req_body)
 
-        try:
-            req_data = json.loads(req_body.decode("utf-8"))
-        except Exception:
-            req_data = None
-        if not isinstance(req_data, dict):
-            req_data = {"raw_body": req_body.decode("utf-8", errors="replace")}
+        if refused is not None and len(req_body) > REJECTED_AUDIT_BYTES:
+            req_data = {
+                "request_body_omitted": True,
+                "request_bytes": len(req_body),
+                "request_sha256": hashlib.sha256(req_body).hexdigest(),
+                "request_preview": req_body[:REJECTED_PREVIEW_BYTES].decode("utf-8", "replace"),
+            }
+        else:
+            try:
+                req_data = json.loads(req_body.decode("utf-8"))
+            except Exception:
+                req_data = None
+            if not isinstance(req_data, dict):
+                req_data = {"raw_body": req_body.decode("utf-8", errors="replace")}
 
         event_id = request_id()
         messages = req_data.get("messages")
@@ -986,6 +1029,34 @@ class UnixHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     address_family = socket.AF_UNIX
     daemon_threads = True
     allow_reuse_address = False
+
+    def __init__(self, *args, **kwargs):
+        self._connection_permits = _connection_permits
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._connection_permits.acquire(blocking=False):
+            try:
+                request.settimeout(1)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n"
+                    b"Content-Length: 0\r\n\r\n"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._connection_permits.release()
+            self.shutdown_request(request)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_permits.release()
 
     def server_bind(self):
         try:

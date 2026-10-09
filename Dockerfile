@@ -7,11 +7,15 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY vendor/ /tmp/vendor/
-COPY requirements-agent.txt /tmp/requirements-agent.txt
-RUN set -- /tmp/vendor/wheels/*.whl; \
-    if [ -e "$1" ]; then pip install --no-cache-dir "$@"; fi \
-    && pip install --no-cache-dir -r /tmp/requirements-agent.txt \
-    && rm -rf /tmp/vendor /tmp/requirements-agent.txt
+COPY requirements-agent.lock requirements-agent-local.lock requirements-local-wheels.lock requirements-build.lock /tmp/
+COPY scripts/install_local_wheels.py /tmp/install_local_wheels.py
+RUN lock=/tmp/requirements-agent.lock; \
+    if [ -f /tmp/vendor/wheels/loomweave-1.5.0-py3-none-linux_x86_64.whl ]; then lock=/tmp/requirements-agent-local.lock; fi \
+    && python /tmp/install_local_wheels.py /tmp/vendor/wheels /tmp/requirements-local-wheels.lock \
+    && pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/requirements-build.lock \
+    && pip install --no-cache-dir --no-build-isolation --require-hashes -r "$lock" \
+    && pip check \
+    && rm -rf /tmp/vendor /tmp/requirements-agent.lock /tmp/requirements-agent-local.lock /tmp/requirements-local-wheels.lock /tmp/requirements-build.lock /tmp/install_local_wheels.py
 
 # Cargo resolves against the local registry mounted read-only at /vendor;
 # caches and build artifacts land on the disk-backed /build volume because

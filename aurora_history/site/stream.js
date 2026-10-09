@@ -228,6 +228,9 @@ export function renderTurn(item) {
   node.append(head);
 
   for (const r of item.refused) node.append(renderAttemptLine(item, r));
+  if (item.refused_omitted) {
+    node.append(el("p", "muted", `${item.refused_omitted} earlier attempts. Open the turn navigator to read them.`));
+  }
 
   const body = el("div", "tb-b");
   if (!item.reasoning) body.classList.add("noreason");

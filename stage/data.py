@@ -1,7 +1,7 @@
 import bisect
 import datetime
 import difflib
-import glob
+import fnmatch
 import json
 import math
 import os
@@ -23,6 +23,27 @@ MAX_EPOCH_AGE_SECONDS = 30 * 86400
 SUBCALL_MESSAGE_LIMIT = 2
 SUBCALL_PROMPT_CHARS = 200
 MIN_SUMMARY_CHARS = 80
+DIRECTORY_ENTRIES_MAX = 10_000
+
+
+class DirectoryLimitError(Exception):
+    """A directory cannot be completely read within the public service's work budget."""
+
+
+def directory_names(path):
+    """All names within a fixed raw-entry budget, or an explicit resource failure.
+
+    Filtering happens after this boundary, so irrelevant names consume the same
+    budget. A failed scan never returns a partial count or incarnation history.
+    """
+    names = []
+    with os.scandir(path) as entries:
+        for entry in entries:
+            if len(names) >= DIRECTORY_ENTRIES_MAX:
+                raise DirectoryLimitError("directory entry limit exceeded")
+            names.append(entry.name)
+    return names
+
 
 DIODE_VERBS = {
     "weather": "read the weather",
@@ -366,7 +387,15 @@ def tombstone_paths(work_dir):
     Entries that resolve outside the mirror, or that are not regular files, are
     dropped.
     """
-    found = glob.glob(os.path.join(work_dir, "tombstones", "incarnation-*.txt"))
+    directory = os.path.join(work_dir, "tombstones")
+    try:
+        found = [
+            os.path.join(directory, name)
+            for name in directory_names(directory)
+            if fnmatch.fnmatchcase(name, "incarnation-*.txt")
+        ]
+    except OSError:
+        return []
     return sorted(
         (path for path in found if contained_file(work_dir, path) is not None),
         reverse=True,
@@ -908,7 +937,7 @@ def diode_activity(diode_dir, limit=8, deaths=None, incarnation=None):
     output_dir = os.path.join(diode_dir, "output")
     outputs = []
     try:
-        listing = sorted(os.listdir(output_dir), reverse=True)
+        listing = sorted(directory_names(output_dir), reverse=True)
     except OSError:
         listing = []
     operations_total, operations_life = _count_operations(listing, deaths, incarnation)
@@ -1198,7 +1227,7 @@ def diode_published(diode_dir, limit=2):
     """(newest published excerpts, total count) from the diode's published directory."""
     published_dir = os.path.join(diode_dir, "published")
     try:
-        names = sorted(os.listdir(published_dir), reverse=True)
+        names = sorted(directory_names(published_dir), reverse=True)
     except OSError:
         return [], 0
     total = len(names)
@@ -1233,7 +1262,7 @@ def diode_spoken(diode_dir, limit=2):
     """
     spoken_dir = os.path.join(diode_dir, "spoken")
     try:
-        names = sorted((n for n in os.listdir(spoken_dir) if n.endswith(".mp3")), reverse=True)
+        names = sorted((n for n in directory_names(spoken_dir) if n.endswith(".mp3")), reverse=True)
     except OSError:
         return [], 0
     total = len(names)

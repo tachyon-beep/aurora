@@ -1,6 +1,8 @@
 import errno
 import gzip
 import http.client
+import hashlib
+from collections import deque
 import importlib
 import io
 import json
@@ -16,6 +18,57 @@ import pytest
 
 import proxy
 import recorder_streams
+
+
+@pytest.fixture(autouse=True)
+def _reset_resource_window(monkeypatch):
+    monkeypatch.setattr(proxy, "_request_times", deque())
+
+
+@pytest.mark.parametrize("shape", ["raw", "array", "dictionary"])
+def test_large_local_refusals_have_bounded_audit_with_digest(
+    stream_factory, transcripts, upstream, registry, shape
+):
+    path = stream_factory(budget=0)
+    if shape == "raw":
+        body = b"\xff" * 131_072
+    elif shape == "array":
+        body = json.dumps(["x" * 131_072]).encode()
+    else:
+        body = json.dumps({"messages": [], "content": "x" * 131_072}).encode()
+    transport = httpx.HTTPTransport(uds=path)
+    with httpx.Client(transport=transport, base_url="http://localhost") as client:
+        response = client.post("/api/v1/chat/completions", content=body)
+    assert response.status_code in (400, 429)
+    assert not upstream["seen"]
+    (entry,) = _entries(transcripts)
+    audit = entry["request"]
+    assert audit["request_body_omitted"] is True
+    assert audit["request_bytes"] == len(body)
+    assert audit["request_sha256"] == hashlib.sha256(body).hexdigest()
+    assert len(json.dumps(entry)) < 32_768
+    assert registry._histories.get("aux", []) == []
+
+
+def test_large_accepted_core_request_keeps_original_canonical_record(
+    core_server, upstream, transcripts
+):
+    request = {"model": "m", "messages": [{"role": "user", "content": "x" * 131_072}]}
+    assert _post(core_server, request).status_code == 200
+    assert _entries(transcripts)[0]["request"] == request
+    assert json.loads(upstream["seen"]["data"]) == request
+
+
+def test_recorder_work_window_bounds_unmetered_core_without_model_charges(
+    core_server, transcripts, monkeypatch
+):
+    monkeypatch.setattr(proxy, "REQUESTS_PER_MINUTE", 1)
+    assert _post(core_server, {"messages": []}).status_code == 200
+    response = _post(core_server, {"messages": []})
+    assert response.status_code == 429
+    assert "request-work limit" in response.json()["error"]["message"]
+    assert response.headers["Connection"] == "close"
+    assert len(_entries(transcripts)) == 1
 
 
 def _proxy():
@@ -400,7 +453,7 @@ def _used_tokens(registry):
 
 def test_the_handler_speaks_http_1_1_with_a_bounded_idle_timeout():
     assert proxy.ProxyHTTPRequestHandler.protocol_version == "HTTP/1.1"
-    assert proxy.ProxyHTTPRequestHandler.timeout == 300
+    assert proxy.ProxyHTTPRequestHandler.timeout == 10
 
 
 @pytest.mark.parametrize(
@@ -605,6 +658,61 @@ def test_two_requests_share_one_connection(core_server):
             assert json.loads(body)["choices"][0]["message"]["content"] == "hi"
     finally:
         client.close()
+
+
+def test_idle_core_connections_leave_capacity_for_a_declared_stream(core_server, stream_factory):
+    clients = [_connect(core_server) for _ in range(proxy.MAX_IN_FLIGHT_REQUESTS)]
+    readers = [client.makefile("rb") for client in clients]
+    try:
+        for client, reader in zip(clients, readers):
+            client.sendall(_raw_request({"model": "m", "messages": []}))
+            status, headers, _body = _read_message(reader)
+            assert status.startswith("HTTP/1.1 200")
+            assert headers.get("connection", "").lower() != "close"
+        path = stream_factory()
+        assert _post(path, {"model": "m", "messages": []}).status_code == 200
+    finally:
+        for reader in readers:
+            reader.close()
+        for client in clients:
+            client.close()
+
+
+def test_active_body_work_is_bounded_across_streams_and_releases_after_completion(
+    core_server, stream_factory, monkeypatch
+):
+    entered = threading.Barrier(proxy.MAX_IN_FLIGHT_REQUESTS + 1)
+    release = threading.Event()
+
+    def slow_forward(request, timeout=None):
+        entered.wait(timeout=5)
+        assert release.wait(timeout=5)
+        return _BufferedResponse(b'{"choices": []}')
+
+    monkeypatch.setattr(proxy, "forward_open", slow_forward)
+    clients = [_connect(core_server) for _ in range(proxy.MAX_IN_FLIGHT_REQUESTS)]
+    readers = [client.makefile("rb") for client in clients]
+    try:
+        for client in clients:
+            client.sendall(_raw_request({"model": "m", "messages": []}))
+        entered.wait(timeout=5)
+        path = stream_factory()
+        response = _post(path, {"model": "m", "messages": []})
+        assert response.status_code == 503
+        assert response.headers["Connection"] == "close"
+        release.set()
+        for reader in readers:
+            assert _read_message(reader)[0].startswith("HTTP/1.1 200")
+        monkeypatch.setattr(
+            proxy, "forward_open", lambda *a, **k: _BufferedResponse(b'{"choices": []}')
+        )
+        assert _post(path, {"model": "m", "messages": []}).status_code == 200
+    finally:
+        release.set()
+        for reader in readers:
+            reader.close()
+        for client in clients:
+            client.close()
 
 
 def test_an_unknown_route_is_framed_and_closes_the_connection(core_server):

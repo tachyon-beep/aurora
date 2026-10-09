@@ -103,6 +103,8 @@ def console_token():
 
 HANDLER_TIMEOUT_SECONDS = 10
 MAX_IN_FLIGHT_REQUESTS = 32
+_blog_permit = threading.BoundedSemaphore(1)
+_public_permits = threading.BoundedSemaphore(2)
 SNAPSHOT_TTL_SECONDS = 1.0
 SNAPSHOT_COLD_WAIT_SECONDS = 5.0
 
@@ -1010,6 +1012,8 @@ def lineage_snapshot():
     now = time.time()
     try:
         return _lineage_snapshot(now)
+    except data.DirectoryLimitError:
+        raise
     except Exception:
         return {
             "now": now,
@@ -1267,6 +1271,8 @@ def stream_snapshot():
     now = time.time()
     try:
         return _assemble_snapshot(now)
+    except data.DirectoryLimitError:
+        raise
     except Exception:
         return _empty_snapshot(now)
 
@@ -1318,6 +1324,18 @@ def blog_response(query):
 
 class StreamHandler(_BaseHandler):
     def do_GET(self):
+        if not _public_permits.acquire(blocking=False):
+            self._send(503, json.dumps({"error": "request_limit"}))
+            return
+        try:
+            try:
+                self._get()
+            except data.DirectoryLimitError:
+                self._send(503, json.dumps({"error": "directory_limit"}))
+        finally:
+            _public_permits.release()
+
+    def _get(self):
         parsed = urlparse(self.path)
         route = parsed.path
         if route == "/":
@@ -1327,19 +1345,31 @@ class StreamHandler(_BaseHandler):
                 200, telemetry_page.TELEMETRY_PAGE_HTML, content_type="text/html; charset=utf-8"
             )
         elif route == "/blog":
-            try:
-                status, body = blog_response(parse_qs(parsed.query))
-            except Exception:
-                status, body = (
-                    500,
-                    "<!doctype html><title>error</title><p>the blog could not be rendered</p>",
+            if not _blog_permit.acquire(blocking=False):
+                self._send(
+                    503,
+                    "<!doctype html><title>busy</title><p>Please try again.</p>",
+                    content_type="text/html; charset=utf-8",
                 )
-            self._send(
-                status,
-                body,
-                content_type="text/html; charset=utf-8",
-                extra={"Content-Security-Policy": BLOG_CSP},
-            )
+                return
+            try:
+                try:
+                    status, body = blog_response(parse_qs(parsed.query))
+                except data.DirectoryLimitError:
+                    raise
+                except Exception:
+                    status, body = (
+                        500,
+                        "<!doctype html><title>error</title><p>the blog could not be rendered</p>",
+                    )
+                self._send(
+                    status,
+                    body,
+                    content_type="text/html; charset=utf-8",
+                    extra={"Content-Security-Policy": BLOG_CSP},
+                )
+            finally:
+                _blog_permit.release()
         elif route == "/sense":
             self._send(200, sense_page.SENSE_PAGE_HTML, content_type="text/html; charset=utf-8")
         elif route == "/api/stream":
@@ -1358,21 +1388,15 @@ class StreamHandler(_BaseHandler):
     def _handle_audio(self, name):
         """Serve one utterance's audio.
 
-        The name is matched against the directory listing rather than joined
-        from the request, so traversal is impossible by construction. The
-        listing check runs before any path is built, so no request string ever
-        reaches the filesystem.
+        Only one basename can be opened, through the contained-file descriptor
+        boundary. A request never enumerates the agent-writable directory.
 
         The body is streamed rather than buffered. This route is on the public
         stream port, so concurrent requests for one file must not each hold a
         whole copy in the container's memory.
         """
         spoken_dir = os.path.join(DIODE_DIR, "spoken")
-        try:
-            listing = os.listdir(spoken_dir)
-        except OSError:
-            listing = []
-        if not name.endswith(".mp3") or name not in listing:
+        if not name.endswith(".mp3") or "/" in name or "\\" in name or "\x00" in name:
             self._send(404, json.dumps({"error": "not found"}))
             return
         self._send_contained(

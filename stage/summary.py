@@ -6,7 +6,6 @@ endpoint and cached in memory; the request path only ever reads the cache.
 """
 
 import difflib
-import glob
 import hashlib
 import os
 import threading
@@ -114,11 +113,7 @@ def _ending_kind(text):
 
 def _tombstone_notes(work_dir):
     """(newest-first tombstone note lines, total tombstone count)."""
-    try:
-        found = glob.glob(os.path.join(work_dir, "tombstones", "incarnation-*.txt"))
-    except OSError:
-        return [], 0
-    paths = sorted(p for p in found if data.contained_file(work_dir, p) is not None)
+    paths = list(reversed(data.tombstone_paths(work_dir)))
     total = len(paths)
     notes = []
     for position, path in enumerate(reversed(paths[-MAX_TOMBSTONES:])):

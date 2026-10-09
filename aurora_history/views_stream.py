@@ -32,15 +32,17 @@ from stage.data import MIN_SUMMARY_CHARS, first_sentence
 
 LIFE_BLOCKS = 20
 NO_SEQ = 2**62
+REFUSED_ROWS_MAX = 200
 UNITS = (
     "SELECT p.seq, p.attempts, p.final, e.kind FROM placement p JOIN entries e ON e.seq = p.seq"
     " WHERE p.rev = ? AND p.life_ix IS ? AND p.seq <= ? AND p.seq > ? AND p.seq < ?"
     " ORDER BY p.seq {order}"
 )
 TURN_ROWS = (
-    "SELECT p.seq, p.life_ix, p.turn, p.attempt, p.attempts, p.final, e.*"
+    "SELECT p.seq, p.life_ix, p.turn, p.attempt, p.attempts, p.final,"
+    " e.key, e.epoch, e.kind, e.has_reply, e.status, substr(e.error, 1, ?) AS error"
     " FROM placement p JOIN entries e ON e.seq = p.seq"
-    " WHERE p.rev = ? AND p.life_ix = ? AND p.turn = ? AND p.seq <= ? ORDER BY p.seq"
+    " WHERE p.rev = ? AND p.life_ix = ? AND p.turn = ? AND p.seq < ?"
 )
 
 
@@ -227,11 +229,12 @@ def _target(snap: Snapshot, params: dict) -> tuple[Unit | None, str | None]:
 
 
 class _Filler:
-    def __init__(self, ctx, conn, snap: Snapshot, enabled: bool):
+    def __init__(self, ctx, conn, snap: Snapshot, enabled: bool, target_attempt=None):
         self.ctx = ctx
         self.conn = conn
         self.snap = snap
         self.enabled = enabled
+        self.target_attempt = target_attempt
 
     def item(self, unit: Unit) -> dict:
         return getattr(self, unit.type)(unit) | {"cursor": cursor_text(unit.cursor)}
@@ -292,11 +295,27 @@ class _Filler:
     def turn(self, unit: Unit) -> dict:
         ix = unit.cursor[0]
         place = self.snap.place(unit.seq)
-        found = self.conn.execute(
-            TURN_ROWS, (self.snap.place_rev, ix, place["turn"], self.snap.max_seq)
+        final = self.snap.slot(
+            self.conn.execute(
+                "SELECT e.*, p.life_ix, p.turn, p.attempt, p.attempts, p.final"
+                " FROM entries e JOIN placement p ON p.seq = e.seq WHERE e.seq = ? AND p.rev = ?",
+                (unit.seq, self.snap.place_rev),
+            ).fetchone()
         )
-        rows = [self.snap.slot(row) for row in found]
-        final = next(row for row in rows if row["seq"] == unit.seq)
+        params = (ERROR_CHARS + 1, self.snap.place_rev, ix, place["turn"], unit.seq)
+        rows = [
+            self.snap.slot(row)
+            for row in self.conn.execute(
+                TURN_ROWS + " ORDER BY p.seq DESC LIMIT ?", (*params, REFUSED_ROWS_MAX)
+            )
+        ]
+        if self.target_attempt and not any(row["key"] == self.target_attempt for row in rows):
+            target = self.conn.execute(
+                TURN_ROWS + " AND e.key = ?", (*params, self.target_attempt)
+            ).fetchone()
+            if target is not None:
+                rows.append(self.snap.slot(target))
+        rows.sort(key=lambda row: row["seq"])
         life = self.snap.lives[ix]
         obs = observation(self.ctx, self.conn, self.snap, final, place)
         acts = actions(self.snap, final["seq"], final["key"], ix)
@@ -311,6 +330,7 @@ class _Filler:
             "timestamp": final["timestamp"],
             "attempt": final["attempt"],
             "attempt_count": final["attempts"],
+            "refused_omitted": max(0, final["attempts"] - 1 - len(rows)),
             "refused": [
                 {
                     "key": row["key"],
@@ -379,7 +399,7 @@ def stream_view(ctx, conn, params: dict) -> dict:
     snap = Snapshot.load(ctx, conn, params)
     limit = limit_param(params, STREAM_PAGE)
     units, earlier, later, target, attempt, missing = _page(snap, params, limit)
-    filler = _Filler(ctx, conn, snap, worker_enabled(params))
+    filler = _Filler(ctx, conn, snap, worker_enabled(params), attempt)
     return {
         "revision": snap.rev,
         "items": [filler.item(unit) for unit in units],

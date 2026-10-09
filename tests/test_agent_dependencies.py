@@ -1,5 +1,12 @@
 import subprocess
+import hashlib
+import re
 from pathlib import Path
+
+import pytest
+from packaging.requirements import Requirement
+
+from scripts.install_local_wheels import install
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,138 +89,115 @@ def test_agent_dependency_manifest_is_exact() -> None:
     assert _requirements() == EXPECTED_PACKAGES
 
 
-def test_dockerfile_installs_agent_dependency_manifest() -> None:
-    instructions = _dockerfile_instructions()
-    manifest_copy = "COPY requirements-agent.txt /tmp/requirements-agent.txt"
-    manifest_install_run = (
-        "RUN set -- /tmp/vendor/wheels/*.whl; "
-        'if [ -e "$1" ]; then pip install --no-cache-dir "$@"; fi '
-        "&& pip install --no-cache-dir -r /tmp/requirements-agent.txt "
-        "&& rm -rf /tmp/vendor /tmp/requirements-agent.txt"
-    )
-
-    manifest_copies = [
-        (index, instruction)
-        for index, instruction in enumerate(instructions)
-        if instruction.split(maxsplit=1)[0].upper() == "COPY"
-        and "requirements-agent.txt" in instruction
-        and "/tmp/requirements-agent.txt" in instruction
-    ]
-    pip_runs = [
-        (index, instruction)
-        for index, instruction in enumerate(instructions)
-        if instruction.split(maxsplit=1)[0].upper() == "RUN" and "pip install" in instruction
-    ]
-
-    assert len(manifest_copies) == 1
-    assert len(pip_runs) == 1
-
-    copy_index, copy_instruction = manifest_copies[0]
-    run_index, install_run = pip_runs[0]
-    assert copy_instruction == manifest_copy
-    assert install_run == manifest_install_run
-    assert copy_index < run_index
+@pytest.mark.parametrize(
+    "stem,inputs",
+    [
+        ("agent", "requirements-agent.txt"),
+        ("diode", "requirements-diode.in"),
+        ("media", "requirements-media.in"),
+        ("build", "requirements-build.in"),
+    ],
+)
+def test_locks_pin_and_hash_every_package_and_match_inputs(stem, inputs):
+    raw = (ROOT / f"requirements-{stem}.lock").read_text()
+    entries = raw.replace("\\\n", " ").splitlines()
+    locked = {}
+    for entry in entries:
+        words = entry.split()
+        requirement = Requirement(words[0])
+        versions = list(requirement.specifier)
+        assert len(versions) == 1 and versions[0].operator == "=="
+        assert words[1:] and all(re.fullmatch(r"--hash=sha256:[a-f0-9]{64}", h) for h in words[1:])
+        locked[requirement.name.lower().replace("_", "-")] = versions[0].version
+    for entry in (ROOT / inputs).read_text().splitlines():
+        if not entry or entry.startswith("#"):
+            continue
+        requirement = Requirement(entry)
+        version = locked[requirement.name.lower().replace("_", "-")]
+        assert version in requirement.specifier
 
 
-def test_local_wheels_are_optional_for_a_clean_checkout() -> None:
-    instructions = _dockerfile_instructions()
-
-    assert "COPY vendor/wheels/ /tmp/wheels/" not in instructions
-    vendor_copy_index = instructions.index("COPY vendor/ /tmp/vendor/")
-    install_index = next(
-        index
-        for index, instruction in enumerate(instructions)
-        if instruction.startswith("RUN set -- /tmp/vendor/wheels/*.whl;")
-    )
-    assert vendor_copy_index < install_index
-    assert 'if [ -e "$1" ]; then pip install --no-cache-dir "$@"; fi' in instructions[install_index]
+def test_every_runtime_pip_install_requires_hashes():
+    for name in ("Dockerfile", "Dockerfile.diode", "Dockerfile.sense", "Dockerfile.video"):
+        text = (ROOT / name).read_text().replace("\\\n", " ")
+        installs = [line for line in text.splitlines() if "pip install" in line]
+        assert installs and all("--require-hashes" in line and ".lock" in line for line in installs)
+    text = (ROOT / "Dockerfile").read_text()
+    assert text.index("python /tmp/install_local_wheels.py") < text.index("pip install")
 
 
-def _install_body() -> str:
-    """The shell body Docker runs for the dependency install layer."""
-    runs = [
-        instruction
-        for instruction in _dockerfile_instructions()
-        if instruction.split(maxsplit=1)[0].upper() == "RUN" and "pip install" in instruction
-    ]
-    assert len(runs) == 1
-    return runs[0].removeprefix("RUN ")
+def test_source_builds_cannot_resolve_an_unhashed_build_environment():
+    text = (ROOT / "Dockerfile").read_text()
+    assert "--only-binary=:all: --require-hashes -r /tmp/requirements-build.lock" in text
+    assert text.index("requirements-build.lock \\\n") < text.index("--no-build-isolation")
+    assert '--no-build-isolation --require-hashes -r "$lock"' in text
+    for name in ("Dockerfile.diode", "Dockerfile.sense", "Dockerfile.video"):
+        assert "--only-binary=:all: --require-hashes" in (ROOT / name).read_text()
 
 
-def _run_install(tmp_path, *, wheel: bool, pip_exit: int) -> tuple[int, list[str]]:
-    """Run the install layer's body with pip stubbed, off any real /tmp.
-
-    Docker runs a RUN instruction through `/bin/sh -c` with no `-e`, so running the
-    body the same way is what shows whether a failed install fails the build. Every
-    absolute path is rewritten under tmp_path first, because the body ends in an
-    `rm -rf` of the paths it names.
-    """
-    body = _install_body()
-    sandbox = str(tmp_path)
-    rewritten = body.replace("/tmp/", f"{sandbox}/tmp/")
-    assert body.count("/tmp/") == rewritten.count(f"{sandbox}/tmp/")
-
-    wheels = tmp_path / "tmp" / "vendor" / "wheels"
-    wheels.mkdir(parents=True)
-    if wheel:
-        (wheels / "example-1.0-py3-none-any.whl").write_text("", encoding="utf-8")
-    (tmp_path / "tmp" / "requirements-agent.txt").write_text("example\n", encoding="utf-8")
-
-    stub_dir = tmp_path / "bin"
-    stub_dir.mkdir()
-    calls = tmp_path / "calls"
-    stub = stub_dir / "pip"
-    stub.write_text(f'#!/bin/sh\necho "$@" >> "{calls}"\nexit {pip_exit}\n', encoding="utf-8")
-    stub.chmod(0o755)
-
-    result = subprocess.run(
-        ["/bin/sh", "-c", rewritten],
-        env={"PATH": f"{stub_dir}:/usr/bin:/bin"},
-        capture_output=True,
-        text=True,
-    )
-    recorded = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
-    return result.returncode, recorded
+def test_optional_local_wheels_are_skipped_when_absent(tmp_path, monkeypatch):
+    manifest = tmp_path / "manifest"
+    manifest.write_text("example-1-py3-none-any.whl " + "0" * 64 + "\n")
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(a))
+    install(tmp_path / "missing", manifest)
+    assert not calls
 
 
-def test_a_failed_manifest_install_fails_the_build(tmp_path) -> None:
-    """The layer's exit status must be the install's, not that of the cleanup after it."""
-    code, calls = _run_install(tmp_path, wheel=False, pip_exit=1)
+@pytest.mark.parametrize("kind", ["tampered", "unreviewed"])
+def test_invalid_local_wheel_refuses_before_any_installer(tmp_path, monkeypatch, kind):
+    wheel_dir = tmp_path / "wheels"
+    wheel_dir.mkdir()
+    name = "example-1-py3-none-any.whl"
+    (wheel_dir / (name if kind == "tampered" else "other-1-py3-none-any.whl")).write_bytes(b"bad")
+    manifest = tmp_path / "manifest"
+    manifest.write_text(name + " " + "0" * 64 + "\n")
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(a))
+    with pytest.raises(ValueError):
+        install(wheel_dir, manifest)
+    assert not calls
 
+
+def test_reviewed_local_wheel_keeps_override_and_is_hash_checked(tmp_path, monkeypatch):
+    wheel_dir = tmp_path / "wheels"
+    wheel_dir.mkdir()
+    wheel = wheel_dir / "example-1-py3-none-any.whl"
+    wheel.write_bytes(b"reviewed local source")
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    manifest = tmp_path / "manifest"
+    manifest.write_text(wheel.name + " " + digest + "\n")
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        assert kwargs["check"] is True
+        assert "--no-deps" in command and "--require-hashes" in command
+        lock = Path(command[-1]).read_text()
+        assert wheel.as_uri() in lock and f"--hash=sha256:{digest}" in lock
+
+    monkeypatch.setattr(subprocess, "run", run)
+    install(wheel_dir, manifest)
     assert len(calls) == 1
-    assert code != 0
 
 
-def test_a_failed_wheel_install_fails_the_build(tmp_path) -> None:
-    """A wheel install that fails must stop the layer rather than fall through to the index."""
-    code, calls = _run_install(tmp_path, wheel=True, pip_exit=1)
-
-    assert len(calls) == 1
-    assert code != 0
-
-
-def test_a_clean_checkout_installs_the_manifest_alone(tmp_path) -> None:
-    """No vendored wheel is not a failure: the empty glob is skipped and the build goes on."""
-    code, calls = _run_install(tmp_path, wheel=False, pip_exit=0)
-
-    assert code == 0
-    assert calls == [
-        "install --no-cache-dir -r " + str(tmp_path / "tmp" / "requirements-agent.txt")
-    ]
-    assert not (tmp_path / "tmp" / "vendor").exists()
-    assert not (tmp_path / "tmp" / "requirements-agent.txt").exists()
+def test_failed_registry_install_fails_layer_and_does_not_hide_failure(tmp_path):
+    instruction = next(line for line in _dockerfile_instructions() if "pip install" in line)
+    body = instruction.removeprefix("RUN ").replace("/tmp/", str(tmp_path) + "/")
+    bins = tmp_path / "bin"
+    bins.mkdir()
+    for name, code in (("python", 0), ("pip", 7)):
+        path = bins / name
+        path.write_text(f"#!/bin/sh\nexit {code}\n")
+        path.chmod(0o755)
+    result = subprocess.run(["sh", "-c", body], env={"PATH": str(bins) + ":/usr/bin:/bin"})
+    assert result.returncode == 7
 
 
-def test_a_vendored_wheel_is_installed_before_the_manifest(tmp_path) -> None:
-    code, calls = _run_install(tmp_path, wheel=True, pip_exit=0)
-
-    assert code == 0
-    assert len(calls) == 2
-    assert calls[0].endswith("example-1.0-py3-none-any.whl")
-    assert calls[1].endswith("requirements-agent.txt")
-
-
-def test_dockerignore_includes_agent_dependency_manifest() -> None:
-    dockerignore_lines = (ROOT / ".dockerignore").read_text().splitlines()
-
-    assert "!requirements-agent.txt" in dockerignore_lines
+def test_local_override_versions_match_registry_lock():
+    locked = (ROOT / "requirements-agent-local.lock").read_text()
+    for line in (ROOT / "requirements-local-wheels.lock").read_text().splitlines():
+        filename, digest = line.split()
+        name, version, *_parts = filename.split("-")
+        assert f"{name.replace('_', '-')}=={version}" in locked
+        assert re.fullmatch(r"[a-f0-9]{64}", digest)

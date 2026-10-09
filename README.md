@@ -196,6 +196,23 @@ recorder. Transcripts accumulate on the `transcripts` volume.
 The viewer starts with the stack; open `http://localhost:8090` to watch the transcript in a live
 web feed. It is read-only and ephemeral — stop it and nothing persists.
 
+The viewer accepts only localhost and loopback IP Host names, including remapped host ports.
+It reads at most 64 turns and 512 KiB of summarized content per page, then continues from a
+separate physical-line cursor. Records larger than 256 KiB remain in the transcript and show
+an explicit display diagnostic. At most two viewer handlers run concurrently.
+
+Recorder request work has a separate resource ceiling: two concurrent requests across all
+sockets, 32 bounded connections, 120 bodies per minute, and at most 2 MiB per body. `REQUEST_MAX_BYTES` can lower that
+size ceiling. These limits do not charge model budgets. Unconsumed refusals close the connection;
+large locally rejected bodies are audited with their length, SHA-256 and a bounded preview.
+Accepted requests retain their complete canonical transcript record.
+
+Public stage directory reads fail explicitly above 10,000 raw entries, including names that
+would be filtered out. They do not report partial incarnation counts. Blog rendering has one
+response permit, a bounded rendered-post cache, and a visible diagnostic for excessive expansion.
+History keeps a bounded window of retry metadata, reports omitted attempts, and retains named
+attempt links; the turn navigator still pages through every attempt.
+
 ### Building the workshop
 
 The harness image includes a small, read-only `/garden` containing exactly two factual documents:
@@ -311,6 +328,19 @@ A local virtualenv is used for tests and linting (the containers themselves need
 
 The harness code is standard-library-first; the only third-party dependencies are the agent's model
 client and a small set of curated packages baked into the image.
+
+### Runtime dependency locks
+
+Runtime pip installs use the fully hashed `requirements-*.lock` files. The `.in` files and
+`requirements-agent.txt` describe the package set; regenerate locks with `uv pip compile
+--generate-hashes --python-version 3.13 --python-platform x86_64-manylinux_2_28`, review versions,
+and rebuild the images. Keep the registry-only agent lock and the local Loomweave variant in sync.
+The agent's source packages build with the hashed `requirements-build.lock` tools and
+build isolation disabled. The diode and media images accept wheels only, so no installer
+can resolve a separate unpinned build-tool environment.
+The optional wheels are installed first and checked against `requirements-local-wheels.lock`.
+A changed wheel requires review and an updated digest; unknown or altered wheels fail the build.
+Do not regenerate these digests automatically as part of a build.
 
 ### Agent history page
 
