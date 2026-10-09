@@ -126,13 +126,15 @@ fetch_kern() {
     tmp=$(mktemp -d)
     curl -sSL --retry 3 --retry-all-errors "https://codeload.github.com/$repo/tar.gz/$ref" \
         | tar xz -C "$tmp"
-    mkdir -p "$OUT/notation/$name"
     # Notation only. The upstream tarballs also carry rendered PDFs, MIDI, and
     # README/txt notes: the prose and renderings go for invariant 2, the MIDI
     # goes because this wave ships music as notation and not as sound.
-    # --parents keeps the repo-relative directory structure, so scores with the
+    # Keep the repo-relative directory structure, so scores with the
     # same basename in different composer directories do not collide.
-    (cd "$tmp"/*/ && find . -name '*.krn' -exec cp --parents {} "$OUT/notation/$name/" \;)
+    if ! python3 "$REPO_DIR/scripts/copy_corpus_scores.py" "$tmp" "$OUT/notation/$name"; then
+        rm -rf "$tmp"
+        return 1
+    fi
     rm -rf "$tmp"
 }
 fetch_kern bach-370-chorales craigsapp/bach-370-chorales          master
