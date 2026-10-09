@@ -1058,5 +1058,7 @@ def test_volumes_stays_out_of_git_and_the_image_build_context() -> None:
 def test_no_image_copies_the_host_volume_tooling() -> None:
     for dockerfile in ROOT.glob("Dockerfile*"):
         text = dockerfile.read_text(encoding="utf-8")
-        for name in ("scripts/", "volume_images.py", "create_volume_image.sh"):
+        for name in ("volume_images.py", "create_volume_image.sh"):
             assert name not in text, f"{dockerfile.name} names {name}"
+        allowed = "COPY scripts/install_local_wheels.py /tmp/install_local_wheels.py"
+        assert "scripts/" not in text.replace(allowed, ""), dockerfile.name
