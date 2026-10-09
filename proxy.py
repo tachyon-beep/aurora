@@ -836,12 +836,35 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             "response": response_data,
         }
 
+        with _transcript_lock:
+            try:
+                with open(TRANSCRIPT_FILE, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(entry) + "\n")
+            except Exception as e:
+                print(f"Error writing transcript: {e}", file=sys.stderr)
+            rotate_if_needed(TRANSCRIPT_FILE)
+
+        # Presentation is best effort; the original exchange is already recorded.
+        for render in (
+            ProxyHTTPRequestHandler._display_console_transcript,
+            ProxyHTTPRequestHandler._display_plain_transcript,
+        ):
+            try:
+                render(request_data, response_data, entry["timestamp"])
+            except Exception as exc:
+                try:
+                    print(f"Error displaying transcript: {exc}", file=sys.stderr)
+                except Exception:
+                    pass
+
+    @classmethod
+    def _display_console_transcript(cls, request_data, response_data, timestamp):
         print("\n" + "=" * 80)
         print(f"PROXY INTERCEPTED REQUEST | Model: {request_data.get('model')}")
         print("=" * 80)
         for msg in request_data.get("messages", []):
             role = msg.get("role", "unknown").upper()
-            content = self._display_text(msg.get("content", ""))
+            content = cls._display_text(msg.get("content", ""))
             tool_calls = msg.get("tool_calls")
             name = msg.get("name")
             name_suffix = f" (Name: {name})" if name else ""
@@ -888,17 +911,9 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         print("=" * 80 + "\n")
         sys.stdout.flush()
 
-        with _transcript_lock:
-            try:
-                with open(TRANSCRIPT_FILE, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(entry) + "\n")
-                print(f"Recorded transaction in: {os.path.basename(TRANSCRIPT_FILE)}")
-            except Exception as e:
-                print(f"Error writing transcript: {e}", file=sys.stderr)
-            rotate_if_needed(TRANSCRIPT_FILE)
-
+    @classmethod
+    def _display_plain_transcript(cls, request_data, response_data, timestamp):
         plain_log_lines = []
-        timestamp = entry["timestamp"]
         plain_log_lines.append("=" * 80)
         plain_log_lines.append(f"TRANSACTION | {timestamp} | Model: {request_data.get('model')}")
         plain_log_lines.append("=" * 80)
@@ -906,7 +921,7 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         plain_log_lines.append("--- REQUEST MESSAGES ---")
         for msg in request_data.get("messages", []):
             role = msg.get("role", "unknown").upper()
-            content = self._display_text(msg.get("content", ""))
+            content = cls._display_text(msg.get("content", ""))
             tool_calls = msg.get("tool_calls")
             name = msg.get("name")
             name_suffix = f" (Name: {name})" if name else ""
@@ -953,9 +968,6 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             try:
                 with open(PLAIN_TRANSCRIPT_FILE, "a", encoding="utf-8") as f:
                     f.write(plain_log_content)
-                print(
-                    f"Recorded plain text transaction in: {os.path.basename(PLAIN_TRANSCRIPT_FILE)}"
-                )
             except Exception as e:
                 print(f"Error writing plain transcript: {e}", file=sys.stderr)
             rotate_if_needed(PLAIN_TRANSCRIPT_FILE)

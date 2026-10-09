@@ -401,6 +401,181 @@ def test_the_handler_speaks_http_1_1_with_a_bounded_idle_timeout():
     assert proxy.ProxyHTTPRequestHandler.timeout == 300
 
 
+@pytest.mark.parametrize(
+    "messages",
+    [
+        None,
+        7,
+        "bad",
+        {},
+        [None],
+        [[]],
+        ["bad"],
+        [{"role": None}],
+        [{"role": 7}],
+        [{"tool_calls": 7}],
+        [{"tool_calls": [None]}],
+        [{"tool_calls": [{"function": None}]}],
+        [{"tool_calls": [{"function": {"name": 7}}]}],
+    ],
+)
+def test_malformed_messages_preserve_transcript_and_response(
+    core_server, upstream, transcripts, messages
+):
+    request = {"model": "m", "messages": messages}
+    response = _post(core_server, request)
+    assert response.status_code == 200
+    assert response.json() == {"choices": [{"message": {"content": "hi"}}]}
+    assert json.loads(upstream["seen"]["data"]) == request
+    (entry,) = _entries(transcripts)
+    assert entry["request"] == request
+    assert entry["response"] == response.json()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        None,
+        7,
+        "bad",
+        [],
+        [None],
+        {"choices": 7},
+        {"choices": "bad"},
+        {"choices": [None]},
+        {"choices": [[]]},
+        {"choices": {"first": {}}},
+        {"choices": [{"message": None}]},
+        {"choices": [{"message": {"tool_calls": [None]}}]},
+        {"choices": [{"message": {"tool_calls": [{"function": None}]}}]},
+        {"choices": [{"message": {"tool_calls": [{"function": {"name": 7}}]}}]},
+    ],
+)
+def test_malformed_responses_preserve_transcript_and_response(
+    core_server, upstream, transcripts, body
+):
+    raw = json.dumps(body).encode("utf-8")
+    upstream["response"] = lambda: _BufferedResponse(raw)
+    request = {"model": "m", "messages": []}
+    response = _post(core_server, request)
+    assert response.status_code == 200
+    assert response.content == raw
+    (entry,) = _entries(transcripts)
+    assert entry["request"] == request
+    assert entry["response"] == body
+
+
+def test_malformed_messages_preserve_local_refusal(stream_factory, transcripts, upstream):
+    path = stream_factory(budget=0)
+    request = {"model": "m", "messages": [None]}
+    response = _post(path, request)
+    assert response.status_code == 429
+    assert upstream["seen"] == {}
+    (entry,) = _entries(transcripts)
+    assert entry["request"] == request
+    assert entry["response"] == response.json()
+
+
+def test_malformed_messages_preserve_streamed_transcript(core_server, upstream, transcripts):
+    raw = _event({"choices": [{"delta": {"content": "hi"}}]}) + "data: [DONE]\n\n"
+    upstream["response"] = lambda: _StreamingResponse([raw.encode("utf-8")])
+    request = {"model": "m", "messages": [None], "stream": True}
+    response = _post(core_server, request)
+    assert response.status_code == 200
+    assert response.content == raw.encode("utf-8")
+    (entry,) = _wait_until(lambda: _entries(transcripts))
+    assert entry["request"] == request
+    assert entry["response"]["choices"][0]["message"]["content"] == "hi"
+
+
+def test_transcript_is_persisted_before_presentation(transcripts, monkeypatch):
+    request = {"model": "m", "messages": []}
+    response = {"choices": []}
+    attempts = []
+
+    def broken_print(*args, **kwargs):
+        (entry,) = _entries(transcripts)
+        assert entry["request"] == request
+        assert entry["response"] == response
+        attempts.append(args)
+        raise OSError("display unavailable")
+
+    monkeypatch.setattr(proxy, "print", broken_print, raising=False)
+    handler = object.__new__(proxy.ProxyHTTPRequestHandler)
+    handler.log_transcript(request, response)
+    assert attempts
+    assert len(_entries(transcripts)) == 1
+    assert (transcripts / "transcript.txt").exists()
+
+
+def test_malformed_streamed_json_preserves_transcript(core_server, upstream, transcripts):
+    body = {"choices": [None]}
+    raw = json.dumps(body).encode("utf-8")
+    upstream["response"] = lambda: _StreamingResponse([raw])
+    request = {"model": "m", "messages": [], "stream": True}
+    response = _post(core_server, request)
+    assert response.status_code == 200
+    assert response.content == raw
+    (entry,) = _wait_until(lambda: _entries(transcripts))
+    assert entry["request"] == request
+    assert entry["response"] == body
+
+
+def test_malformed_aux_response_preserves_settlement(
+    stream_factory, upstream, transcripts, registry
+):
+    path = stream_factory(budget=100)
+    body = {"choices": [None], "usage": {"total_tokens": 7}}
+    raw = json.dumps(body).encode("utf-8")
+    upstream["response"] = lambda: _BufferedResponse(raw)
+    response = _post(path, {"model": "m", "messages": [], "max_tokens": 10})
+    assert response.status_code == 200
+    assert response.content == raw
+    (entry,) = _entries(transcripts)
+    assert entry["stream"] == "aux"
+    assert entry["response"] == body
+    assert _used_tokens(registry) == 7
+
+
+def test_valid_transcript_preserves_displays(core_server, upstream, transcripts, capsys):
+    call = {"id": "call-1", "function": {"name": "lookup", "arguments": "{}"}}
+    request = {
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "hello"}]},
+            {"role": "assistant", "tool_calls": [call]},
+            {"role": "tool", "name": "lookup", "content": "tool-result"},
+        ],
+    }
+    body = {
+        "choices": [
+            {
+                "message": {
+                    "content": "answer",
+                    "reasoning_content": "reason",
+                    "tool_calls": [call],
+                }
+            }
+        ]
+    }
+    upstream["response"] = lambda: _BufferedResponse(json.dumps(body).encode("utf-8"))
+    response = _post(core_server, request)
+    assert response.status_code == 200
+    assert response.json() == body
+    (entry,) = _entries(transcripts)
+    assert entry["request"] == request
+    assert entry["response"] == body
+    plain = (transcripts / "transcript.txt").read_text()
+    console = capsys.readouterr().out
+    assert "[ASSISTANT RESPONSE]: answer" in plain
+    assert "[THINKING/REASONING]: reason" in plain
+    assert "[TOOL CALLS INITIATED]: lookup" in plain
+    assert "[Tool call output omitted]" in plain
+    assert "tool-result" not in plain
+    assert "tool-result" in console
+    assert "[ASSISTANT]: answer" in console
+
+
 def test_a_non_streamed_response_is_framed_by_content_length(core_server):
     client = _connect(core_server)
     try:
