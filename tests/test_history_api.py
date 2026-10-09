@@ -658,6 +658,45 @@ def _refused_line(epoch: float, n: int) -> bytes:
     return json.dumps(entry).encode("utf-8")
 
 
+def test_stream_bounds_retry_metadata_and_preserves_links_to_omitted_attempts(tmp_path):
+    import tracemalloc
+
+    from aurora_history.views_stream import REFUSED_ROWS_MAX
+
+    host = Host(tmp_path)
+    host.index()
+    first = _max_seq(host) + 1
+    epoch = host.fixture.base_epoch + 10 * DAY
+    lines = []
+    for index in range(REFUSED_ROWS_MAX + 5):
+        entry = json.loads(_refused_line(epoch + index, index))
+        entry["request"]["tools"][0]["function"]["name"] = "x" * 65_536
+        entry["response"]["error"]["message"] = "😀" * 1000
+        lines.append(json.dumps(entry).encode())
+    host.append(*lines, _loop_line(epoch + len(lines), len(lines)))
+    host.index()
+    with serving({1: host.runtime()}) as server:
+        tracemalloc.start()
+        try:
+            page = get(server, query("/api/stream", host=1, latest=1, limit=1))
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        (turn,) = [item for item in page["items"] if item["type"] == "turn"]
+        assert len(turn["refused"]) == REFUSED_ROWS_MAX
+        assert turn["refused_omitted"] == 5
+        assert turn["attempt_count"] == REFUSED_ROWS_MAX + 6
+        assert peak < 4_000_000
+        assert all(len(row["error"]) <= 300 for row in turn["refused"])
+        target = host.key(first)
+        named = get(server, query("/api/stream", host=1, entry=target, limit=1))
+        (target_turn,) = [item for item in named["items"] if item["type"] == "turn"]
+        assert named["target_attempt"] == target
+        assert target in [row["key"] for row in target_turn["refused"]]
+        assert len(target_turn["refused"]) <= REFUSED_ROWS_MAX + 1
+        assert target_turn["refused_omitted"] == 4
+
+
 def _untimed_line(n: int) -> bytes:
     entry = {
         "stream": "core",

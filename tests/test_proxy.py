@@ -1,4 +1,6 @@
 import http.client
+import hashlib
+from collections import deque
 import importlib
 import io
 import json
@@ -14,6 +16,57 @@ import pytest
 
 import proxy
 import recorder_streams
+
+
+@pytest.fixture(autouse=True)
+def _reset_resource_window(monkeypatch):
+    monkeypatch.setattr(proxy, "_request_times", deque())
+
+
+@pytest.mark.parametrize("shape", ["raw", "array", "dictionary"])
+def test_large_local_refusals_have_bounded_audit_with_digest(
+    stream_factory, transcripts, upstream, registry, shape
+):
+    path = stream_factory(budget=0)
+    if shape == "raw":
+        body = b"\xff" * 131_072
+    elif shape == "array":
+        body = json.dumps(["x" * 131_072]).encode()
+    else:
+        body = json.dumps({"messages": [], "content": "x" * 131_072}).encode()
+    transport = httpx.HTTPTransport(uds=path)
+    with httpx.Client(transport=transport, base_url="http://localhost") as client:
+        response = client.post("/api/v1/chat/completions", content=body)
+    assert response.status_code in (400, 429)
+    assert not upstream["seen"]
+    (entry,) = _entries(transcripts)
+    audit = entry["request"]
+    assert audit["request_body_omitted"] is True
+    assert audit["request_bytes"] == len(body)
+    assert audit["request_sha256"] == hashlib.sha256(body).hexdigest()
+    assert len(json.dumps(entry)) < 32_768
+    assert registry._histories.get("aux", []) == []
+
+
+def test_large_accepted_core_request_keeps_original_canonical_record(
+    core_server, upstream, transcripts
+):
+    request = {"model": "m", "messages": [{"role": "user", "content": "x" * 131_072}]}
+    assert _post(core_server, request).status_code == 200
+    assert _entries(transcripts)[0]["request"] == request
+    assert json.loads(upstream["seen"]["data"]) == request
+
+
+def test_recorder_work_window_bounds_unmetered_core_without_model_charges(
+    core_server, transcripts, monkeypatch
+):
+    monkeypatch.setattr(proxy, "REQUESTS_PER_MINUTE", 1)
+    assert _post(core_server, {"messages": []}).status_code == 200
+    response = _post(core_server, {"messages": []})
+    assert response.status_code == 429
+    assert "request-work limit" in response.json()["error"]["message"]
+    assert response.headers["Connection"] == "close"
+    assert len(_entries(transcripts)) == 1
 
 
 def _proxy():
@@ -398,7 +451,7 @@ def _used_tokens(registry):
 
 def test_the_handler_speaks_http_1_1_with_a_bounded_idle_timeout():
     assert proxy.ProxyHTTPRequestHandler.protocol_version == "HTTP/1.1"
-    assert proxy.ProxyHTTPRequestHandler.timeout == 300
+    assert proxy.ProxyHTTPRequestHandler.timeout == 10
 
 
 @pytest.mark.parametrize(

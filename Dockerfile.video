@@ -9,7 +9,10 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir yt-dlp pillow
+# The yt-dlp and pillow dependency closure is versioned and hash checked.
+COPY requirements-media.lock /tmp/requirements-media.lock
+RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements-media.lock \
+    && rm /tmp/requirements-media.lock
 
 RUN useradd --create-home --uid 1000 videouser
 

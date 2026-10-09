@@ -11,10 +11,12 @@ import hashlib
 import html
 import os
 import re
+import sys
+import threading
 import time
 from collections import OrderedDict
 
-from stage.data import contained_file, open_contained
+from stage.data import contained_file, directory_names, open_contained
 
 POST_READ_BYTES = 65_536
 POSTS_MAX = 1000
@@ -22,9 +24,13 @@ POSTS_PER_PAGE = 10
 SLUG_MAX = 64
 POST_CACHE_MAX = 64
 POST_CACHE_TTL = 300.0
+POST_CACHE_BYTES = 4 * 1024 * 1024
+POST_CACHE_ENTRY_BYTES = 512 * 1024
+POST_HTML_CHARS = 131_072
 
 _clock = time.monotonic
 _post_cache = OrderedDict()
+_cache_lock = threading.Lock()
 
 # Every class excludes its own closer and is length-capped, so no opener rescans past the next closer.
 _URL = r"[^\s()]{1,2048}(?:\([^\s()]{0,256}\)[^\s()]{0,2048})?"
@@ -354,7 +360,7 @@ def list_posts(diode_dir):
     """(post stems newest first, truncated) for the regular .md files under blog/."""
     blog_dir = os.path.join(diode_dir, "blog")
     try:
-        names = sorted((n for n in os.listdir(blog_dir) if n.endswith(".md")), reverse=True)
+        names = sorted((n for n in directory_names(blog_dir) if n.endswith(".md")), reverse=True)
     except OSError:
         return [], False
     truncated = len(names) > POSTS_MAX
@@ -390,23 +396,37 @@ def read_post(diode_dir, name):
 
 def _cached_post(key):
     """A copy of the rendered post cached under key while it is fresh, else None."""
-    entry = _post_cache.get(key)
-    if entry is None:
-        return None
-    if _clock() - entry[1] >= POST_CACHE_TTL:
-        _post_cache.pop(key, None)
-        return None
-    return dict(entry[0])
+    with _cache_lock:
+        entry = _post_cache.get(key)
+        if entry is None:
+            return None
+        if _clock() - entry[1] >= POST_CACHE_TTL:
+            _post_cache.pop(key, None)
+            return None
+        return dict(entry[0])
+
+
+def _cache_bytes(key, post):
+    return (
+        sys.getsizeof(key)
+        + sum(sys.getsizeof(value) for value in key)
+        + sys.getsizeof(post)
+        + sum(sys.getsizeof(k) + sys.getsizeof(v) for k, v in post.items())
+        + 128
+    )
 
 
 def _store_post(key, post):
-    _post_cache.pop(key, None)
-    _post_cache[key] = (post, _clock())
-    while len(_post_cache) > POST_CACHE_MAX:
-        try:
-            _post_cache.popitem(last=False)
-        except KeyError:
-            break
+    with _cache_lock:
+        _post_cache.pop(key, None)
+        size = _cache_bytes(key, post)
+        if size > POST_CACHE_ENTRY_BYTES or size > POST_CACHE_BYTES:
+            return
+        _post_cache[key] = (post, _clock())
+        retained = sum(_cache_bytes(k, value[0]) for k, value in _post_cache.items())
+        while len(_post_cache) > POST_CACHE_MAX or retained > POST_CACHE_BYTES:
+            old_key, (old_post, _stamp) = _post_cache.popitem(last=False)
+            retained -= _cache_bytes(old_key, old_post)
 
 
 def _render_post(name, raw):
@@ -415,13 +435,16 @@ def _render_post(name, raw):
     epoch = _stamp_epoch(name)
     slug = _slug(name)
     label = name.encode("utf-8", "replace").decode("utf-8")
+    rendered = render_markdown(text, id_prefix=f"p{slug}-")
+    if len(rendered) > POST_HTML_CHARS:
+        rendered = "<p>This post is too large to display.</p>"
     return {
         "name": name,
         "slug": slug,
         "epoch": epoch,
         "stamp": _stamp_label(label, epoch),
         "title": first_heading(text) or _stamp_label(label, epoch),
-        "html": render_markdown(text, id_prefix=f"p{slug}-"),
+        "html": rendered,
         "truncated": truncated,
     }
 
