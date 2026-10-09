@@ -1,5 +1,6 @@
 import datetime
 import errno
+import http.client
 import ipaddress
 import json
 import math
@@ -98,11 +99,9 @@ def _default_resolver(host):
 def classify_url(url, resolver=_default_resolver):
     """Return (ok, reason). ok is False for non-http(s) or non-public targets.
 
-    Resolves the host and rejects loopback, link-local, private, reserved, or
-    multicast addresses. The fetch that follows resolves the name again, so a
-    name whose answer changes between this check and the fetch is not caught
-    here; the egress network, which hosts no other service, is what bounds
-    such a target.
+    This preflight provides early refusal messages. The HTTP transport also
+    validates its own DNS answer and connects directly to those numeric
+    addresses, so a DNS change after this check cannot bypass the policy.
     """
     try:
         parsed = urlparse(url)
@@ -117,6 +116,11 @@ def classify_url(url, resolver=_default_resolver):
         addrs = resolver(host)
     except Exception as e:
         return False, f"resolution failed: {e}"
+    return _classify_addresses(addrs)
+
+
+def _classify_addresses(addrs):
+    """Apply the same destination policy to preflight and connection answers."""
     if not addrs:
         return False, "no addresses"
     for addr in addrs:
@@ -997,8 +1001,72 @@ class _ValidatingRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _make_opener():
-    return urllib.request.build_opener(_ValidatingRedirectHandler)
+def _connect_public(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+    """Resolve once, validate every answer, and connect only to that address set."""
+    host, port = address
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    ok, reason = _classify_addresses([info[4][0] for info in infos])
+    if not ok:
+        raise OSError(f"refused: {reason}")
+    last_error = None
+    for family, socktype, proto, _, target in infos:
+        sock = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            # target is a numeric sockaddr from the validated resolution above;
+            # do not use create_connection, which would resolve the name again.
+            sock.connect(target)
+            peer = sock.getpeername()
+            if (
+                ipaddress.ip_address(peer[0]) != ipaddress.ip_address(target[0])
+                or peer[1] != target[1]
+            ):
+                raise OSError("refused: connected peer does not match validated target")
+            return sock
+        except OSError as exc:
+            last_error = exc
+            if sock is not None:
+                sock.close()
+    raise last_error
+
+
+class _PublicConnectionMixin:
+    def connect(self):
+        if self._tunnel_host:
+            raise OSError("refused: proxy tunnels are not supported")
+        self._create_connection = _connect_public
+        super().connect()
+
+
+class _PublicHTTPConnection(_PublicConnectionMixin, http.client.HTTPConnection):
+    pass
+
+
+class _PublicHTTPSConnection(_PublicConnectionMixin, http.client.HTTPSConnection):
+    pass
+
+
+class _PublicHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PublicHTTPConnection, req)
+
+
+class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PublicHTTPSConnection, req, context=self._context)
+
+
+def _make_opener(redirect_handler=_ValidatingRedirectHandler):
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _PublicHTTPHandler,
+        _PublicHTTPSHandler,
+        redirect_handler,
+    )
 
 
 def _fetch(url):
@@ -1258,7 +1326,7 @@ def _speak_request(text):
         method="POST",
     )
     try:
-        opener = urllib.request.build_opener(_NoRedirectHandler)
+        opener = _make_opener(_NoRedirectHandler)
         with opener.open(request, timeout=FETCH_TIMEOUT) as resp:
             audio = resp.read(MAX_AUDIO_BYTES)
     except urllib.error.HTTPError as e:
