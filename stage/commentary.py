@@ -391,6 +391,7 @@ MAX_TOKENS = 90
 TEMPERATURE = 0.7
 MAX_COLOUR_CHARS = 180
 FIELD_CHARS = 80
+FIELD_INPUT_CHARS = 2048
 FENCE_TOKENS = ("BEGIN BEAT", "END BEAT")
 _FENCE_PATTERN = re.compile("|".join(re.escape(token) for token in FENCE_TOKENS), re.IGNORECASE)
 
@@ -438,7 +439,7 @@ def publish_beat(beat):
 
 
 def _field(value, cap=FIELD_CHARS):
-    """One prompt value: flattened to a single line, no fence markers, clamped.
+    """One bounded prompt prefix: single line, no fence markers, clamped.
 
     The agent controls some of these values (a tool name, a diode command) end
     to end, with no closed vocabulary and no upstream truncation. Flattening to
@@ -452,7 +453,8 @@ def _field(value, cap=FIELD_CHARS):
     reassemble into "END BEAT" once something between them is cut), so a
     single non-repeating substitution is not a complete defense.
     """
-    text = "".join(c if c.isprintable() else " " for c in str(value))
+    text = str(value)[:FIELD_INPUT_CHARS]
+    text = "".join(c if c.isprintable() else " " for c in text)
     text = " ".join(text.split())
     while True:
         stripped = " ".join(_FENCE_PATTERN.sub("", text).split())

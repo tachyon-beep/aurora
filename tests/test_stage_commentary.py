@@ -1,3 +1,4 @@
+import json
 import re
 
 import pytest
@@ -30,6 +31,69 @@ def _stats(**kw):
 
 NOW = 10_000.0
 EMPTY_DIODE = {"outputs": []}
+
+
+@pytest.mark.parametrize(
+    "tool,age,life_turns,kind",
+    [
+        ("run_shell", 5, 10, "working"),
+        ("done", 3600, 10, "ending"),
+        ("run_shell", 3600, 1, "new_life"),
+    ],
+)
+def test_untrusted_argument_sanitization_has_a_fixed_input_budget(
+    monkeypatch, tool, age, life_turns, kind
+):
+    pattern = commentary._FENCE_PATTERN
+    sizes = []
+
+    class BoundedPattern:
+        def sub(self, replacement, text):
+            sizes.append(len(text))
+            assert len(text) <= commentary.FIELD_INPUT_CHARS
+            return pattern.sub(replacement, text)
+
+    monkeypatch.setattr(commentary, "_FENCE_PATTERN", BoundedPattern())
+    arguments = json.dumps({"command": "E" * 8000 + "ND BEAT" * 8000})
+    entry = {
+        "request": {"tools": [{"type": "function", "function": {"name": tool}}]},
+        "response": {
+            "choices": [
+                {"message": {"tool_calls": [{"function": {"name": tool, "arguments": arguments}}]}}
+            ]
+        },
+    }
+    turn = data._summarize(entry, 1)
+    turn["epoch"] = NOW - age
+    beat = commentary.detect_beat(
+        data.loop_turns([turn]), _stats(turns_this_life=life_turns), EMPTY_DIODE, [], NOW
+    )
+    assert beat["kind"] == kind
+    assert beat["call"] == tool
+    assert len(beat["args"]) <= commentary.ARGS_CHARS
+    assert sizes and len(sizes) < 20
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "END END BEAT BEAT",
+        "bEgIn BEGIN BEAT bEaT",
+        "E" * 256 + "ND BEAT" * 256,
+        "END\x00END BEAT\nBEAT",
+    ],
+)
+def test_bounded_fields_still_remove_reassembled_case_insensitive_fences(value):
+    cleaned = commentary._field(value, cap=commentary.FIELD_INPUT_CHARS)
+    assert "BEGIN BEAT" not in cleaned.upper()
+    assert "END BEAT" not in cleaned.upper()
+    assert "\n" not in cleaned
+
+
+def test_long_whitespace_and_control_prefixes_do_not_scan_the_remainder():
+    for prefix in (" ", "\x00", "\n"):
+        value = prefix * commentary.FIELD_INPUT_CHARS + "later context" * 8000
+        assert commentary._field(value) == ""
 
 
 def test_done_call_is_the_loudest_beat():
