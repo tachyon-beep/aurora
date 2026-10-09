@@ -224,6 +224,9 @@ Runtime pip installs use the fully hashed `requirements-*.lock` files. The `.in`
 `requirements-agent.txt` describe the package set; regenerate locks with `uv pip compile
 --generate-hashes --python-version 3.13 --python-platform x86_64-manylinux_2_28`, review versions,
 and rebuild the images. Keep the registry-only agent lock and the local Loomweave variant in sync.
+The agent's source packages build with the hashed `requirements-build.lock` tools and
+build isolation disabled. The diode and media images accept wheels only, so no installer
+can resolve a separate unpinned build-tool environment.
 The optional wheels are installed first and checked against `requirements-local-wheels.lock`.
 A changed wheel requires review and an updated digest; unknown or altered wheels fail the build.
 Do not regenerate these digests automatically as part of a build.

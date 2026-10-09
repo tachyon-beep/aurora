@@ -658,6 +658,61 @@ def test_two_requests_share_one_connection(core_server):
         client.close()
 
 
+def test_idle_core_connections_leave_capacity_for_a_declared_stream(core_server, stream_factory):
+    clients = [_connect(core_server) for _ in range(proxy.MAX_IN_FLIGHT_REQUESTS)]
+    readers = [client.makefile("rb") for client in clients]
+    try:
+        for client, reader in zip(clients, readers):
+            client.sendall(_raw_request({"model": "m", "messages": []}))
+            status, headers, _body = _read_message(reader)
+            assert status.startswith("HTTP/1.1 200")
+            assert headers.get("connection", "").lower() != "close"
+        path = stream_factory()
+        assert _post(path, {"model": "m", "messages": []}).status_code == 200
+    finally:
+        for reader in readers:
+            reader.close()
+        for client in clients:
+            client.close()
+
+
+def test_active_body_work_is_bounded_across_streams_and_releases_after_completion(
+    core_server, stream_factory, monkeypatch
+):
+    entered = threading.Barrier(proxy.MAX_IN_FLIGHT_REQUESTS + 1)
+    release = threading.Event()
+
+    def slow_forward(request, timeout=None):
+        entered.wait(timeout=5)
+        assert release.wait(timeout=5)
+        return _BufferedResponse(b'{"choices": []}')
+
+    monkeypatch.setattr(proxy, "forward_open", slow_forward)
+    clients = [_connect(core_server) for _ in range(proxy.MAX_IN_FLIGHT_REQUESTS)]
+    readers = [client.makefile("rb") for client in clients]
+    try:
+        for client in clients:
+            client.sendall(_raw_request({"model": "m", "messages": []}))
+        entered.wait(timeout=5)
+        path = stream_factory()
+        response = _post(path, {"model": "m", "messages": []})
+        assert response.status_code == 503
+        assert response.headers["Connection"] == "close"
+        release.set()
+        for reader in readers:
+            assert _read_message(reader)[0].startswith("HTTP/1.1 200")
+        monkeypatch.setattr(
+            proxy, "forward_open", lambda *a, **k: _BufferedResponse(b'{"choices": []}')
+        )
+        assert _post(path, {"model": "m", "messages": []}).status_code == 200
+    finally:
+        release.set()
+        for reader in readers:
+            reader.close()
+        for client in clients:
+            client.close()
+
+
 def test_an_unknown_route_is_framed_and_closes_the_connection(core_server):
     client = _connect(core_server)
     try:

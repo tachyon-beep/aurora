@@ -95,6 +95,7 @@ def test_agent_dependency_manifest_is_exact() -> None:
         ("agent", "requirements-agent.txt"),
         ("diode", "requirements-diode.in"),
         ("media", "requirements-media.in"),
+        ("build", "requirements-build.in"),
     ],
 )
 def test_locks_pin_and_hash_every_package_and_match_inputs(stem, inputs):
@@ -123,6 +124,15 @@ def test_every_runtime_pip_install_requires_hashes():
         assert installs and all("--require-hashes" in line and ".lock" in line for line in installs)
     text = (ROOT / "Dockerfile").read_text()
     assert text.index("python /tmp/install_local_wheels.py") < text.index("pip install")
+
+
+def test_source_builds_cannot_resolve_an_unhashed_build_environment():
+    text = (ROOT / "Dockerfile").read_text()
+    assert "--only-binary=:all: --require-hashes -r /tmp/requirements-build.lock" in text
+    assert text.index("requirements-build.lock \\\n") < text.index("--no-build-isolation")
+    assert '--no-build-isolation --require-hashes -r "$lock"' in text
+    for name in ("Dockerfile.diode", "Dockerfile.sense", "Dockerfile.video"):
+        assert "--only-binary=:all: --require-hashes" in (ROOT / name).read_text()
 
 
 def test_optional_local_wheels_are_skipped_when_absent(tmp_path, monkeypatch):

@@ -1,7 +1,7 @@
 FROM python:3.13-slim
 
 COPY requirements-diode.lock /tmp/requirements-diode.lock
-RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements-diode.lock \
+RUN pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/requirements-diode.lock \
     && rm /tmp/requirements-diode.lock
 
 RUN useradd --create-home --uid 1000 diodeuser

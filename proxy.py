@@ -32,6 +32,7 @@ REJECTED_AUDIT_BYTES = 65_536
 REJECTED_PREVIEW_BYTES = 4096
 REQUESTS_PER_MINUTE = 120
 MAX_IN_FLIGHT_REQUESTS = 2
+MAX_CONNECTIONS = 32
 # The most of a streamed body's raw bytes the recorder keeps, for a body that
 # carries no events, and the longest single event line it parses. The
 # reassembled completion is held whole; the body it came from is not.
@@ -41,6 +42,7 @@ _transcript_lock = threading.Lock()
 _events_lock = threading.Lock()
 _active_bindings = set()
 _request_permits = threading.BoundedSemaphore(MAX_IN_FLIGHT_REQUESTS)
+_connection_permits = threading.BoundedSemaphore(MAX_CONNECTIONS)
 _request_times = deque()
 _request_times_lock = threading.Lock()
 
@@ -624,7 +626,15 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         if self.path != "/api/v1/chat/completions":
             self.send_error(404, "Not Found")
             return
+        if not _request_permits.acquire(blocking=False):
+            self._refuse_and_close(503, "recorder concurrent request-work limit exceeded")
+            return
+        try:
+            self._post()
+        finally:
+            _request_permits.release()
 
+    def _post(self):
         if self.headers.get("Transfer-Encoding"):
             self._refuse_and_close(411, "request body must carry a content-length")
             return
@@ -1021,11 +1031,11 @@ class UnixHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = False
 
     def __init__(self, *args, **kwargs):
-        self._request_permits = _request_permits
+        self._connection_permits = _connection_permits
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
-        if not self._request_permits.acquire(blocking=False):
+        if not self._connection_permits.acquire(blocking=False):
             try:
                 request.settimeout(1)
                 request.sendall(
@@ -1039,14 +1049,14 @@ class UnixHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         try:
             super().process_request(request, client_address)
         except Exception:
-            self._request_permits.release()
+            self._connection_permits.release()
             self.shutdown_request(request)
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._request_permits.release()
+            self._connection_permits.release()
 
     def server_bind(self):
         try:
