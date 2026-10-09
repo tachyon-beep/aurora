@@ -38,6 +38,7 @@ TELEMETRY_DIR = os.environ.get("TELEMETRY_DIR", "/telemetry")
 SENSE_DIR = os.environ.get("SENSE_DIR", "/sense")
 STREAM_PORT = int(os.environ.get("STREAM_PORT", "8091"))
 CONSOLE_PORT = int(os.environ.get("CONSOLE_PORT", "8092"))
+DEFAULT_WARN_PERCENT = diag.DEFAULT_WARN_PERCENT
 STAGE_ROLES = ("stream", "console", "both")
 
 DISPLAY_TURNS = 10
@@ -244,6 +245,8 @@ class ConsoleHandler(_BaseHandler):
             self._handle_diag_stream(query)
         elif route == "/api/diag/entry":
             self._handle_diag_entry(query)
+        elif route == "/api/diag/volumes":
+            self._send(200, json.dumps(diag.volume_usage(volume_roots(), warn_percent())))
         elif route == "/api/roots":
             self._send(200, json.dumps(sorted(browse_roots())))
         elif route == "/api/browse":
@@ -396,6 +399,20 @@ class ConsoleHandler(_BaseHandler):
             self._send(404, json.dumps({"error": "not found"}))
             return
         self._send(200, json.dumps(record))
+
+
+def volume_roots():
+    """The mounted volumes whose fill the console reports, by name."""
+    return {"transcripts": TRANSCRIPT_DIR, "telemetry": TELEMETRY_DIR, "diode": DIODE_DIR}
+
+
+def warn_percent():
+    """The fill percentage at which a volume is flagged; an unusable setting keeps the default."""
+    try:
+        value = int(os.environ.get("AURORA_VOLUME_WARN_PERCENT", ""))
+    except ValueError:
+        return DEFAULT_WARN_PERCENT
+    return value if 1 <= value <= 100 else DEFAULT_WARN_PERCENT
 
 
 def _non_negative_int(value):

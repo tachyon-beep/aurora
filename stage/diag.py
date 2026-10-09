@@ -503,3 +503,54 @@ def _token_count(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return int(value)
+
+
+DEFAULT_WARN_PERCENT = 80
+
+
+def _usage_row(name, path):
+    """One root's capacity and device, or an unavailable row when it cannot be read."""
+    try:
+        device = os.stat(path).st_dev
+        fs = os.statvfs(path)
+    except OSError:
+        return {"name": name, "path": path, "status": "unavailable", "device": None}
+    unit = fs.f_frsize
+    used = (fs.f_blocks - fs.f_bfree) * unit
+    capacity = used + fs.f_bavail * unit
+    if capacity <= 0:
+        return {"name": name, "path": path, "status": "unavailable", "device": None}
+    return {
+        "name": name,
+        "path": path,
+        "status": "ok",
+        "device": device,
+        "used_bytes": used,
+        "capacity_bytes": capacity,
+        "percent": round(100 * used / capacity, 1),
+    }
+
+
+def volume_usage(roots, warn_percent=DEFAULT_WARN_PERCENT):
+    """Fill of each named root: used and capacity from statvfs, flagged at the threshold.
+
+    A root's row reads "warn" at or above warn_percent, "ok" below it, and
+    "unavailable" when its filesystem cannot be statted. Roots that report one
+    device share a filesystem, so none of them is bounded on its own: each row
+    names the others in shared_with. Only stat calls are made; no file is opened.
+    """
+    rows = [_usage_row(name, path) for name, path in roots.items()]
+    devices = [row.pop("device") for row in rows]
+    for row, device in zip(rows, devices):
+        row["shared_with"] = (
+            sorted(
+                other["name"]
+                for other, other_device in zip(rows, devices)
+                if other is not row and other_device == device
+            )
+            if device is not None
+            else []
+        )
+        if row["status"] == "ok" and row["percent"] >= warn_percent:
+            row["status"] = "warn"
+    return {"warn_percent": warn_percent, "volumes": rows}

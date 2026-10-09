@@ -90,7 +90,7 @@ flowchart LR
 | **agent** | Runs the model loop and rewrites its own source (`agent.py`). | No network interface at all — one loopback device, an empty routing table. Read-only image; work happens in a tmpfs. Reaches the model only through the recorder, over a unix socket it mounts read-only. |
 | **recorder** | A transparent proxy in front of the operator-configured upstream (OpenRouter by default). Holds the **upstream API key** — the credential the agent's own traffic runs on — injects the `Authorization` header, and appends every turn to the transcript. Also serves agent-declared stream sockets, each pacing its requests with a budgeted allowance and composing declared hyperparameters into the body, and appends a per-request event log beside the transcript. | Logs request/response **bodies only, never headers**, so the key never enters the transcript. The agent has no route to it beyond the proxied endpoint. |
 | **diode** | A one-way command channel. The agent writes declarative commands to a shared volume; the diode executes a **closed vocabulary** (e.g. vetted web fetches) and writes results back. | Egress-only. No code crosses the boundary — only a fixed set of commands. Web fetches are checked against an SSRF allow-list with redirect re-validation. |
-| **state volume** | Empty durable storage mounted at `/state`; nothing reads or executes it automatically. | Mounted only into the agent. Survives container replacement and ordinary Compose shutdown; removed only by explicit volume deletion. |
+| **state volume** | Empty durable storage mounted at `/state`; nothing reads or executes it automatically. | Mounted only into the agent. Backed by its own preallocated loop image, so it is bounded; survives container replacement and every Compose shutdown, `down -v` included. |
 | **watchdog** | Supervises the agent and recovers it if it breaks itself badly. | Self-editable by the agent, but the durable recovery baseline is built into the image and the real record lives outside the container. |
 | **pump** | A scheduler and supervisor in the agent's container. The agent registers entries in `/pump/entries.json`; the pump runs them at a time, on an interval, or keeps them alive — so work the agent arranges can outlive the incarnation that arranged it. | Runs from the read-only image, so the agent cannot edit it, and its volume is neither `/work` nor git-tracked, so it survives every recovery tier. Holds no credential, mounts nothing the agent does not already mount, and runs in the container with no network interface — its reach is exactly the agent's, closed by the same operator-side ceilings. Its entry caps are resource hygiene, not a boundary. |
 | **telemetry volume** | A mirror of the agent's working tree plus its captured log, written by the watchdog so the stage can show what the agent is doing without touching the agent's own filesystem. | Written only by the watchdog; mounted **read-only** into the stage. Symlinks are copied as links and never followed. |
@@ -162,9 +162,8 @@ treating as untrusted. See **Scope & limitations** below.
 
 ## Quick start
 
-Requires Docker with Compose v2, Python, `fallocate`, and ext4 tools on the host. The one-time build
-volume mount also requires root permission; the preparation script uses passwordless `sudo` when
-available and otherwise prints the exact mount command to run.
+Requires Docker with Compose v2, Python, `fallocate`, and ext4 tools on the host. Mounting the
+volume images requires root permission; the preparation script prints the exact `sudo` commands to run.
 
 ```bash
 cp .env.example .env
@@ -174,8 +173,16 @@ sh scripts/prepare_host.sh
 docker compose up --build
 ```
 
-Preparation creates and mounts the preallocated `/build` image (`AURORA_BUILD_SIZE`, default 10 GiB), creates the writable sense
-bind source, builds any missing offline Rust/Common Lisp/model assets, and generates the garden
+Preparation creates the preallocated volume images (the defaults total 67.375 GiB at one host and
+200.5 GiB at four; each size is an `AURORA_<KIND>_SIZE`), then prints one block of `sudo` commands
+and the `/etc/fstab` lines, and exits 2 until you have run them. The fstab lines carry
+`X-fstrim.notrim`, so the weekly `fstrim.timer` does not discard the images' preallocated blocks.
+The block mounts each image under
+`volumes/`, creates the `data/` directory inside it as 65532:65532, and prepares the sense
+directory. Compose binds only `data/`, so a service whose image is not mounted refuses to start.
+Rerun preparation until it exits 0; its last step, `python3 scripts/volume_images.py check`
+(no root needed), reports each image's mount, allocation and fill, with WARN at
+`AURORA_VOLUME_WARN_PERCENT` (default 80) and CRITICAL at 95. Preparation also builds any missing offline Rust/Common Lisp/model assets, and generates the garden
 and the llm console seed. Complete vendor assets are retained on later runs. The seed declares one
 stream per model named in `STREAM_MODEL_ALLOW_TEXT`/`STREAM_MODEL_ALLOW_VISION`, so changing an
 allow list means rerunning preparation and rebuilding the image.
@@ -203,13 +210,23 @@ sh scripts/prepare_host.sh
 docker compose build
 ```
 
-The named `/state` volume is initially empty and agent-private: it is mounted only into the agent. It
-survives `reset`, watchdog recovery, container replacement, and ordinary `docker compose down`.
-Aurora never scans or executes its contents. Only explicit volume deletion removes it:
+The `/state` volume is initially empty and agent-private: it is mounted only into the agent. It
+survives `reset`, watchdog recovery, container replacement, and every `docker compose down`,
+`down -v` included, because no named volumes exist: the data lives in the images under `volumes/`.
+Aurora never scans or executes its contents, and no script deletes an image. Removing data is
+your decision, made by hand on the host.
 
-```bash
-docker compose down -v  # destructive: removes state, diode data, transcripts, and telemetry
-```
+### Upgrading from named volumes
+
+The image-backed layout does not import existing Docker named-volume data. Stop the old
+stack without deleting its volumes and back up any state, transcripts, telemetry, diode,
+pump or video data you intend to retain before switching. Provision and mount the new
+images, copy retained data into the corresponding image's `data/` directory while the
+stack is stopped, and set its ownership to the service account, 65532:65532. Verify the
+copy and run `python3 scripts/volume_images.py check` before starting the new stack.
+Keep the old volumes until the migration has been verified; do not use `down -v` on the
+old configuration as a migration step. The sense frame cache is disposable: preparation
+clears it when correcting its ownership for the new service account.
 
 ### Streaming the stage
 
@@ -275,7 +292,7 @@ read-only with every capability dropped; the default image is pinned to a digest
 | `scripts/build_compose.py` | Generates `docker-compose.override.yml` for `AURORA_HOSTS` greater than 1. |
 | `scripts/overview.py` | A host-side page showing every host at once, with a model commentary tab; reads only each stage's loopback stream API and is shipped into no image. |
 | `video.py` / `sense.py` | The video and sense services. |
-| `scripts/verify_container.sh` | Verifies containment invariants against a running stack. |
+| `scripts/verify_container.sh` | Verifies containment invariants on an isolated stack, only in a checkout with no `.env`, under its own sanitized environment; never beside the live stack. |
 | `scripts/history.py` / `aurora_history/` | The agent history page, an operator tool run on the host (not shipped into any image). |
 | `site/` | The project landing page, deployed to GitHub Pages by `.github/workflows/pages.yml`. |
 | `tests/` | Test suite (not shipped into any image). |

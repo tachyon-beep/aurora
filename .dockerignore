@@ -22,5 +22,6 @@ session_context.json
 .env
 !garden_export
 volumes
+.verify-*
 vendor/kitchen/target
 books/.gitkeep

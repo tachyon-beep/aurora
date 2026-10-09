@@ -23,7 +23,8 @@ ENV CARGO_HOME=/build/.cargo \
     CARGO_TARGET_DIR=/build/target \
     XDG_CACHE_HOME=/build/.cache
 
-RUN useradd --create-home --uid 1000 appuser
+RUN groupadd --gid 65532 appuser \
+    && useradd --create-home --uid 65532 --gid 65532 appuser
 
 # Operator-provided documents, read-only in the container: the contents of
 # the repository's gitignored books/ directory at build time (its .gitkeep is
@@ -47,8 +48,9 @@ COPY --chown=appuser:appuser pump.py /usr/local/bin/pump.py
 COPY --chown=appuser:appuser proxy.py recorder_streams.py /usr/local/lib/aurora/
 COPY --chown=appuser:appuser garden_export/ /garden/
 
-# Pre-create named-volume mountpoints owned by uid 1000. Docker copies this
-# ownership into each newly created empty volume; startup never clears them.
+# Pre-create the mountpoints that volumes bind onto, owned by uid 65532. The
+# ownership an agent sees on a bound volume comes from the bound data/
+# directory rather than from this image; startup never clears them.
 # Hosts past the first each carry their own socket, console and telemetry
 # volumes, so the image needs their mountpoints too: a volume created against a
 # missing mountpoint is root-owned, and this container drops every capability.

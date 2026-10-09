@@ -1,3 +1,5 @@
+import errno
+import gzip
 import http.client
 import importlib
 import io
@@ -1709,3 +1711,234 @@ def test_lone_surrogates_in_message_and_type_relay_without_raising(live_upstream
     _, path = live_upstream(400, [], b'{"error": {"message": 5, "type": "\\ud800"}}')
     error = _post(path, {"model": "m", "messages": []}).json()["error"]
     assert error == {"message": "upstream error", "code": 400, "type": "?"}
+
+
+# ---------- retention: committed records are never deleted ----------
+
+
+def _numbered_archives(monkeypatch):
+    """Give each rotation its own archive name, as distinct seconds would."""
+    counter = iter(range(1, 100))
+
+    def name(path, stamp=None):
+        root, ext = os.path.splitext(path)
+        return f"{root}-{next(counter):02d}{ext}.gz"
+
+    monkeypatch.setattr(proxy, "archive_name", name)
+
+
+@pytest.mark.parametrize("live_name", ["transcript.jsonl", "events.jsonl", "transcript.txt"])
+def test_every_rotation_leaves_its_archive_beside_the_live_file(tmp_path, monkeypatch, live_name):
+    _numbered_archives(monkeypatch)
+    live = tmp_path / live_name
+    written = []
+    for n in range(1, 5):
+        text = f"record {n}\n" * 20
+        live.write_text(text, encoding="utf-8")
+        written.append(text)
+        assert proxy.rotate_if_needed(str(live), max_bytes=10) is not None
+        assert live.read_text(encoding="utf-8") == ""
+    stem, ext = os.path.splitext(live_name)
+    archives = sorted(tmp_path.glob(f"{stem}-*{ext}.gz"))
+    assert len(archives) == 4
+    assert [gzip.open(a, "rt", encoding="utf-8").read() for a in archives] == written
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def _copy_enospc(monkeypatch, fired):
+    """A copy that writes part of the archive, then runs out of space."""
+    real = proxy.shutil.copyfileobj
+
+    def copy(src, dst, bufsize):
+        dst.write(src.read(8))
+        fired.append(os.path.exists(dst.name))
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(proxy.shutil, "copyfileobj", copy)
+    return real
+
+
+@pytest.mark.parametrize("live_name", ["transcript.jsonl", "events.jsonl", "transcript.txt"])
+def test_a_rotation_that_runs_out_of_space_commits_nothing_and_keeps_earlier_archives(
+    tmp_path, monkeypatch, capsys, live_name
+):
+    _numbered_archives(monkeypatch)
+    live = tmp_path / live_name
+    for n in range(1, 3):
+        live.write_text(f"earlier {n}\n" * 20, encoding="utf-8")
+        assert proxy.rotate_if_needed(str(live), max_bytes=10) is not None
+    stem, ext = os.path.splitext(live_name)
+    before = {a.name: a.read_bytes() for a in tmp_path.glob(f"{stem}-*{ext}.gz")}
+    assert len(before) == 2
+    original = "current\n" * 20
+    live.write_text(original, encoding="utf-8")
+    capsys.readouterr()
+
+    fired = []
+    _copy_enospc(monkeypatch, fired)
+    assert proxy.rotate_if_needed(str(live), max_bytes=10) is None
+
+    assert fired == [True]  # the failure fired with a partial archive on disk
+    assert live.read_text(encoding="utf-8") == original
+    assert {a.name: a.read_bytes() for a in tmp_path.glob(f"{stem}-*{ext}.gz")} == before
+    assert not list(tmp_path.glob("*.tmp"))
+    assert "Error rotating transcript: [Errno 28]" in capsys.readouterr().err
+
+
+def test_the_only_removals_in_the_recorder_are_its_own_temporary_and_socket_files():
+    import ast
+
+    tree = ast.parse(open(proxy.__file__, encoding="utf-8").read())
+    removals = []
+
+    def visit(node, function):
+        if isinstance(node, ast.FunctionDef):
+            function = node.name
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"remove", "unlink", "rmtree", "rmdir", "truncate"}
+        ):
+            removals.append((function, node.func.attr))
+        for child in ast.iter_child_nodes(node):
+            visit(child, function)
+
+    visit(tree, "<module>")
+    assert ("rotate_if_needed", "remove") in removals
+    assert {name for name, _ in removals} == {
+        "rotate_if_needed",
+        "server_bind",
+        "sweep_stale_sockets",
+        "bind_stream",
+        "poll_once",
+        "main",
+    }
+    assert [kind for name, kind in removals if name != "rotate_if_needed"] == ["unlink"] * 5
+    assert [kind for name, kind in removals if name == "rotate_if_needed"] == ["remove"]
+
+
+# ---------- ENOSPC on every recording path ----------
+
+ENOSPC_BODY = {"choices": [{"message": {"content": "hi"}}], "usage": {"total_tokens": 7}}
+
+
+class _Full:
+    """Makes the nth append (or every open for write) of one file raise ENOSPC."""
+
+    def __init__(self, monkeypatch, path, nth=1):
+        self.path, self.nth, self.calls, self.raised = path, nth, 0, 0
+        real_open = open
+
+        def guarded(file, mode="r", *args, **kwargs):
+            if file == self.path and mode.startswith("a"):
+                self.calls += 1
+                if self.calls == self.nth:
+                    self.raised += 1
+                    raise OSError(errno.ENOSPC, "No space left on device")
+            return real_open(file, mode, *args, **kwargs)
+
+        monkeypatch.setattr(proxy, "open", guarded, raising=False)
+
+
+def _stderr_until(capsys, text):
+    seen = []
+
+    def check():
+        seen.append(capsys.readouterr().err)
+        return text in "".join(seen)
+
+    assert _wait_until(check), "".join(seen)
+    return "".join(seen)
+
+
+def _assert_forwarded(response):
+    assert response.status_code == 200
+    assert response.json() == ENOSPC_BODY
+
+
+@pytest.fixture
+def full_upstream(upstream):
+    upstream["response"] = lambda: _BufferedResponse(json.dumps(ENOSPC_BODY).encode("utf-8"))
+    return upstream
+
+
+def test_a_full_volume_does_not_stop_the_json_transcript_append(
+    core_server, transcripts, monkeypatch, capsys, full_upstream
+):
+    full = _Full(monkeypatch, str(transcripts / "transcript.jsonl"))
+    response = _post(core_server, {"model": "m", "messages": []})
+    err = _stderr_until(capsys, "Error writing transcript: [Errno 28]")
+    _assert_forwarded(response)
+    assert full.raised == 1
+    assert _entries(transcripts) == []
+    assert [e["event"] for e in _events(transcripts)] == ["open", "close"]
+    assert "Error writing event" not in err
+
+
+def test_a_full_volume_does_not_stop_the_plain_transcript_append(
+    core_server, transcripts, monkeypatch, capsys, full_upstream
+):
+    full = _Full(monkeypatch, str(transcripts / "transcript.txt"))
+    response = _post(core_server, {"model": "m", "messages": []})
+    _stderr_until(capsys, "Error writing plain transcript: [Errno 28]")
+    _assert_forwarded(response)
+    assert full.raised == 1
+    assert len(_entries(transcripts)) == 1
+
+
+@pytest.mark.parametrize("nth,survivor", [(1, "close"), (2, "open")])
+def test_a_full_volume_does_not_stop_the_open_or_the_close_event(
+    core_server, transcripts, monkeypatch, capsys, full_upstream, nth, survivor
+):
+    full = _Full(monkeypatch, str(transcripts / "events.jsonl"), nth=nth)
+    response = _post(core_server, {"model": "m", "messages": []})
+    err = _stderr_until(capsys, "Error writing event: [Errno 28]")
+    _assert_forwarded(response)
+    assert _wait_until(lambda: full.calls == 2)
+    assert full.raised == 1
+    assert [e["event"] for e in _events(transcripts)] == [survivor]
+    assert err.count("Error writing event") == 1
+    assert len(_entries(transcripts)) == 1
+
+
+def test_a_full_volume_loses_the_usage_with_its_close_event_and_nothing_else(
+    core_server, transcripts, monkeypatch, capsys, full_upstream
+):
+    # Usage travels inside the close event; there is no event of its own.
+    _Full(monkeypatch, str(transcripts / "events.jsonl"), nth=2)
+    response = _post(core_server, {"model": "m", "messages": []})
+    _stderr_until(capsys, "Error writing event: [Errno 28]")
+    _assert_forwarded(response)
+    assert all("usage" not in e for e in _events(transcripts))
+    assert _entries(transcripts)[0]["response"]["usage"] == {"total_tokens": 7}
+
+
+@pytest.mark.parametrize("live", ["transcript.jsonl", "transcript.txt", "events.jsonl"])
+def test_a_full_volume_does_not_stop_a_rotation_of_either_file(
+    core_server, transcripts, monkeypatch, capsys, full_upstream, live
+):
+    _numbered_archives(monkeypatch)
+    target = str(transcripts / live)
+    monkeypatch.setattr(proxy, "TRANSCRIPT_MAX_BYTES", 1 if live != "events.jsonl" else 10**9)
+    monkeypatch.setattr(proxy, "EVENTS_MAX_BYTES", 1 if live == "events.jsonl" else 10**9)
+    fired = []
+    real_copy = proxy.shutil.copyfileobj
+
+    def copy(src, dst, bufsize):
+        if os.path.basename(src.name) == live:
+            dst.write(src.read(8))
+            fired.append(dst.name)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_copy(src, dst, bufsize)
+
+    monkeypatch.setattr(proxy.shutil, "copyfileobj", copy)
+    response = _post(core_server, {"model": "m", "messages": []})
+    err = _stderr_until(capsys, "Error rotating transcript: [Errno 28]")
+    _assert_forwarded(response)
+    assert _wait_until(lambda: os.path.exists(target) and os.path.getsize(target) > 0)
+    assert len(fired) >= 1  # the injected failure fired
+    assert not list(transcripts.glob("*.tmp"))
+    stem, ext = os.path.splitext(live)
+    assert not list(transcripts.glob(f"{stem}-*{ext}.gz"))  # no archive of the failed file
+    assert os.path.getsize(target) > 0  # the live file still holds its records
+    assert "Error rotating transcript" in err

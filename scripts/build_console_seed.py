@@ -7,10 +7,10 @@ with "model not permitted" and its socket simply never appears. Generating the
 seed from the same lists the recorder reads removes that class of mismatch.
 """
 
+import argparse
 import json
 import os
 import re
-import sys
 import tempfile
 from pathlib import Path
 
@@ -161,12 +161,17 @@ def build(dest: Path | None = None, source: Path | None = None) -> dict:
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Build the default seed, rejecting command-line arguments."""
-    if argv is None:
-        argv = sys.argv[1:]
-    if argv:
-        raise SystemExit("build_console_seed.py takes no arguments")
-    source = source_path()
+    """Build the default seed.
+
+    --source names the environment file to read instead of .env, or
+    .env.example when there is none.
+    """
+    parser = argparse.ArgumentParser(prog="build_console_seed.py", description=__doc__)
+    parser.add_argument("--source", type=Path, help="the environment file to read")
+    args = parser.parse_args(argv)
+    source = source_path() if args.source is None else args.source
+    if not source.is_file():
+        raise SystemExit(f"{source}: no such file")
     seed = build(source=source)
     print(f"console seed: {len(seed['streams'])} stream(s) from {source.name} -> {DEFAULT_DEST}")
 

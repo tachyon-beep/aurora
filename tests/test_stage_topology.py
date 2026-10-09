@@ -2,25 +2,38 @@ import re
 
 import compose_text
 
+SOURCE_ROOT = "${AURORA_VOLUMES_DIR:-./volumes}"
+SENSE_SOURCE = f"{SOURCE_ROOT}/sense"
+
 
 def _read(path):
     with open(path, "r", encoding="utf-8") as f:
         return f.read()
 
 
+def _image(name):
+    """The bind source of one bounded image's data/ directory."""
+    return f"{SOURCE_ROOT}/{name}/data"
+
+
+def _mounts(service):
+    """One base service's (source, target, read_only) mounts."""
+    return compose_text.mount_flags(compose_text.services(_read("docker-compose.yml"))[service])
+
+
 def test_compose_defines_stage_service_and_telemetry_volume():
     text = _read("docker-compose.yml")
-    assert "telemetry:/telemetry:ro" in text
-    assert "telemetry:/telemetry\n" in text or "- telemetry:/telemetry\n" in text
+    assert (_image("telemetry"), "/telemetry", True) in _mounts("stage")
+    assert (_image("telemetry"), "/telemetry", False) in _mounts("agent")
     assert '"127.0.0.1:${STAGE_STREAM_PORT:-8091}:8091"' in text
     assert '"127.0.0.1:${STAGE_CONSOLE_PORT:-8092}:8092"' in text
     assert "STAGE_CONSOLE_TOKEN" in text
     assert "aurora-stage" in text
     assert "cloudflared" in text
-    stage_block = text.split("\n  stage:\n")[1].split("\n  cloudflared:\n")[0]
-    assert "state:/state" not in stage_block
-    console_block = text.split("\n  stage_console:\n")[1].split("\nnetworks:\n")[0]
-    assert "state:/state" not in console_block
+    for service in ("stage", "stage_console"):
+        for source, target, _ in _mounts(service):
+            assert target != "/state", f"{service} mounts /state"
+            assert source != _image("state"), f"{service} mounts the state image"
 
 
 def test_stage_and_cloudflared_are_isolated_from_egress():
@@ -87,7 +100,7 @@ def test_agent_work_allocation_and_memory_move_together():
     text = _read("docker-compose.yml")
     agent_block = text.split("\n  agent:\n")[1].split("\n  diode:\n")[0]
 
-    work = re.search(r"/work:size=(\d+)g,uid=1000,gid=1000", agent_block)
+    work = re.search(r"/work:size=(\d+)g,uid=65532,gid=65532", agent_block)
     mem = re.search(r"mem_limit: (\d+)g", agent_block)
 
     assert work is not None, "agent /work tmpfs is not sized in gigabytes"
@@ -125,15 +138,13 @@ def test_the_agent_resolves_its_own_hostname_without_dns():
 
 
 def test_the_agent_mounts_the_socket_directory_read_only():
-    text = _read("docker-compose.yml")
-    assert "llm_sock:/llm/sock:ro" in _agent_block(text)
-    assert "llm_sock:/llm/sock\n" in _recorder_block(text)
+    assert (_image("llm_sock"), "/llm/sock", True) in _mounts("agent")
+    assert (_image("llm_sock"), "/llm/sock", False) in _mounts("recorder")
 
 
 def test_the_console_volume_is_writable_by_the_agent_only():
-    text = _read("docker-compose.yml")
-    assert "llm_console:/llm/console\n" in _agent_block(text)
-    assert "llm_console:/llm/console:ro" in _recorder_block(text)
+    assert (_image("llm_console"), "/llm/console", False) in _mounts("agent")
+    assert (_image("llm_console"), "/llm/console", True) in _mounts("recorder")
 
 
 def test_the_recorder_receives_the_operator_stream_ceiling():
@@ -160,10 +171,17 @@ def test_the_diode_receives_the_operator_budget_ceiling():
     assert "DIODE_HOURLY_MAX" not in agent
 
 
-def test_the_socket_volumes_are_declared():
-    text = _read("docker-compose.yml")
-    assert "  llm_sock: {}" in text
-    assert "  llm_console: {}" in text
+def test_the_socket_volumes_are_bounded_images():
+    # Each is the data/ directory of an image of its own, bound so that a
+    # missing image refuses to start the service.
+    services = compose_text.services(_read("docker-compose.yml"))
+    for service in ("agent", "recorder"):
+        sources = {target: source for source, target, _ in _mounts(service)}
+        assert sources["/llm/sock"] == _image("llm_sock")
+        assert sources["/llm/console"] == _image("llm_console")
+        for entry in services[service]["volumes"]:
+            if isinstance(entry, dict) and entry["target"].startswith("/llm/"):
+                assert entry["bind"] == {"create_host_path": "false"}
 
 
 def _sense_block(text):
@@ -172,32 +190,21 @@ def _sense_block(text):
 
 def test_the_agent_mounts_sense_read_only():
     text = _read("docker-compose.yml")
-    assert "./volumes/sense:/sense:ro" in _agent_block(text)
+    assert "- ${AURORA_VOLUMES_DIR:-./volumes}/sense:/sense:ro" in _agent_block(text)
+    assert (SENSE_SOURCE, "/sense", True) in _mounts("agent")
     assert "/sense" in _read("Dockerfile")
 
 
 def test_the_stage_mounts_sense_read_only():
     text = _read("docker-compose.yml")
     stage = text.split("\n  stage:\n")[1].split("\n  cloudflared:\n")[0]
-    assert "- ./volumes/sense:/sense:ro" in stage
+    assert "- ${AURORA_VOLUMES_DIR:-./volumes}/sense:/sense:ro" in stage
+    assert (SENSE_SOURCE, "/sense", True) in _mounts("stage")
     assert "SENSE_DIR: /sense" in stage
 
 
 def test_sense_mounts_only_its_own_volume():
-    sense = _sense_block(_read("docker-compose.yml"))
-    volume_lines = [
-        line.strip()
-        for line in sense.split("volumes:\n")[1].splitlines()
-        if line.strip().startswith("- ")
-    ]
-    mounts = []
-    for line in volume_lines:
-        if line == "- /tmp":
-            break
-        mounts.append(line)
-    assert mounts == ["- ./volumes/sense:/sense"]
-    for name in ("diode", "state", "llm", "transcripts", "telemetry"):
-        assert f"{name}:" not in sense.split("volumes:\n")[1]
+    assert _mounts("sense") == [(SENSE_SOURCE, "/sense", False)]
 
 
 def test_sense_environment_holds_no_credential():
@@ -233,7 +240,10 @@ def test_sense_runs_under_an_init_process():
 
 def test_verify_script_covers_sense_volume_network_and_liveness():
     text = _read("scripts/verify_container.sh")
-    assert "create_sense_volume.sh" in text
+    # The run's sense directory sits in its scratch root; the host helper
+    # would prepare the live one.
+    assert "create_sense_volume.sh" not in text
+    assert 'mkdir -m 0755 "$AURORA_VOLUMES_DIR/sense"' in text
     assert "status.json" in text
     assert "_default" in text
 
@@ -333,16 +343,18 @@ def test_the_stage_console_holds_only_the_console_token():
         "DIODE_DIR",
         "TELEMETRY_DIR",
         "STAGE_CONSOLE_TOKEN",
+        "AURORA_VOLUME_WARN_PERCENT",
     }
     assert environment["STAGE_CONSOLE_TOKEN"] == "${STAGE_CONSOLE_TOKEN:-}"
+    assert environment["AURORA_VOLUME_WARN_PERCENT"] == "${AURORA_VOLUME_WARN_PERCENT:-}"
 
 
 def test_the_stage_console_mounts_nothing_writable():
     mounts = compose_text.mount_flags(_services()["stage_console"])
     assert sorted(mounts) == [
-        ("diode", "/diode", True),
-        ("telemetry", "/telemetry", True),
-        ("transcripts", "/transcripts", True),
+        (_image("diode"), "/diode", True),
+        (_image("telemetry"), "/telemetry", True),
+        (_image("transcripts"), "/transcripts", True),
     ]
 
 
