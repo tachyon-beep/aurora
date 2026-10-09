@@ -11,14 +11,14 @@ RUN apt-get update \
 
 RUN pip install --no-cache-dir yt-dlp pillow
 
-RUN useradd --create-home --uid 1000 videouser
+RUN groupadd --gid 65532 videouser \
+    && useradd --create-home --uid 65532 --gid 65532 videouser
 
 COPY --chown=videouser:videouser video.py /opt/video/
 
-# Pre-create the shared /video mountpoint owned by uid 1000 so Docker seeds the
-# fresh named volume with non-root ownership. Both this service and the agent
-# run as uid 1000 and write to it, and cap_drop:[ALL] + no-new-privileges means
-# neither can write a root-owned mount.
+# Pre-create the shared /video mountpoint owned by uid 65532. Both this service
+# and the agent run as uid 65532 and write to it, and cap_drop:[ALL] +
+# no-new-privileges means neither can write a root-owned mount.
 RUN mkdir -p /video && chown videouser:videouser /video
 
 USER videouser

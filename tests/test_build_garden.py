@@ -27,7 +27,7 @@ def _scratch_compose(path: Path, cpus: int = 2, pids: int = 1024, work: int = 8)
         "services:\n"
         "  agent:\n"
         "    tmpfs:\n"
-        f"      - /work:size={work}g,uid=1000,gid=1000\n"
+        f"      - /work:size={work}g,uid=65532,gid=65532\n"
         f"    pids_limit: {pids}\n"
         f"    cpus: {cpus}\n"
         "  recorder:\n"
@@ -353,9 +353,76 @@ def test_cleanup_failure_does_not_turn_success_into_failure(
     assert len(list(tmp_path.glob(".garden-backup-*"))) == 1
 
 
-def test_cli_rejects_arguments() -> None:
-    with pytest.raises(SystemExit, match="build_garden.py takes no arguments"):
+def test_cli_rejects_unknown_arguments() -> None:
+    with pytest.raises(SystemExit):
         build_garden.main(["/some/project"])
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--hosts", "0"],
+        ["--hosts", "9"],
+        ["--hosts", "two"],
+        ["--build-gib", "-1"],
+        ["--build-gib", "5G"],
+    ],
+)
+def test_cli_rejects_invalid_option_values(argv: list[str]) -> None:
+    with pytest.raises(SystemExit):
+        build_garden.main(argv)
+
+
+def test_cli_options_read_no_environment_env_file_or_backing_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the garden read its environment")
+
+    hostile = _sparse(tmp_path / "hostile.img", 7 * 2**30)
+    monkeypatch.setenv("AURORA_BUILD_IMG", str(hostile))
+    monkeypatch.setenv("AURORA_BUILD_SIZE", "lots")
+    env = tmp_path / ".env"
+    env.write_text("AURORA_HOSTS=8\n", encoding="utf-8")
+    monkeypatch.setattr(build_compose, "source_path", lambda *args, **kwargs: env)
+    monkeypatch.setattr(build_compose, "host_count", refuse)
+    monkeypatch.setattr(build_garden, "build_capacity_gib", refuse)
+    destination = tmp_path / "garden"
+    monkeypatch.setattr(build_garden, "DEFAULT_DEST", destination)
+
+    build_garden.main(["--build-gib", "10", "--hosts", "1"])
+
+    runtime = (destination / "runtime.md").read_text(encoding="utf-8")
+    assert runtime == build_garden.render_runtime(
+        build_garden.REQUIREMENTS_PATH, 10, ONE_HOST_LIMITS
+    )
+    assert "a writable location exists at /build with 10 gib of capacity." in runtime
+
+    build_garden.main(["--build-gib", "3", "--hosts", "4"])
+
+    runtime = (destination / "runtime.md").read_text(encoding="utf-8")
+    assert FOUR_HOST_LIMITS in runtime
+    assert "with 3 gib of capacity." in runtime
+
+
+def test_cli_without_options_derives_the_figures_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "garden"
+    monkeypatch.setattr(build_garden, "DEFAULT_DEST", destination)
+
+    build_garden.main([])
+
+    runtime = (destination / "runtime.md").read_text(encoding="utf-8")
+    assert "a writable location exists at /build with 5 gib of capacity." in runtime
+    assert ONE_HOST_LIMITS in runtime
+
+
+def test_size_parsing_is_the_volume_manifest_grammar() -> None:
+    assert build_garden._size_bytes("10G") == 10 * 2**30
+    for text in ("10GB", "1.5G", "10", " 10G"):
+        with pytest.raises(ValueError):
+            build_garden._size_bytes(text)
 
 
 def _expected_runtime(gib: int) -> bytes:

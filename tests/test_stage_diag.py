@@ -1,5 +1,6 @@
 import json
 import os
+import types
 
 import datetime
 import time
@@ -492,3 +493,83 @@ def test_incarnations_mark_counts_inexact_when_a_death_cannot_be_dated_or_an_ent
     lives = diag.incarnations(transcript2, work2, now=_epoch(20))
     assert [life["ordinal"] for life in lives] == [2, 1]
     assert not any(life["exact"] for life in lives)
+
+
+# ---------- volume_usage ----------
+
+
+class _Stat:
+    def __init__(self, dev):
+        self.st_dev = dev
+
+
+class _Vfs:
+    def __init__(self, used_blocks, free_blocks, unit=4096):
+        self.f_frsize = unit
+        self.f_blocks = used_blocks + free_blocks
+        self.f_bfree = free_blocks
+        self.f_bavail = free_blocks
+
+
+def _fake_fs(monkeypatch, table):
+    """table: path -> (device, used_blocks, free_blocks) or an OSError."""
+
+    def stat(path):
+        entry = table[path]
+        if isinstance(entry, OSError):
+            raise entry
+        return _Stat(entry[0])
+
+    def statvfs(path):
+        entry = table[path]
+        if isinstance(entry, OSError):
+            raise entry
+        return _Vfs(entry[1], entry[2])
+
+    # Only diag's view of os is replaced; the real module serves pytest itself.
+    shim = types.SimpleNamespace(stat=stat, statvfs=statvfs, path=os.path)
+    monkeypatch.setattr(diag, "os", shim)
+
+
+def test_volume_usage_applies_the_threshold(monkeypatch):
+    _fake_fs(monkeypatch, {"/a": (1, 79, 21), "/b": (2, 80, 20), "/c": (3, 5, 95)})
+    report = diag.volume_usage({"a": "/a", "b": "/b", "c": "/c"}, 80)
+    assert report["warn_percent"] == 80
+    rows = {r["name"]: r for r in report["volumes"]}
+    assert (rows["a"]["status"], rows["a"]["percent"]) == ("ok", 79.0)
+    assert (rows["b"]["status"], rows["b"]["percent"]) == ("warn", 80.0)
+    assert rows["c"]["status"] == "ok"
+    assert rows["b"]["used_bytes"] == 80 * 4096
+    assert rows["b"]["capacity_bytes"] == 100 * 4096
+    assert all(r["shared_with"] == [] for r in rows.values())
+
+
+def test_volume_usage_flags_roots_on_one_device(monkeypatch):
+    _fake_fs(monkeypatch, {"/a": (7, 1, 9), "/b": (7, 1, 9), "/c": (8, 1, 9)})
+    rows = {
+        r["name"]: r for r in diag.volume_usage({"a": "/a", "b": "/b", "c": "/c"}, 80)["volumes"]
+    }
+    assert rows["a"]["shared_with"] == ["b"]
+    assert rows["b"]["shared_with"] == ["a"]
+    assert rows["c"]["shared_with"] == []
+    assert all("device" not in r for r in rows.values())
+
+
+def test_volume_usage_reads_a_statvfs_failure_as_unavailable(monkeypatch):
+    _fake_fs(monkeypatch, {"/a": (1, 1, 9), "/b": OSError("gone")})
+    rows = {r["name"]: r for r in diag.volume_usage({"a": "/a", "b": "/b"}, 80)["volumes"]}
+    assert rows["b"]["status"] == "unavailable"
+    assert "percent" not in rows["b"]
+    assert rows["b"]["shared_with"] == []
+    assert rows["a"]["status"] == "ok"
+
+
+def test_volume_usage_on_real_directories_opens_nothing(tmp_path, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("volume_usage opened a file")
+
+    monkeypatch.setattr("builtins.open", refuse)
+    report = diag.volume_usage({"x": str(tmp_path), "y": str(tmp_path / "absent")}, 100)
+    rows = {r["name"]: r for r in report["volumes"]}
+    assert rows["x"]["status"] in ("ok", "warn")
+    assert rows["y"]["status"] == "unavailable"

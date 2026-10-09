@@ -1,6 +1,8 @@
 import http.client
 import json
+import os
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -69,6 +71,7 @@ def _get(port, path, token="sekrit"):
         "/api/diag/streams",
         "/api/diag/stream?name=core",
         "/api/diag/entry?index=0",
+        "/api/diag/volumes",
     ],
 )
 def test_diag_routes_require_the_token(console, route):
@@ -173,3 +176,60 @@ def test_diag_isolated_state(tmp_path, monkeypatch):
         assert json.loads(body)["streams"][0]["name"] == "core"
     finally:
         httpd.shutdown()
+
+
+def test_diag_volumes_route_reports_the_three_roots(console):
+    status, body = _get(console, "/api/diag/volumes")
+    assert status == 200
+    report = json.loads(body)
+    assert report["warn_percent"] == 80
+    assert [v["name"] for v in report["volumes"]] == ["transcripts", "telemetry", "diode"]
+    # The diode directory does not exist in this fixture.
+    assert [v["status"] for v in report["volumes"]][2] == "unavailable"
+
+
+def _half_full(monkeypatch):
+    """Every filesystem reads as half used, whatever the real tmp filesystem holds."""
+    monkeypatch.setattr(
+        os,
+        "statvfs",
+        lambda path: SimpleNamespace(f_frsize=4096, f_blocks=2000, f_bfree=1000, f_bavail=1000),
+    )
+
+
+def test_diag_volumes_route_takes_the_threshold_from_the_environment(console, monkeypatch):
+    _half_full(monkeypatch)
+    monkeypatch.setenv("AURORA_VOLUME_WARN_PERCENT", "1")
+    report = json.loads(_get(console, "/api/diag/volumes")[1])
+    assert report["warn_percent"] == 1
+    assert report["volumes"][0]["percent"] == 50.0
+    assert report["volumes"][0]["status"] == "warn"
+    monkeypatch.setenv("AURORA_VOLUME_WARN_PERCENT", "51")
+    report = json.loads(_get(console, "/api/diag/volumes")[1])
+    assert report["volumes"][0]["status"] == "ok"
+
+
+@pytest.mark.parametrize("setting", ["", "0", "101", "x", "5.5"])
+def test_an_unusable_threshold_keeps_the_default(monkeypatch, setting):
+    monkeypatch.setenv("AURORA_VOLUME_WARN_PERCENT", setting)
+    assert server.warn_percent() == 80
+
+
+def test_the_stream_port_has_no_volume_route(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "TRANSCRIPT_DIR", str(tmp_path))
+    httpd = server.make_server(0, server.StreamHandler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        status, _ = _get(httpd.server_address[1], "/api/diag/volumes", token=None)
+        assert status == 404
+        status, _ = _get(httpd.server_address[1], "/api/diag/volumes", token="sekrit")
+        assert status == 404
+    finally:
+        httpd.shutdown()
+
+
+def test_the_console_page_lists_the_volume_row():
+    from stage import diag_page
+
+    assert "/api/diag/volumes" in diag_page.DIAG_PAGE_HTML
+    assert 'id="volumes"' in diag_page.DIAG_PAGE_HTML

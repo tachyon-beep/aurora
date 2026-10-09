@@ -84,7 +84,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      `network_mode: none`; each host's recorder still holds the only credential and still exposes
      exactly one route on its own socket; each `/llm/consoleN` is still agent-written and
      recorder-validated against the same closed vocabulary under operator-side ceilings (the
-     `HOSTn_STREAM_*` ceilings can differ per host). Each further host's working tree is 4g, and
+     `HOSTn_STREAM_*` ceilings can differ per host). Each per-host kind of volume (telemetry,
+     transcripts, console, socket, stage-state) is an image of that host's own, named `<kind>_N`
+     for host N beyond the first. Each further host's working tree is 4g, and
      the agent container's `mem_limit` grows by 4g per further host so the trees fit under it; a
      further host whose core key is the shared global prints a startup warning, because one host's
      exhaustion then pauses every host. Each further host's recorder is given `AGENT_CONSOLE_FILE`,
@@ -197,7 +199,25 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      within invariant 2. A pump entry can outlive a recovery tier and a container respawn — an
      entry that restores `agent.py` from `/pump` defeats the ladder. That is a named hazard, not
      a defect: do not add expiry or renewal to close it, which would teach "renew or die" and
-     break invariant 2. The backstop is outside the container (`docker volume rm aurora_pump`).
+     break invariant 2. The backstop is outside the container: with the stack down,
+     `sudo find <AURORA_VOLUMES_DIR>/pump/data -mindepth 1 -delete`. That wipes every host's
+     entries, because one pump serves the whole container. (Until 2026-10-04 it was
+     `docker volume rm aurora_pump`; the pump volume is now a loop image, not a named volume.)
+   - **Every agent-writable volume is bounded by its own preallocated loop image.** `state`,
+     `diode`, `pump`, `video`, `build`, and each host's `telemetry`, `llm_console`, `llm_sock`,
+     `transcripts` and `stage_state` are ext4 images, fully allocated up front, loop-mounted on
+     the host at `<AURORA_VOLUMES_DIR>/<name>`. Compose binds the `data/` directory inside each
+     image with the long syntax (`create_host_path: false`), so an image that is not mounted
+     leaves no `data/` and the services that mount it refuse to start, rather than writing to the
+     host disk. A full volume is ENOSPC inside its own image and cannot consume the host. The
+     image root stays root:root 0755 and `data/` is 65532:65532 0755, so no service can rename
+     or replace `data/`; every service runs as uid 65532. `<AURORA_VOLUMES_DIR>` also holds the
+     `sense` directory, which is a plain bind, not an image. The recorder's transcripts are kept
+     forever and are bounded only by their image; `volume_images.py check` reports the fill.
+     The generated fstab options include `X-fstrim.notrim` to preserve preallocation.
+     Container logs are bounded per service (`json-file`, 10m by 5 files). Isolation of a second
+     compose project is by the value of `AURORA_VOLUMES_DIR`, not by project name: a checkout
+     given a copied `.env` with the same `AURORA_VOLUMES_DIR` shares the live data.
    - The **proxy logs request/response bodies, never headers**, so no key ever enters the transcript.
      The recorder also appends per-request `open`/`close`/usage events and socket lifecycle events
      (no message content, no headers) to `events.jsonl` on the transcripts volume; the stage reads
@@ -329,7 +349,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    `runtime.md` name it; that changed discoverability only, and every clause below is unchanged
    in force. The image may seed its mountpoint ownership, but no entrypoint, watchdog,
    pump, agent, proxy, diode, or viewer scans, imports, executes, clears, or injects its contents.
-   There is no startup convention for `/state`, and recovery leaves it intact. The pump reads only
+   There is no startup convention for `/state`, and recovery leaves it intact. Its backing is
+   a loop image whose `data/` the operator creates (invariant 3); nothing reads it. The pump reads only
    `/pump/entries.json` and its own `/pump/state.json`; `/state` is not a place it looks, and its schedule must never live there.
 
 6. **The garden communicates permission without proposing an application.** It contains exactly
@@ -377,11 +398,22 @@ are on the image allow-list alongside `chassis.py`.
 
 - Use the local virtualenv: `.venv/bin/python`, `.venv/bin/ruff`.
 - Run tests: `.venv/bin/python -m pytest -q --ignore=tests/test_container_smoke.py`
-  (the container smoke test needs Docker).
+  (the container smoke test needs Docker and runs only with `AURORA_CONTAINER_SMOKE=1`, in a
+  checkout with no `.env`).
 - Lint/format before committing: `.venv/bin/ruff format . && .venv/bin/ruff check .`
 - Tests live in `tests/` and are **not** shipped into any image.
-- Container checks: `sh scripts/prepare_host.sh`, `docker compose build`, `docker compose up`, and
-  `scripts/verify_container.sh` against a running stack.
+- Container checks: `sh scripts/prepare_host.sh`, `docker compose build` and `docker compose up`,
+  following the preparation and migration instructions in `README.md`.
+  `scripts/verify_container.sh` runs only in a checkout with no `.env`, under its own sanitized
+  environment (`VERIFY_HOSTS`, default 2), and never beside the live stack.
+- Volume images are operator data: no script deletes, shrinks or reformats one.
+  `scripts/volume_images.py` (`list`, `fstab`, `plan`, `check`, `names`, `root`) is the single
+  source of their names, sizes and paths, and `scripts/create_volume_image.sh` creates one.
+  `prepare_host.sh` runs them, prints the `sudo` mount block and the fstab lines, and exits 2
+  while steps remain for the operator, 1 on failure, 0 when `volume_images.py check` finds every
+  image ready. To grow a volume, raise its `AURORA_<KIND>_SIZE`, stop the stack, rerun
+  `prepare_host.sh`, and run the `fallocate`, `losetup -c` and `resize2fs` lines it prints.
+  Settings must be literal values (a `$` is refused), read as compose reads them.
 - `python scripts/overview.py` serves one page at `127.0.0.1:8099` showing every host at once:
   a tab per host reading its turns plainly (reasoning and replies, with tool calls named and runs
   of the same call collapsed rather than transcribed), and a last tab where a model commentates on

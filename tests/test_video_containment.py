@@ -129,11 +129,14 @@ def test_service_block_splitting_is_sound():
 # `docker compose` is available: it normalises both mount syntaxes and any
 # container path to the same structure) and a text-based fallback so the
 # property is still checked in a bare environment. Both match on the
-# volume's SOURCE name, not a literal `video:/video` string, so relocating
-# the mount to a different container path or writing it in the long-form
-# YAML mount syntax (`type: volume, source: video, target: ...`) — which is
-# not exotic, it is exactly what `docker compose config` itself emits — is
-# still caught.
+# mount's SOURCE, the video image's data/ directory, not on its target, so
+# relocating the mount to a different container path, or writing it in
+# either mount syntax, is still caught.
+
+# The tail every spelling of the video image's bind source ends in: the
+# placeholder `${AURORA_VOLUMES_DIR:-./volumes}/video/data` in the file, and
+# the absolute path compose resolves it to.
+VIDEO_SOURCE_TAIL = "/video/data"
 
 
 def _compose_config_json():
@@ -165,105 +168,111 @@ def compose_config():
     return cfg
 
 
-def _named_volume_sources(service_config):
-    """The set of named-volume sources a parsed service config mounts, at
-    any target path, regardless of which compose mount syntax wrote it."""
-    return {
-        mount["source"]
+def _video_mounts(service_config):
+    """The mounts of a parsed service config whose source is the video
+    image's data/ directory, at any target path, whichever compose mount
+    syntax wrote them."""
+    return [
+        mount
         for mount in service_config.get("volumes", [])
-        if mount.get("type") == "volume"
-    }
+        if str(mount.get("source", "")).endswith(VIDEO_SOURCE_TAIL)
+    ]
 
 
 def test_the_stage_does_not_mount_the_video_volume_source(compose_config):
     stage = compose_config["services"]["stage"]
-    assert "video" not in _named_volume_sources(stage)
+    assert not _video_mounts(stage)
 
 
 def test_the_viewer_does_not_mount_the_video_volume_source(compose_config):
     viewer = compose_config["services"]["viewer"]
-    assert "video" not in _named_volume_sources(viewer)
+    assert not _video_mounts(viewer)
 
 
 def test_only_the_agent_and_the_video_service_mount_the_video_volume_source(compose_config):
     holders = {
-        name
-        for name, service in compose_config["services"].items()
-        if "video" in _named_volume_sources(service)
+        name for name, service in compose_config["services"].items() if _video_mounts(service)
     }
     assert holders == {"agent", "video"}
 
 
 def test_the_agent_mounts_the_video_volume_read_write_by_source(compose_config):
-    agent = compose_config["services"]["agent"]
-    mounts = [
-        m
-        for m in agent.get("volumes", [])
-        if m.get("type") == "volume" and m.get("source") == "video"
-    ]
+    mounts = _video_mounts(compose_config["services"]["agent"])
     assert len(mounts) == 1
+    assert mounts[0]["type"] == "bind"
     assert mounts[0]["target"] == "/video"
     assert not mounts[0].get("read_only")
 
 
-def _mounts_named_volume_text(block, volume_name):
-    """Best-effort textual check for whether a service block mounts the
-    named volume, in either compose mount syntax, at any container path.
+_VIDEO_SOURCE = r"\S*" + re.escape(VIDEO_SOURCE_TAIL)
 
-    Short form: `- <volume>:<target>[:mode]` — the volume name is the text
-    immediately before the first colon. Long form: a list item carrying
-    `source: <volume>` on its own line. This is a fallback for
+
+def _mounts_video_text(block):
+    """Best-effort textual check for whether a service block mounts the
+    video image, in either compose mount syntax, at any container path.
+
+    Short form: `- <source>:<target>[:mode]` with the source ending in the
+    video image's data/ directory. Long form: a list item carrying
+    `source: <...>/video/data` on its own line. This is a fallback for
     environments without `docker compose`; the JSON-based checks above are
     authoritative wherever compose is available, since they use compose's
     own parser rather than a regex approximation.
     """
-    short_form = re.search(rf"(?:^|\n)[ \t]*-[ \t]*{re.escape(volume_name)}:", block)
-    long_form = re.search(rf"\bsource:[ \t]*{re.escape(volume_name)}\b", block)
+    short_form = re.search(rf"(?:^|\n)[ \t]*-[ \t]*{_VIDEO_SOURCE}:", block)
+    long_form = re.search(rf"\bsource:[ \t]*{_VIDEO_SOURCE}[ \t]*(?:\n|$)", block)
     return bool(short_form or long_form)
 
 
-def _named_volume_is_read_only_text(block, volume_name):
+def _video_is_read_only_text(block):
     """Best-effort textual read-only check across both mount syntaxes.
 
-    Returns True/False when the mount is found; None when the volume is
-    not mounted at all in this block (callers that need "mounted AND
+    Returns True/False when the mount is found; None when the video image
+    is not mounted at all in this block (callers that need "mounted AND
     read-write" should assert the mount separately).
     """
-    short = re.search(rf"(?:^|\n)[ \t]*-[ \t]*{re.escape(volume_name)}:([^\n]*)", block)
+    short = re.search(rf"(?:^|\n)[ \t]*-[ \t]*{_VIDEO_SOURCE}:([^\n]*)", block)
     if short:
         return short.group(1).rstrip().endswith(":ro")
-    long_match = re.search(rf"\bsource:[ \t]*{re.escape(volume_name)}\b", block)
+    long_match = re.search(rf"\bsource:[ \t]*{_VIDEO_SOURCE}[ \t]*(?:\n|$)", block)
     if long_match:
         tail = block[long_match.end() :]
-        next_item = re.search(r"\n[ \t]*-[ \t]*type:", tail)
+        next_item = re.search(r"\n[ \t]*-[ \t]", tail)
         window = tail[: next_item.start()] if next_item else tail
         return "read_only: true" in window
     return None
 
 
 def test_the_stage_does_not_mount_the_video_volume_text_fallback():
-    assert not _mounts_named_volume_text(service_block("stage"), "video")
+    assert not _mounts_video_text(service_block("stage"))
 
 
 def test_the_viewer_does_not_mount_the_video_volume_text_fallback():
-    assert not _mounts_named_volume_text(service_block("viewer"), "video")
+    assert not _mounts_video_text(service_block("viewer"))
 
 
 def test_only_the_agent_and_the_video_service_mount_the_video_volume_text_fallback():
-    holders = {
-        name for name in SERVICE_NAMES if _mounts_named_volume_text(service_block(name), "video")
-    }
+    holders = {name for name in SERVICE_NAMES if _mounts_video_text(service_block(name))}
     assert holders == {"agent", "video"}
 
 
 def test_the_agent_mounts_the_video_volume_read_write_text_fallback():
     block = service_block("agent")
-    assert _mounts_named_volume_text(block, "video")
-    assert _named_volume_is_read_only_text(block, "video") is False
+    assert _mounts_video_text(block)
+    assert _video_is_read_only_text(block) is False
 
 
-def test_the_video_volume_is_declared():
-    assert re.search(r"^  video: \{\}", read("docker-compose.yml"), re.MULTILINE)
+def test_the_video_volume_is_a_bound_image_that_must_exist():
+    # A bind of the video image's data/ directory that refuses to start the
+    # service when the image is not mounted.
+    for name in ("agent", "video"):
+        assert re.search(
+            r"\n      - type: bind\n"
+            r"        source: \$\{AURORA_VOLUMES_DIR:-\./volumes\}/video/data\n"
+            r"        target: /video\n"
+            r"        bind:\n"
+            r"          create_host_path: false\n",
+            service_block(name),
+        ), name
 
 
 # self-tests for the mount-source helpers: prove they catch both compose
@@ -276,32 +285,45 @@ def test_the_video_volume_is_declared():
 
 
 def test_helper_catches_the_short_form_evasion_at_a_relocated_path():
-    fake_block = "\n    volumes:\n      - video:/srv/video\n"
-    assert _mounts_named_volume_text(fake_block, "video")
+    fake_block = "\n    volumes:\n      - ${AURORA_VOLUMES_DIR:-./volumes}/video/data:/srv/video\n"
+    assert _mounts_video_text(fake_block)
 
 
 def test_helper_catches_the_long_form_evasion():
     fake_block = (
         "\n    volumes:\n"
-        "      - type: volume\n"
-        "        source: video\n"
-        "        target: /video\n"
+        "      - type: bind\n"
+        "        source: ${AURORA_VOLUMES_DIR:-./volumes}/video/data\n"
+        "        target: /srv/video\n"
         "        read_only: true\n"
+        "        bind:\n"
+        "          create_host_path: false\n"
     )
-    assert _mounts_named_volume_text(fake_block, "video")
-    assert _named_volume_is_read_only_text(fake_block, "video") is True
+    assert _mounts_video_text(fake_block)
+    assert _video_is_read_only_text(fake_block) is True
 
 
 def test_helper_does_not_false_positive_on_an_unrelated_volume():
-    fake_block = "\n    volumes:\n      - transcripts:/transcripts:ro\n"
-    assert not _mounts_named_volume_text(fake_block, "video")
+    fake_block = (
+        "\n    volumes:\n"
+        "      - type: bind\n"
+        "        source: ${AURORA_VOLUMES_DIR:-./volumes}/transcripts/data\n"
+        "        target: /transcripts\n"
+    )
+    assert not _mounts_video_text(fake_block)
 
 
 def test_helper_does_not_false_positive_on_a_similarly_named_volume():
-    # `video_backup` must not be mistaken for `video`: the colon has to
-    # follow the volume name immediately.
-    fake_block = "\n    volumes:\n      - video_backup:/anything\n"
-    assert not _mounts_named_volume_text(fake_block, "video")
+    # `video_backup` must not be mistaken for `video`: the image name has to
+    # sit between two path separators.
+    fake_block = (
+        "\n    volumes:\n"
+        "      - ${AURORA_VOLUMES_DIR:-./volumes}/video_backup/data:/anything\n"
+        "      - type: bind\n"
+        "        source: ${AURORA_VOLUMES_DIR:-./volumes}/old_video/data\n"
+        "        target: /x\n"
+    )
+    assert not _mounts_video_text(fake_block)
 
 
 # the service
