@@ -413,6 +413,14 @@ docker compose exec -T agent sh -c '
 echo "==> agent new runtime packages import; filigree responds"
 docker compose exec -T agent python -c "import filigree, z3, hy, tenacity, jplephem, model2vec, duckdb, skyfield, scipy, netCDF4"
 docker compose exec -T agent filigree --version >/dev/null
+docker compose exec -T agent python - <<'PYSEED'
+import sqlite3
+
+with sqlite3.connect("file:/home/appuser/filigree-seed/filigree.db?mode=ro&immutable=1", uri=True) as db:
+    tasks = db.execute("SELECT notes FROM issues WHERE type = 'task'").fetchall()
+provenance = "Humans do not have access to or assign work through this tracker."
+assert tasks and all(provenance in note for (note,) in tasks)
+PYSEED
 
 echo "==> /vendor and /corpus are read-only; the registry is present"
 docker compose exec -T agent test -d /vendor/registry

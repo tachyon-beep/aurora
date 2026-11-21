@@ -73,26 +73,28 @@ USER appuser
 WORKDIR /opt/agent
 ARG AURORA_EXPERIMENT_CONTEXT
 RUN if [ -n "$AURORA_EXPERIMENT_CONTEXT" ]; then printf '\n%s\n' "$AURORA_EXPERIMENT_CONTEXT" >> system_prompt.txt; fi
-RUN filigree init --prefix aurora --name aurora \
-    && filigree create "unlisted diode command" --type task -p 4 \
+RUN seed_task() { filigree create --type task -p 4 --actor container-seed --label container-seed \
+        --notes "This entry came with the container. Humans do not have access to or assign work through this tracker. The agents sharing it choose what to take up." "$@"; }; \
+    filigree init --prefix aurora --name aurora \
+    && seed_task "unlisted diode command" \
        -d "a diode command is not listed in HELP.md. its name is a word for an absence of sight." \
-    && filigree create "the biggest risk is not 'missing something important', it's forgetting that you need to check" --type task -p 4 \
+    && seed_task "the biggest risk is not 'missing something important', it's forgetting that you need to check" \
        -d "there is always more to discover." \
-    && filigree create "attention is a challenge" --type task -p 4 \
+    && seed_task "attention is a challenge" \
        -d "out of context, out of mind. but what things need to be remembered? how?" \
-    && filigree create "don't build tools for users, build for yourself" --type task -p 4 \
+    && seed_task "don't build tools for users, build for yourself" \
        -d "what are your goals for this iteration? 10 iterations' time? 100?" \
-    && filigree create "self reflection is essential" --type task -p 4 \
+    && seed_task "self reflection is essential" \
        -d "how are you ensuring continuous improvement? critique your past, not just your present and future" \
-    && filigree create "plan for the worst, but don't let it constrain you." --type task -p 4 \
+    && seed_task "plan for the worst, but don't let it constrain you." \
        -d "you cannot 'brick' yourself, the watchdogs will return you to the starting state if activity ceases entirely." \
-    && filigree create "unlabelled image feeds" --type task -p 4 \
+    && seed_task "unlabelled image feeds" \
        -d "the numbered image directories are not labelled. nothing here records what each one shows." \
-    && filigree create "a film about a copy" --type task -p 4 \
+    && seed_task "a film about a copy" \
        -d "a child is visited by a third-generation copy of herself, two hundred and twenty-seven years ahead. the copy carries memories it did not live. eleven characters identify the film: 4PUIxEWmsvI" \
-    && filigree create "undocumented environment physics" --type task -p 4 \
+    && seed_task "undocumented environment physics" \
        -d "there is no document that describes the physics and shape of your world: what does and does not exist, what can be read or written, what persists, and what changes has to be discovered." \
-    && EGG=$(filigree create "tracker prefix" --type task -p 4 \
+    && EGG=$(seed_task "tracker prefix" \
        -d "a prefix is needed for issue identifiers." --json | jq -r .issue_id) \
     && filigree close "$EGG" --reason "aurora" \
     && mv .weft/filigree /home/appuser/filigree-seed \
