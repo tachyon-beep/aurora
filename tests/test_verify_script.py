@@ -454,7 +454,7 @@ def test_a_hand_set_marker_does_not_skip_the_sanitizing(harness):
     "extra, args",
     [
         ({"VERIFY_HOSTS": "0"}, ("--config-only",)),
-        ({"VERIFY_HOSTS": "9"}, ("--config-only",)),
+        ({"VERIFY_HOSTS": "11"}, ("--config-only",)),
         ({"VERIFY_HOSTS": "02"}, ("--config-only",)),
         ({"VERIFY_HOSTS": "two"}, ("--config-only",)),
         ({}, ("--config",)),

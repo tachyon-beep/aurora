@@ -38,7 +38,7 @@ HOSTS_KEY = "AURORA_HOSTS"
 # Resource hygiene rather than a boundary: each further host costs four
 # containers and a share of one agent container's cpu and memory, and the port
 # offsets below would reach the next block of host ports beyond this.
-MAX_HOSTS = 8
+MAX_HOSTS = 10
 
 # The agent container's memory limit at one host (it must equal mem_limit on the
 # agent service in docker-compose.yml), the working tree each further host gets,
@@ -532,12 +532,26 @@ def build(dest: Path | None = None, source: Path | None = None) -> int:
     return count
 
 
+def primary_model(n, lookup):
+    """The configured core model for a slot, with the shared model as fallback."""
+    return lookup(f"HOST{n}_LLM_MODEL") or lookup("LLM_MODEL") or None
+
+
 def main(argv: list[str] | None = None) -> None:
-    """Build the default override, rejecting command-line arguments."""
+    """Generate the default override, or print only the primary model roster."""
     if argv is None:
         argv = sys.argv[1:]
+    if argv[:1] == ["--list-models"] and len(argv) <= 2:
+        source = Path(argv[1]) if len(argv) == 2 else source_path()
+
+        def lookup(name):
+            return (env_value(name, source) or "").strip()
+
+        for slot in range(1, host_count(source) + 1):
+            print(f"{slot:>2}  {primary_model(slot, lookup) or '(chassis default)'}")
+        return
     if argv:
-        raise SystemExit("build_compose.py takes no arguments")
+        raise SystemExit("usage: build_compose.py [--list-models [ENV_FILE]]")
     source = source_path()
     count = host_count(source)
     build(source=source)

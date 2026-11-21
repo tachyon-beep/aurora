@@ -483,3 +483,15 @@ def test_main_refuses_a_source_that_does_not_exist(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="no such file"):
         build_console_seed.main(["--source", str(tmp_path / "absent.env")])
     assert not (tmp_path / "seed.json").exists()
+
+
+def test_seed_sets_reasoning_effort_for_text_and_vision(tmp_path):
+    source = _write_env(tmp_path, "gpt-6.2-sol,gpt-6.2-astra", "gpt-6.1-terra")
+    with source.open("a") as f:
+        f.write("\nSTREAM_REASONING_EFFORT=high\n")
+    seed = build_console_seed.build(dest=tmp_path / "seed.json", source=source)
+    assert {name: (v["model"], v["reasoning_effort"]) for name, v in seed["streams"].items()} == {
+        "text_1": ("gpt-6.2-sol", "high"),
+        "text_2": ("gpt-6.2-astra", "high"),
+        "vision_1": ("gpt-6.1-terra", "high"),
+    }

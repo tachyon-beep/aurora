@@ -371,3 +371,37 @@ def test_an_absent_socket_ends_the_process_with_the_environment_code(tmp_path, m
         chassis.main(module)
 
     assert exit_info.value.code == chassis.EXIT_ENVIRONMENT
+
+
+def test_ambiguous_delivery_holds_without_retry():
+    import httpx
+
+    unknown = _StatusError("recorder error", 500)
+    unknown.response = httpx.Response(500, headers={"X-Aurora-Upstream-Outcome": "unknown"})
+    for error in (unknown, httpx.ReadTimeout("timed out")):
+        client, completions = _client([error])
+        with pytest.raises(chassis.CompletionHold):
+            chassis.create_with_recovery(client, {}, [], sleep=lambda _: pytest.fail("backoff"))
+        assert len(completions.calls) == 1
+
+
+def test_transport_sees_each_attempt_once(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("LLM_BASE_URL", "http://example.invalid/v1")
+    monkeypatch.setenv("LLM_SOCKET_PATH", "")
+    client, _ = chassis.build_client()
+    assert client.max_retries == 0
+    attempts = []
+
+    def reply(request):
+        attempts.append(request.headers["X-Aurora-Attempt"])
+        return httpx.Response(429, json={"error": {"message": "temporarily limited"}})
+
+    with client, httpx.Client(transport=httpx.MockTransport(reply)) as http:
+        monkeypatch.setattr(client, "_client", http)
+        with pytest.raises(chassis.EnvironmentFailure):
+            chassis.create_with_recovery(
+                client, {"model": "m", "messages": []}, [], sleep=lambda _: None
+            )
+    assert attempts == [str(n) for n in range(1, chassis.TRANSIENT_RETRIES + 2)]

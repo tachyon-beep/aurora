@@ -362,7 +362,7 @@ def test_cli_rejects_unknown_arguments() -> None:
     "argv",
     [
         ["--hosts", "0"],
-        ["--hosts", "9"],
+        ["--hosts", "11"],
         ["--hosts", "two"],
         ["--build-gib", "-1"],
         ["--build-gib", "5G"],
@@ -565,3 +565,10 @@ def test_limits_sentence_never_names_other_hosts() -> None:
         sentence = build_garden.container_limits_sentence(hosts, resources)
         assert "host" not in sentence
         assert not any(anchor in sentence for anchor in BANNED_ANCHORS)
+
+
+def test_named_volumes_garden_has_no_image_capacity(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_garden, "DEFAULT_DEST", tmp_path / "garden")
+    build_garden.main(["--hosts", "1", "--named-volumes"])
+    runtime = (tmp_path / "garden/runtime.md").read_text()
+    assert "a writable location exists at /build. its contents are cleared" in runtime

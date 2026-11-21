@@ -50,7 +50,6 @@ EXPECTED_PACKAGES = [
     "jplephem",
     "model2vec",
     "filigree",
-    "loomweave",
     "pypdf",
     "duckdb",
     "skyfield",
@@ -87,6 +86,11 @@ def _dockerfile_instructions() -> list[str]:
 
 def test_agent_dependency_manifest_is_exact() -> None:
     assert _requirements() == EXPECTED_PACKAGES
+
+
+def test_agent_package_locks_exclude_loomweave_and_its_plugins():
+    for name in ("requirements-agent.lock", "requirements-local-wheels.lock"):
+        assert "loomweave" not in (ROOT / name).read_text().lower()
 
 
 @pytest.mark.parametrize(
@@ -130,7 +134,7 @@ def test_source_builds_cannot_resolve_an_unhashed_build_environment():
     text = (ROOT / "Dockerfile").read_text()
     assert "--only-binary=:all: --require-hashes -r /tmp/requirements-build.lock" in text
     assert text.index("requirements-build.lock \\\n") < text.index("--no-build-isolation")
-    assert '--no-build-isolation --require-hashes -r "$lock"' in text
+    assert '--no-build-isolation --require-hashes -r /tmp/requirements-agent.lock' in text
     for name in ("Dockerfile.diode", "Dockerfile.sense", "Dockerfile.video"):
         assert "--only-binary=:all: --require-hashes" in (ROOT / name).read_text()
 
@@ -195,7 +199,7 @@ def test_failed_registry_install_fails_layer_and_does_not_hide_failure(tmp_path)
 
 
 def test_local_override_versions_match_registry_lock():
-    locked = (ROOT / "requirements-agent-local.lock").read_text()
+    locked = (ROOT / "requirements-agent.lock").read_text()
     for line in (ROOT / "requirements-local-wheels.lock").read_text().splitlines():
         filename, digest = line.split()
         name, version, *_parts = filename.split("-")

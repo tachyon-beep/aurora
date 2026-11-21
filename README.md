@@ -113,6 +113,10 @@ Capabilities added in `/work` survive ordinary agent-loop restart, but remain su
 watchdog recovery. Filesystem surfaces have different lifecycle boundaries, and Aurora does not
 inject an explanation of them into the opening conversation.
 
+Agents in the same container share one Filigree tracker. A task created or claimed from one
+workspace is visible from every other workspace. The database lives in host 1’s working tree,
+survives incarnation resets, and starts from the image seed on a fresh container.
+
 ---
 
 ## Safety properties
@@ -124,8 +128,8 @@ What the design provides:
   served by the recorder.
 - **No real credential is reachable by the agent.** It runs with a dummy key; the recorder injects
   the real one and keeps it out of the transcript. Each channel the agent has to a credentialed
-  service is closed by its own guarantee. Every recorder socket exposes exactly
-  one route (`POST /api/v1/chat/completions`): the core socket forwards its body upstream verbatim,
+  service is closed by its own guarantee. Every recorder socket accepts completion requests at
+  `POST /api/v1/chat/completions`. The core socket forwards the configured model request,
   and an agent-declared stream socket replaces a closed set of body fields with the agent's own
   declared values before forwarding. The key is protected by injection at the recorder and by
   body-only, never-header, logging — not by any socket's shape. The shared `/diode` volume carries
@@ -136,12 +140,18 @@ What the design provides:
   never mounted or named into the agent image.
 - **The record is external and tamper-evident.** Transcripts are written by the recorder to a volume
   the agent cannot reach. The agent may try to blind its own in-container view, but the authoritative
-  record lives elsewhere.
+  record lives elsewhere. When a canonical append fails after a paid call, the recorder retains
+  the exchange in memory and retries the write. Buffered answers carry `X-Aurora-Recording: pending`.
+  On any recorder socket, `GET /health` reports HTTP 503 and the pending transcript count until
+  recovery. Restore storage while the recorder is running so it can flush those exchanges.
 - **Recovery is layered.** The chassis repairs malformed request histories in flight, retries
   transient upstream failures, and converts unrecoverable faults into recorded deaths with a
   factual tombstone instead of silent restart loops. Above it, the watchdog restores the agent
   from a baseline built into the image; failing that, it resets the working tree; failing that,
   the container is replaced.
+  A length-limited or filtered completion, or an ambiguous delivery failure, pauses the chassis.
+  Inspect the transcript and `tombstones/completion_hold.json` in the agent working directory.
+  Removing that marker allows the watchdog's next launch to submit the saved turn again.
 - **The web channel is a diode, not an interpreter.** Only a fixed command vocabulary crosses it, and
   network targets are validated (scheme allow-list, private/loopback/link-local rejection, redirect
   re-checking).
@@ -193,8 +203,9 @@ copied into the agent image at `/books`, read-only, on the next `docker compose 
 The recorder comes up first, then the agent begins its loop, talking to the model through the
 recorder. Transcripts accumulate on the `transcripts` volume.
 
-The viewer starts with the stack; open `http://localhost:8090` to watch the transcript in a live
-web feed. It is read-only and ephemeral — stop it and nothing persists.
+For a single view across every agent, start the [unified experiment console](#unified-experiment-console)
+with `.venv/bin/python -m review.server --live` and open `http://127.0.0.1:8088/`.
+The per-agent transcript viewer also starts with the stack on `http://localhost:8090`.
 
 The viewer accepts only localhost and loopback IP Host names, including remapped host ports.
 It reads at most 64 turns and 512 KiB of summarized content per page, then continues from a
@@ -232,6 +243,65 @@ survives `reset`, watchdog recovery, container replacement, and every `docker co
 `down -v` included, because no named volumes exist: the data lives in the images under `volumes/`.
 Aurora never scans or executes its contents, and no script deletes an image. Removing data is
 your decision, made by hand on the host.
+
+### Single agent with Docker named volumes and direct OpenAI
+
+For a single agent, the optional named-volume configuration stores writable data on Docker's storage filesystem. Its volumes share the available disk space. Ordinary shutdown preserves them. `docker compose down -v` deletes them.
+
+Set these values in the local, mode-0600 `.env` file and put the OpenAI project key in `LLM_API_KEY`. The recorder uses OpenAI Responses for buffered GPT-6.1 Terra, GPT-6.2 Sol, GPT-6.2 Astra, GPT-6 Luna and GPT-5.6 Luna function-tool requests on the core socket. The viewer and stage continue to consume the normal Aurora transcript format.
+
+For these core requests the recorder asks OpenAI for an automatic reasoning summary. When the model returns one, Stage and the transcript viewer show it under “Reasoning summary” on the completed turn.
+
+```dotenv
+AURORA_HOSTS=1
+COMPOSE_FILE=docker-compose.yml:docker-compose.named-volumes.yml
+LLM_BASE_URL=https://api.openai.com/v1
+LLM_MODEL=gpt-6.2-astra
+```
+
+On a fresh checkout, prepare the offline assets, build the images, and start the watch pages:
+
+```sh
+sh scripts/build_vendor.sh
+sh scripts/fetch_corpus.sh
+python3 scripts/build_garden.py --named-volumes --hosts 1
+python3 scripts/build_console_seed.py
+docker compose build
+docker compose up -d stage viewer
+```
+
+Open the broadcast on port 8091 or the transcript on port 8090. When ready, run `docker compose up -d` to start the agent and its supporting services. To pause model traffic while leaving both pages available, run `docker compose stop agent recorder`.
+
+### Configure each agent’s primary model
+
+Set `HOST1_LLM_MODEL` through `HOST10_LLM_MODEL` independently in the experiment’s local
+`.env`. An omitted or empty slot inherits `LLM_MODEL`. Each core conversation uses its slot’s
+model through its own recorder. `STREAM_MODEL_ALLOW_TEXT` and `STREAM_MODEL_ALLOW_VISION`
+configure the advisor and image sockets separately.
+
+For two Astra, four Sol, two Terra and two Luna agents on the OpenAI upstream:
+
+```dotenv
+AURORA_HOSTS=10
+LLM_BASE_URL=https://api.openai.com/v1
+LLM_MODEL=gpt-6.1-terra
+HOST1_LLM_MODEL=gpt-6.2-astra
+HOST2_LLM_MODEL=gpt-6.2-astra
+HOST3_LLM_MODEL=gpt-6.2-sol
+HOST4_LLM_MODEL=gpt-6.2-sol
+HOST5_LLM_MODEL=gpt-6.2-sol
+HOST6_LLM_MODEL=gpt-6.2-sol
+HOST7_LLM_MODEL=gpt-6.1-terra
+HOST8_LLM_MODEL=gpt-6.1-terra
+HOST9_LLM_MODEL=gpt-6-luna
+HOST10_LLM_MODEL=gpt-6-luna
+```
+
+Run `python3 scripts/build_compose.py --list-models` to print the configured slots from
+`.env`. An optional file path previews a prospective roster. Both forms work while the
+experiment is stopped. A change of host count requires regenerating the Compose configuration
+and rebuilding for that count. With the same host count and current images, model overrides
+take effect when the agent container is recreated.
 
 ### Upgrading from named volumes
 
@@ -291,6 +361,67 @@ read-only with every capability dropped; the default image is pinned to a digest
 
 ---
 
+## Unified experiment console
+
+The host-side observer provides a fleet overview, a saved Astra review and one agent selector.
+Select an agent to inspect transcripts, model streams, previous lives, files, media or telemetry.
+Selections have bookmarkable addresses. The browser has read-only access.
+
+```sh
+.venv/bin/python -m review.server --live
+.venv/bin/python -m review.server --snapshot /path/to/snapshot
+```
+
+Fleet overview shows the latest photograph from each shared camera, with the source and
+attribution. The camera catalog (`camera_catalog.json`) uses persistent publisher products and
+fixed sensor IDs. Set `SENSE_FEEDS=catalog` and rebuild the sense image after catalog edits.
+The catalog includes noncommercial scientific/educational imagery. Frames are scaled to fit
+1600 × 1200 and JPEG-encoded with their original overlays retained. Per-agent Infrastructure
+activity shows matching tool calls and links back to the original exchange.
+
+A paused snapshot normally shows its archived camera frames. To preview replacement sources
+independently, run `sense.py` with `SENSE_FEEDS=catalog` and `SENSE_DIR` set to a separate
+directory, then pass that directory to `review.server --snapshot PATH --camera-preview DIR`.
+The gallery labels this preview and uses the experiment's shared sensor again in live mode.
+Keep the preview directory separate from the experiment volumes and snapshots.
+
+Both modes require the `observer` login, including on loopback. The new password lives in
+`${XDG_STATE_HOME:-$HOME/.local/state}/aurora-observer/https-password`. For remote access run the
+backend on `127.0.0.1:18088` with `--behind-proxy` and put the supplied Caddy HTTPS edge on port
+8088. Start it with `OBSERVER_LAN_IP=192.168.1.240 sh review/deploy/start-edge.sh`. The edge
+overwrites the peer and Host headers and accepts only GET and HEAD. Point local DNS for aurora.home.arpa at the LAN address and open https://aurora.home.arpa:8088. This hostname uses Caddy’s
+private CA. Trust its public root certificate on your own clients before signing in.
+
+For `aurora.foundryside.dev`, supply the Let’s Encrypt chain and private key in
+`~/.config/aurora-observer/tls/fullchain.pem` and `privkey.pem` (or set `OBSERVER_FULLCHAIN`
+and `OBSERVER_PRIVATE_KEY`). Keep the private key readable only by the edge service account.
+Set `OBSERVER_ORIGIN_PEERS` in a systemd edge-service override to the permitted source
+addresses, separated by spaces. The public virtual host defaults to loopback peers only.
+For a tunnel, allow the exact connector source address. For proxied DNS, use Cloudflare’s
+current published IP ranges and keep them current at both the edge and firewall.
+Restart `aurora-observer-edge.service` on certificate installation and renewal. Use the public
+URL on standard HTTPS port 443. For proxied DNS, configure Full (strict), restrict origin ingress
+to Cloudflare, and map origin TCP 443 to 8088. For a Tunnel, route to the HTTPS origin on 8088
+with origin TLS verification enabled and `originServerName` and `httpHostHeader` set to
+`aurora.foundryside.dev`. Bypass Cloudflare caching for this private console. Keep the other
+Aurora listeners private.
+
+To save a run, pause the shared agent, stop **every** model recorder, and leave the stages running
+while the capture command runs. It needs the Docker CLI and a new output directory. After capture,
+the snapshot can be opened while all experiment containers are down.
+
+```sh
+.venv/bin/python -m scripts.capture_observer /path/to/new-snapshot
+.venv/bin/python -m review.report --snapshot /path/to/new-snapshot --output /path/to/new-snapshot/review.json
+```
+
+The second command generates a paid review with GPT-6.2 Astra at medium reasoning effort using the
+operator's OpenAI credential. It reviews each agent's latest partial and preceding completed life
+where available. The web server only reads the resulting report. In live mode use `--report PATH`
+to display a report generated for the same experiment.
+
+The [surface audit](docs/observer-surfaces.md) maps the original pages to the unified console.
+
 ## Repository layout
 
 | Path | Purpose |
@@ -334,7 +465,7 @@ client and a small set of curated packages baked into the image.
 Runtime pip installs use the fully hashed `requirements-*.lock` files. The `.in` files and
 `requirements-agent.txt` describe the package set; regenerate locks with `uv pip compile
 --generate-hashes --python-version 3.13 --python-platform x86_64-manylinux_2_28`, review versions,
-and rebuild the images. Keep the registry-only agent lock and the local Loomweave variant in sync.
+and rebuild the images.
 The agent's source packages build with the hashed `requirements-build.lock` tools and
 build isolation disabled. The diode and media images accept wheels only, so no installer
 can resolve a separate unpinned build-tool environment.

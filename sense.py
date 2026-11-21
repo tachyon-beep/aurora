@@ -6,13 +6,15 @@ clock time so a restart resumes the same rotation. Within each interval the
 feeds are grabbed one at a time at evenly spaced offsets rather than together
 at the boundary. A per-feed detector marks
 feeds inactive when frames stop changing or grabs keep failing; inactive
-feeds are probed once daily and reactivate when a probe frame differs from
+video streams are probed once daily; lightweight still feeds retain their cadence.
+Feeds reactivate when a captured frame differs from
 the last one seen. The only writes are the frames, status.json, and the
 short-lived temporaries each is atomically renamed from. Frames older than
 an optional maximum age are removed each cycle; without one, a frame stays
 until the ring overwrites its slot.
 """
 
+import io
 import json
 import os
 import re
@@ -20,8 +22,13 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 from dataclasses import dataclass, field
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from PIL import Image
 
@@ -69,7 +76,9 @@ def validated_feed_dir(name: str) -> str:
 
 
 def load_feeds(raw: str) -> list[dict]:
-    """Parse the feed list; entries are {id, [dir], [vf]}, dir defaulting to the position."""
+    """Load the built-in catalog or validate an operator-specified list of camera sources."""
+    if raw == "catalog":
+        raw = Path(__file__).with_name("camera_catalog.json").read_text()
     feeds = json.loads(raw) if raw.strip() else []
     if not isinstance(feeds, list):
         raise ValueError("feeds must be a list")
@@ -77,7 +86,20 @@ def load_feeds(raw: str) -> list[dict]:
     for position, feed in enumerate(feeds):
         if not isinstance(feed, dict):
             raise ValueError(f"feed {position} must be an object")
-        if not isinstance(feed.get("id"), str) or not feed["id"]:
+        if "lta_camera" in feed:
+            if (
+                not re.fullmatch(r"[0-9]+", str(feed["lta_camera"]))
+                or "id" in feed
+                or "image_url" in feed
+            ):
+                raise ValueError(f"feed {position} needs one Singapore camera ID")
+        elif "image_url" in feed:
+            if not isinstance(feed["image_url"], str):
+                raise ValueError(f"feed {position} needs an HTTPS image URL")
+            url = urlsplit(feed["image_url"])
+            if "id" in feed or url.scheme != "https" or not url.hostname or url.username:
+                raise ValueError(f"feed {position} needs one HTTPS image source")
+        elif not isinstance(feed.get("id"), str) or not feed["id"]:
             raise ValueError(f"feed {position} needs a non-empty id")
         feed.setdefault("dir", str(position))
         name = validated_feed_dir(feed["dir"])
@@ -294,6 +316,58 @@ def grab_frame(manifest: str, out_path, vf: str | None = None) -> bool:
     return result.returncode == 0 and Path(out_path).exists()
 
 
+def singapore_image(camera):
+    """Resolve an LTA camera ID to the publisher's latest fresh image."""
+    try:
+        with urllib.request.urlopen(
+            "https://api.data.gov.sg/v1/transport/traffic-images", timeout=15
+        ) as response:
+            raw = response.read(1024 * 1024 + 1)
+        if len(raw) <= 1024 * 1024:
+            for batch in json.loads(raw)["items"]:
+                for item in batch["cameras"]:
+                    url = item["image"]
+                    if (
+                        item["camera_id"] == camera
+                        and url.startswith("https://images.data.gov.sg/")
+                        and abs(time.time() - datetime.fromisoformat(item["timestamp"]).timestamp())
+                        < 86400
+                    ):
+                        return url
+    except (OSError, ValueError, TypeError, KeyError, HTTPException):
+        pass
+    return None
+
+
+def grab_still(url, path):
+    """Decode and normalize one bounded publisher image before it enters the ring."""
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "Aurora-Webcam/1.0", "Cache-Control": "no-cache"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=18) as response:
+            if urlsplit(response.geturl()).scheme != "https":
+                return False
+            stamp = response.headers.get("Last-Modified")
+            modified = parsedate_to_datetime(stamp).timestamp() if stamp else None
+            if modified is not None and time.time() - modified > 24 * 3600:
+                return False
+            raw = response.read(8 * 1024 * 1024 + 1)
+        if len(raw) > 8 * 1024 * 1024:
+            return False
+        with Image.open(io.BytesIO(raw), formats=("JPEG", "PNG")) as frame:
+            if frame.width * frame.height > 20_000_000:
+                return False
+            frame.thumbnail((1600, 1200))
+            frame.convert("RGB").save(path, format="JPEG", quality=88)
+        if modified is not None:
+            stamp = min(time.time(), modified)
+            os.utime(path, (stamp, stamp))
+        return True
+    except (OSError, ValueError, OverflowError, HTTPException, Image.DecompressionBombError):
+        return False
+
+
 def grab_feed(
     feed: dict,
     root,
@@ -308,10 +382,15 @@ def grab_feed(
     # Clear any temporary a hard kill left behind, even when this attempt
     # fails before writing one.
     tmp.unlink(missing_ok=True)
-    manifest = resolve_manifest(feed["id"])
-    if manifest is None:
-        return None
-    if not grab_frame(manifest, tmp, feed.get("vf")):
+    if "lta_camera" in feed:
+        url = singapore_image(feed["lta_camera"])
+        captured = bool(url) and grab_still(url, tmp)
+    elif "image_url" in feed:
+        captured = grab_still(feed["image_url"], tmp)
+    else:
+        manifest = resolve_manifest(feed["id"])
+        captured = manifest is not None and grab_frame(manifest, tmp, feed.get("vf"))
+    if not captured:
         tmp.unlink(missing_ok=True)
         return None
     try:
@@ -348,7 +427,7 @@ def run_cycle(
     boundary = now - now % period
     for position, feed in enumerate(feeds):
         state = states.setdefault(feed["dir"], FeedState())
-        if not should_attempt(state, now):
+        if "id" in feed and not should_attempt(state, now):
             continue
         if not state.active:
             probed.append(state)

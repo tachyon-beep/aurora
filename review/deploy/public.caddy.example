@@ -1,0 +1,6 @@
+https://aurora.foundryside.dev:8088 {
+	tls {$OBSERVER_FULLCHAIN} {$OBSERVER_PRIVATE_KEY}
+	@untrusted not remote_ip {$OBSERVER_ORIGIN_PEERS:127.0.0.1/32}
+	respond @untrusted 403
+	import observer
+}

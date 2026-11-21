@@ -114,6 +114,11 @@ class World:
             statvfs=self._statvfs,
             mountinfo=lambda: "".join(self.mounts),
             backing_file=self.backing.get,
+            capacity=lambda path, mnt: (
+                self.entries[path].st_size,
+                self.entries[path].st_size,
+                4096,
+            ),
         )
 
     def healthy(self, image: Image, loop: int, used: int = 10, inodes: int = 1) -> None:
@@ -1062,3 +1067,16 @@ def test_no_image_copies_the_host_volume_tooling() -> None:
             assert name not in text, f"{dockerfile.name} names {name}"
         allowed = "COPY scripts/install_local_wheels.py /tmp/install_local_wheels.py"
         assert "scripts/" not in text.replace(allowed, ""), dockerfile.name
+
+
+@pytest.mark.parametrize("device", [GIB, GIB // 2])
+def test_readiness_rejects_partially_expanded_storage(tmp_path, device):
+    from dataclasses import replace
+
+    world = World(tmp_path / "repo")
+    image = _image(tmp_path)
+    world.healthy(image, 3)
+    probes = replace(world.probes(), capacity=lambda path, mount: (device, GIB // 2, 4096))
+    failures = _failures(volume_images.check_image(image, probes, 80, world.repo))
+    assert any("ext4 filesystem" in reason for reason in failures)
+    assert any("loop device" in reason for reason in failures) == (device < GIB)

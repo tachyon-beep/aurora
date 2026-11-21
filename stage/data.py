@@ -250,12 +250,15 @@ def _summarize(entry, index):
     if choices:
         message = choices[0].get("message", {}) or {}
         reasoning = message.get("reasoning_content") or message.get("reasoning")
+        if summary := message.get("reasoning_summary"):
+            reasoning = f"Reasoning summary\n\n{summary}"
         content = message.get("content")
         for tc in message.get("tool_calls", []) or []:
             fn = tc.get("function", {}) or {}
             tool_calls.append({"name": fn.get("name"), "arguments": fn.get("arguments") or ""})
     return {
         "index": index,
+        "stream": entry.get("stream") or "core",
         "timestamp": entry.get("timestamp"),
         "model": request.get("model"),
         "kind": kind,
@@ -277,6 +280,8 @@ def load_tail_turns(transcript_path, max_turns=40):
     if not os.path.exists(transcript_path):
         return [], 0
     total = _count_lines(transcript_path)
+    if max_turns <= 0:
+        return [], total
     try:
         size = os.path.getsize(transcript_path)
         with open(transcript_path, "rb") as f:
@@ -288,10 +293,8 @@ def load_tail_turns(transcript_path, max_turns=40):
     lines = raw.decode("utf-8", errors="replace").splitlines()
     if size > TAIL_READ_BYTES and lines:
         lines = lines[1:]
-    tail = lines[-max_turns:]
-    base = total - len(tail)
     turns = []
-    for offset, text in enumerate(tail):
+    for offset, text in enumerate(reversed(lines), start=1):
         line = text.strip()
         if not line:
             continue
@@ -299,7 +302,12 @@ def load_tail_turns(transcript_path, max_turns=40):
             entry = json.loads(line)
         except ValueError:
             continue
-        turns.append(_summarize(entry, base + offset))
+        # Declared streams are shown in their own lanes. Legacy records are core.
+        if isinstance(entry, dict) and (entry.get("stream") or "core") == "core":
+            turns.append(_summarize(entry, total - offset))
+            if len(turns) >= max_turns:
+                break
+    turns.reverse()
     has_tools = [turn.pop("_has_tools") for turn in turns]
     if turns and not any(has_tools):
         # A sub-call can only exist because a tool the agent built made the

@@ -699,3 +699,61 @@ def test_resolve_manifest_asks_for_that_selector(monkeypatch) -> None:
     assert sense.resolve_manifest("abcdefghijk") == "https://manifest.example/hls_playlist"
     assert seen["cmd"][:3] == ["yt-dlp", "-g", "-f"]
     assert seen["cmd"][3] == sense.FORMAT_SELECTOR
+
+
+def test_direct_image_feed_decodes_and_keeps_last_frame_on_bad_response(tmp_path, monkeypatch):
+    import io
+
+    buf = io.BytesIO()
+    Image.new("RGB", (48, 32), "blue").save(buf, "PNG")
+    payload = buf.getvalue()
+
+    class Reply(io.BytesIO):
+        headers = {}
+
+        def geturl(self):
+            return "https://camera.example/latest.png"
+
+    monkeypatch.setattr(sense.urllib.request, "urlopen", lambda *a, **kw: Reply(payload))
+    (feed,) = sense.load_feeds('[{"dir":"111","image_url":"https://camera.example/latest.png"}]')
+    assert sense.grab_feed(feed, tmp_path, 0, 10, 144) is not None
+    photo = tmp_path / "111" / "000.jpg"
+    with Image.open(photo) as im:
+        assert im.format == "JPEG" and im.size == (48, 32)
+    saved = photo.read_bytes()
+    payload = b"<html>Temporarily unavailable</html>"
+    assert sense.grab_feed(feed, tmp_path, 0, 10, 144) is None
+    assert photo.read_bytes() == saved
+
+
+def test_catalog_stills_continue_sampling_quiet_views(tmp_path, monkeypatch):
+    feeds = [{"dir": "101", "image_url": "https://example.org/a.jpg"}]
+    states = {"101": sense.FeedState(active=False, last_probe=100)}
+    attempted = []
+    monkeypatch.setattr(sense, "grab_feed", lambda f, *args: attempted.append(f["dir"]) or flat(11))
+    sense.run_cycle(feeds, states, tmp_path, now=101, interval_minutes=10, slots=144, threshold=2.0)
+    assert attempted == ["101"]
+
+
+def test_singapore_resolves_fixed_camera_id_and_ignores_stale_snapshots(monkeypatch):
+    import io
+    import json
+    from datetime import datetime, timezone
+
+    camera = {
+        "camera_id": "4798",
+        "image": "https://images.data.gov.sg/sample.jpg",
+        "timestamp": "2026-11-21T01:00:00+00:00",
+    }
+
+    def api(*args, **kwargs):
+        return io.BytesIO(json.dumps({"items": [{"cameras": [camera]}]}).encode())
+
+    monkeypatch.setattr(sense.urllib.request, "urlopen", api)
+    monkeypatch.setattr(
+        sense.time, "time", lambda: datetime(2026, 11, 21, 1, 1, tzinfo=timezone.utc).timestamp()
+    )
+    assert sense.singapore_image("4798") == camera["image"]
+    assert sense.singapore_image("0000") is None
+    camera["timestamp"] = "2026-11-19T01:00:00+00:00"
+    assert sense.singapore_image("4798") is None

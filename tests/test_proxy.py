@@ -237,6 +237,7 @@ def stream_env(monkeypatch):
 
 @pytest.fixture
 def transcripts(tmp_path, monkeypatch):
+    monkeypatch.setattr(proxy, "_pending_transcripts", proxy.deque())
     monkeypatch.setattr(proxy, "TRANSCRIPT_DIR", str(tmp_path))
     monkeypatch.setattr(proxy, "TRANSCRIPT_FILE", str(tmp_path / "transcript.jsonl"))
     monkeypatch.setattr(proxy, "PLAIN_TRANSCRIPT_FILE", str(tmp_path / "transcript.txt"))
@@ -1700,6 +1701,7 @@ def test_a_transport_exception_relays_a_fixed_body(live_upstream, monkeypatch, c
     response = _post(path, {"model": "m", "messages": []})
     assert response.status_code == 500
     assert response.json() == {"error": {"message": "proxy error"}}
+    assert response.headers["X-Aurora-Upstream-Outcome"] == "unknown"
     assert b"10.0.0.5" not in response.content
     assert "10.0.0.5" in capsys.readouterr().err
 
@@ -1970,17 +1972,85 @@ def full_upstream(upstream):
     return upstream
 
 
-def test_a_full_volume_does_not_stop_the_json_transcript_append(
+def test_a_paid_answer_with_a_failed_append_is_returned_and_marked_pending(
     core_server, transcripts, monkeypatch, capsys, full_upstream
 ):
     full = _Full(monkeypatch, str(transcripts / "transcript.jsonl"))
     response = _post(core_server, {"model": "m", "messages": []})
     err = _stderr_until(capsys, "Error writing transcript: [Errno 28]")
     _assert_forwarded(response)
+    assert response.headers["X-Aurora-Recording"] == "pending"
     assert full.raised == 1
     assert _entries(transcripts) == []
     assert [e["event"] for e in _events(transcripts)] == ["open", "close"]
     assert "Error writing event" not in err
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_failed_recording_blocks_paid_work_across_sockets_until_replayed(
+    core_server, stream_factory, transcripts, upstream, monkeypatch, streaming
+):
+    calls = []
+
+    def answer():
+        calls.append(1)
+        if streaming and len(calls) == 1:
+            return _StreamingResponse([b'data: {"choices":[{"delta":{"content":"paid"}}]}\n\n'])
+        return _BufferedResponse(b'{"choices": []}')
+
+    upstream["response"] = answer
+    aux = stream_factory()
+    canonical = transcripts / "transcript.jsonl"
+    canonical.mkdir()
+    request = {"model": "m", "messages": [], "stream": streaming}
+    with httpx.Client(
+        transport=httpx.HTTPTransport(uds=core_server), base_url="http://localhost"
+    ) as client:
+        first = client.post(
+            "/api/v1/chat/completions", json=request, headers={"X-Aurora-Attempt": "2"}
+        )
+        assert first.status_code == 200
+        if streaming:
+            assert b"paid" in first.content
+        assert _wait_until(lambda: client.get("/health").status_code == 503)
+        assert client.get("/health").json() == {"pending_transcripts": 1}
+        assert _post(aux, {"model": "m", "messages": []}).status_code == 503
+        assert len(calls) == 1
+        canonical.rmdir()
+        assert _post(aux, {"model": "m", "messages": []}).status_code == 200
+        assert client.get("/health").status_code == 200
+    assert [row["stream"] for row in _entries(transcripts)] == ["core", "aux"]
+    assert _entries(transcripts)[0]["request"] == request
+    assert [row["attempt"] for row in _events(transcripts) if row["event"] == "open"] == [2, 1]
+
+
+def test_transcript_retry_after_fsync_failure_writes_one_copy(transcripts, monkeypatch):
+    entry = {"request": "first"}
+    with monkeypatch.context() as patch:
+
+        def fail(fd):
+            raise OSError(errno.ENOSPC, "full")
+
+        patch.setattr(proxy.os, "fsync", fail)
+        assert not proxy.flush_transcripts(entry)
+    assert proxy.flush_transcripts({"request": "second"})
+    assert _entries(transcripts) == [entry, {"request": "second"}]
+
+
+def test_partial_transcript_write_resumes_at_the_unwritten_bytes(transcripts, monkeypatch):
+    class ShortFile(io.FileIO):
+        def write(self, data):
+            super().write(data[:5])
+            raise OSError(errno.ENOSPC, "full")
+
+    first, second = {"response": "first"}, {"response": "second"}
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            proxy, "open", lambda path, mode, buffering: ShortFile(path, mode), raising=False
+        )
+        assert not proxy.flush_transcripts(first)
+    assert proxy.flush_transcripts(second)
+    assert _entries(transcripts) == [first, second]
 
 
 def test_a_full_volume_does_not_stop_the_plain_transcript_append(
@@ -2050,3 +2120,157 @@ def test_a_full_volume_does_not_stop_a_rotation_of_either_file(
     assert not list(transcripts.glob(f"{stem}-*{ext}.gz"))  # no archive of the failed file
     assert os.path.getsize(target) > 0  # the live file still holds its records
     assert "Error rotating transcript" in err
+
+
+@pytest.mark.parametrize("model", ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"])
+def test_direct_openai_tool_round_trip(model, core_server, upstream, monkeypatch, transcripts):
+    import recorder_responses
+
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.openai.com/v1")
+    payload = {
+        "model": model,
+        "reasoning_effort": "high",
+        "messages": [{"role": "user", "content": "ping"}],
+        "tools": [
+            {"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}
+        ],
+    }
+    usage = {"input_tokens": 25, "output_tokens": 12, "total_tokens": 37}
+    response = {
+        "id": "resp_1",
+        "created_at": 100,
+        "model": payload["model"],
+        "status": "completed",
+        "usage": usage,
+        "output": [
+            {
+                "type": "reasoning",
+                "id": "rs_1",
+                "encrypted_content": "opaque",
+                "summary": [{"type": "summary_text", "text": "Checking the result."}],
+            },
+            {"type": "function_call", "call_id": "call_1", "name": "ping", "arguments": "{}"},
+        ],
+    }
+    upstream["response"] = lambda: _BufferedResponse(json.dumps(response).encode())
+    first = _post(core_server, payload)
+    assert first.status_code == 200
+    assert upstream["seen"]["url"] == recorder_responses.RESPONSES_URL
+    req = json.loads(upstream["seen"]["data"])
+    assert req["model"] == model
+    assert req["store"] is False
+    assert req["reasoning"] == {"effort": "high", "summary": "auto"}
+    assert req["input"] == payload["messages"]
+    assert req["tools"][0] == {
+        "type": "function",
+        "name": "ping",
+        "strict": False,
+        "parameters": {"type": "object"},
+    }
+    choice = first.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["reasoning_summary"] == "Checking the result."
+    assert choice["message"]["content"] is None
+    assert first.json()["usage"]["prompt_tokens"] == 25
+    payload["messages"].extend(
+        [choice["message"], {"role": "tool", "tool_call_id": "call_1", "content": "pong"}]
+    )
+    response["output"] = [{"type": "message", "content": [{"type": "output_text", "text": "pong"}]}]
+    second = _post(core_server, payload)
+    assert second.json()["choices"][0]["message"]["content"] == "pong"
+    req = json.loads(upstream["seen"]["data"])
+    assert [v["type"] for v in req["input"][1:]] == [
+        "reasoning",
+        "function_call",
+        "function_call_output",
+    ]
+    assert req["input"][-1] == {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "pong",
+    }
+    assert "Checking the result." not in json.dumps(req["input"])
+    assert (
+        json.loads((transcripts / "transcript.jsonl").read_text().splitlines()[-1])["request"]
+        == payload
+    )
+
+
+def test_observers_display_only_provider_summary_parts_in_order():
+    import recorder_responses
+    import viewer
+    from stage import data
+
+    response = {
+        "status": "completed",
+        "id": "resp",
+        "created_at": 1,
+        "model": "gpt-6.1-terra",
+        "output": [
+            {
+                "type": "reasoning",
+                "summary": [
+                    {"type": "summary_text", "text": "Checking a file."},
+                    {"type": "other", "text": "unrelated"},
+                ],
+            },
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Found it."}]},
+            {"type": "message", "content": [{"type": "output_text", "text": "Ready."}]},
+        ],
+    }
+    entry = {
+        "request": {"messages": []},
+        "response": json.loads(recorder_responses.completion(response)),
+    }
+    expected = "Reasoning summary\n\nChecking a file.\n\nFound it."
+    assert data._summarize(entry, 0)["reasoning"] == expected
+    assert viewer._summarize_turn(entry, 0)["response"]["reasoning"] == expected
+    assert entry["response"]["choices"][0]["message"]["content"] == "Ready."
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"tools": [{"type": "web_search"}]},
+        {"tool_choice": {"type": "file_search"}},
+        {"messages": [{"role": "user", "content": [{"type": "input_file", "file_id": "file_1"}]}]},
+        {"previous_response_id": "resp_other"},
+        {"stream": True},
+    ],
+)
+def test_direct_astra_rejects_unsupported_requests_locally(
+    core_server, upstream, monkeypatch, extra
+):
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.openai.com/v1")
+    request = {
+        "model": "gpt-6.2-astra",
+        "tools": [{"type": "function", "function": {"name": "ping"}}],
+        "messages": [{"role": "user", "content": "ping"}],
+        **extra,
+    }
+    assert _post(core_server, request).status_code == 400
+    assert not upstream["seen"]
+
+
+def test_openai_stream_uses_declared_limit_and_forwards_image(
+    stream_factory, upstream, monkeypatch
+):
+    monkeypatch.setenv("STREAM_BASE_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv("STREAM_API_KEY", "test-key")
+    monkeypatch.setenv("STREAM_MODEL_ALLOW_VISION", "gpt-6.2-astra")
+    socket_path = stream_factory(model="gpt-6.2-astra", max_tokens=128, reasoning_effort="none")
+    messages = [
+        {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}],
+        }
+    ]
+    response = _post(
+        socket_path, {"model": "gpt-6.2-sol", "messages": messages, "max_completion_tokens": 99999}
+    )
+    assert response.status_code == 200
+    forwarded = json.loads(upstream["seen"]["data"])
+    assert forwarded["model"] == "gpt-6.2-astra"
+    assert forwarded["messages"] == messages
+    assert forwarded["max_completion_tokens"] == 128
+    assert "max_tokens" not in forwarded

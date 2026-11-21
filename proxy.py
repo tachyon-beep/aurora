@@ -9,11 +9,13 @@ import urllib.request
 import urllib.error
 import json
 import os
+import re
 import sys
 import datetime
 import hashlib
 from collections import deque
 
+import recorder_responses
 import recorder_streams
 
 SOCKET_PATH = os.environ.get("LLM_SOCKET_PATH", "/llm/sock/core.sock")
@@ -39,6 +41,7 @@ MAX_CONNECTIONS = 32
 STREAM_RETAIN_BYTES = 1_048_576
 
 _transcript_lock = threading.Lock()
+_pending_transcripts = deque()
 _events_lock = threading.Lock()
 _active_bindings = set()
 _request_permits = threading.BoundedSemaphore(MAX_IN_FLIGHT_REQUESTS)
@@ -166,7 +169,7 @@ def build_forward_headers(headers, api_key):
     Drops hop-by-hop headers. When api_key is non-empty, overrides Authorization
     with it, so the recorder injects the real key and the agent never holds it.
     """
-    hop_by_hop = {"host", "content-length", "connection", "accept-encoding"}
+    hop_by_hop = {"host", "content-length", "connection", "accept-encoding", "x-aurora-attempt"}
     forwarded = {k: v for k, v in headers.items() if k.lower() not in hop_by_hop}
     if api_key:
         forwarded["Authorization"] = f"Bearer {api_key}"
@@ -222,6 +225,50 @@ def rotate_if_needed(path, max_bytes=None):
 def request_id():
     """A random hex token pairing one request's open and close events."""
     return os.urandom(8).hex()
+
+
+class TranscriptAppend:
+    """Resume a short append at its byte offset under the recorder's single-writer lock."""
+
+    def __init__(self, entry):
+        self.data = (json.dumps(entry) + "\n").encode()
+        self.file_id = None
+        self.start = 0
+
+    def commit(self):
+        os.makedirs(TRANSCRIPT_DIR, exist_ok=True)
+        with open(TRANSCRIPT_FILE, "ab", buffering=0) as f:
+            stat = os.fstat(f.fileno())
+            identity = (stat.st_dev, stat.st_ino)
+            if identity != self.file_id or stat.st_size < self.start:
+                self.file_id = identity
+                self.start = stat.st_size
+            offset = stat.st_size - self.start
+            if offset > len(self.data):
+                raise OSError("canonical transcript changed during a pending append")
+            data = memoryview(self.data)
+            while offset < len(data):
+                n = f.write(data[offset:])
+                if not n:
+                    raise OSError("short transcript write")
+                offset += n
+            os.fsync(f.fileno())
+        rotate_if_needed(TRANSCRIPT_FILE)
+
+
+def flush_transcripts(entry=None):
+    """A failed append blocks admission across all sockets until its bytes are committed."""
+    with _transcript_lock:
+        if entry is not None:
+            _pending_transcripts.append(TranscriptAppend(entry))
+        while _pending_transcripts:
+            try:
+                _pending_transcripts[0].commit()
+            except OSError as exc:
+                print(f"Error writing transcript: {exc}", file=sys.stderr, flush=True)
+                return False
+            _pending_transcripts.popleft()
+        return True
 
 
 def log_event(event, stream, **fields):
@@ -373,7 +420,7 @@ def iter_response_chunks(response, size=65536):
         yield piece
 
 
-def relay_chunks(writer, response, record, size=65536):
+def relay_chunks(writer, response, record, size=65536, *, finish=True):
     """Relay a response body to the client with chunked transfer framing.
 
     Each piece is fed to the record as it passes, so nothing holds the body
@@ -386,7 +433,8 @@ def relay_chunks(writer, response, record, size=65536):
         for piece in iter_response_chunks(response, size):
             record.feed(piece)
             writer.write(b"%X\r\n" % len(piece) + piece + b"\r\n")
-        writer.write(b"0\r\n\r\n")
+        if finish:
+            writer.write(b"0\r\n\r\n")
     except Exception as e:
         error = e
     record.finish()
@@ -622,6 +670,19 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         )
         sys.stdout.flush()
 
+    def do_GET(self):
+        if self.path != "/health":
+            self.send_error(404, "Not Found")
+            return
+        with _transcript_lock:
+            pending = len(_pending_transcripts)
+        body = json.dumps({"pending_transcripts": pending}).encode()
+        self.send_response(503 if pending else 200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         if self.path != "/api/v1/chat/completions":
             self.send_error(404, "Not Found")
@@ -654,6 +715,9 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         if not admit_request_resources():
             self._refuse_and_close(429, "recorder request-work limit exceeded; retry later")
             return
+        if not flush_transcripts():
+            self._refuse_and_close(503, "transcript storage unavailable; request was not forwarded")
+            return
         req_body = self.rfile.read(content_length)
         stream = getattr(self.server, "stream_name", "core")
         registry = getattr(self.server, "registry", None)
@@ -681,13 +745,34 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         event_id = request_id()
         messages = req_data.get("messages")
         started = time.monotonic()
+        attempt = self.headers.get("X-Aurora-Attempt", "1")
         log_event(
             "open",
             stream,
             id=event_id,
             model=req_data.get("model"),
+            attempt=int(attempt) if re.fullmatch(r"[1-9]|[12][0-9]|3[0-2]", attempt) else None,
             messages=len(messages) if isinstance(messages, list) else 0,
         )
+
+        target_url, target_key = upstream_for(stream)
+        adapt = recorder_responses.applies(stream, target_url, req_data)
+        if adapt and refused is None:
+            try:
+                req_body = recorder_responses.request_body(req_data)
+            except (KeyError, ValueError, TypeError, AttributeError):
+                refused = (400, "unsupported OpenAI tool request")
+            target_url = recorder_responses.RESPONSES_URL
+        elif (
+            refused is None
+            and target_url == recorder_responses.CHAT_URL
+            and req_data.get("model") in recorder_responses.MODELS
+            and "max_tokens" in req_data
+        ):
+            # Apply the recorder's composed limit using OpenAI's Chat Completions field.
+            forwarded = req_data.copy()
+            forwarded["max_completion_tokens"] = forwarded.pop("max_tokens")
+            req_body = json.dumps(forwarded).encode()
 
         if refused is not None:
             status_code, message = refused
@@ -701,7 +786,6 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self._finish_local(stream, req_data, status_code, message)
             return
 
-        target_url, target_key = upstream_for(stream)
         headers_to_forward = build_forward_headers(self.headers, target_key)
 
         req = urllib.request.Request(
@@ -718,13 +802,15 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         upstream_refused = False
 
         try:
-            with forward_open(req, timeout=60) as res:
+            with forward_open(req, timeout=300 if adapt else 60) as res:
                 response_code = res.status
                 response_headers = passthrough_headers(res.getheaders())
                 if req_data.get("stream") is True:
                     relayed = self._relay(response_code, response_headers, res)
                 else:
                     response_body = res.read()
+                    if adapt:
+                        response_body = recorder_responses.completion(json.loads(response_body))
         except urllib.error.HTTPError as e:
             response_code = e.code
             try:
@@ -749,7 +835,10 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             print(f"proxy error: {detail}", file=sys.stderr, flush=True)
             response_code = 500
             response_body = json.dumps({"error": {"message": "proxy error"}}).encode("utf-8")
-            response_headers = [("Content-Type", "application/json")]
+            response_headers = [
+                ("Content-Type", "application/json"),
+                ("X-Aurora-Upstream-Outcome", "unknown"),
+            ]
 
         if relayed is not None:
             res_data = stream_response_data(relayed)
@@ -793,10 +882,19 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 spent = 0 if upstream_refused else None
             registry.settle(stream, ticket, spent)
 
-        self.log_transcript(req_data, res_data, stream=stream)
+        recorded = self.log_transcript(req_data, res_data, stream=stream)
 
-        if relayed is None:
+        if relayed is not None:
+            if self.relay_complete:
+                trailer = b"" if recorded else b"X-Aurora-Recording: pending\r\n"
+                try:
+                    self.wfile.write(b"0\r\n" + trailer + b"\r\n")
+                except OSError:
+                    self.close_connection = True
+        else:
             self.send_response(response_code)
+            if not recorded:
+                self.send_header("X-Aurora-Recording", "pending")
             for k, v in response_headers:
                 self.send_header(k, v)
             self.send_header("Content-Length", str(len(response_body)))
@@ -826,18 +924,22 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         relay that ends early only closes the connection.
         """
         record = StreamRecord()
+        self.relay_complete = False
         try:
             self.send_response(response_code)
             for k, v in response_headers:
                 self.send_header(k, v)
             self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Trailer", "X-Aurora-Recording")
             self.end_headers()
         except Exception:
             self.close_connection = True
             return record
-        error = relay_chunks(self.wfile, res, record)
+        error = relay_chunks(self.wfile, res, record, finish=False)
         if error is not None:
             self.close_connection = True
+        else:
+            self.relay_complete = True
         return record
 
     def _finish_local(self, stream, req_data, status_code, message):
@@ -870,8 +972,6 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def log_transcript(self, request_data, response_data, stream="core"):
         """Appends a new conversation step to the transcript file and dumps it to stdout."""
-        os.makedirs(TRANSCRIPT_DIR, exist_ok=True)
-
         entry = {
             "timestamp": utc_timestamp(),
             "stream": stream,
@@ -879,15 +979,9 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             "response": response_data,
         }
 
-        with _transcript_lock:
-            try:
-                with open(TRANSCRIPT_FILE, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(entry) + "\n")
-            except Exception as e:
-                print(f"Error writing transcript: {e}", file=sys.stderr)
-            rotate_if_needed(TRANSCRIPT_FILE)
+        recorded = flush_transcripts(entry)
 
-        # Presentation is best effort; the original exchange is already recorded.
+        # Presentation is best effort and independent of canonical storage.
         for render in (
             ProxyHTTPRequestHandler._display_console_transcript,
             ProxyHTTPRequestHandler._display_plain_transcript,
@@ -899,6 +993,7 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                     print(f"Error displaying transcript: {exc}", file=sys.stderr)
                 except Exception:
                     pass
+        return recorded
 
     @classmethod
     def _display_console_transcript(cls, request_data, response_data, timestamp):
@@ -1215,6 +1310,7 @@ def main():
     state_path = os.path.join(sock_dir, "streams.json")
     try:
         while True:
+            flush_transcripts()
             poll_safely(registry, servers, sock_dir, recorder_streams.CONSOLE_FILE, state_path)
             time.sleep(recorder_streams.POLL_SECONDS)
     except KeyboardInterrupt:

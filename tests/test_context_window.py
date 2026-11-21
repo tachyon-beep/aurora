@@ -143,3 +143,18 @@ def test_reasoning_effort_empty_env_falls_back_to_the_constant(monkeypatch):
     monkeypatch.setenv("REASONING_EFFORT", "")
     monkeypatch.setattr(chassis, "REASONING_EFFORT", "low")
     assert chassis.reasoning_effort() == "low"
+
+
+def test_window_retains_latest_batch_with_bounded_results():
+    head = {"role": "user", "content": "go"}
+    call = {"role": "assistant", "tool_calls": [{"id": "one"}, {"id": "two"}]}
+    results = [
+        {"role": "tool", "tool_call_id": name, "content": name * 4000} for name in ("one", "two")
+    ]
+    sent = chassis.clip_to_window([head, call, *results], budget_tokens=150)
+    assert sent[:2] == [head, call]
+    assert [m["tool_call_id"] for m in sent[2:]] == ["one", "two"]
+    assert all(m["content"].endswith("[tool output truncated]") for m in sent[2:])
+    assert sent[2]["content"].startswith("one")
+    assert chassis._estimate_tokens(sent) <= 150
+    assert results[0]["content"] == "one" * 4000

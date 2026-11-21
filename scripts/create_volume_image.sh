@@ -219,11 +219,23 @@ if [ ! -e "$DATA" ]; then
         "  mountpoint -q $Q_MNT && [ \"\$(stat -c %u:%g:%a $Q_MNT)\" = 0:0:755 ] && sudo mkdir -m 0755 $Q_DATA && sudo chown -h 65532:65532 $Q_DATA"
 fi
 
+REFRESH=$GROW
+RESIZE=$GROW
+if [ "$MOUNTED" = yes ] && [ "$GROW" = no ]; then
+    sizes=$(python3 "$(dirname -- "$0")/volume_capacity.py" "$IMG" "$MNT") || fail "cannot inspect $IMG capacity"
+    set -- $sizes
+    [ "$1" -ge "$LENGTH" ] || REFRESH=yes
+    [ "$2" -ge "$((LENGTH / $3 * $3))" ] || RESIZE=yes
+fi
 if [ "$GROW" = yes ]; then
     remedy "$IMG is $LENGTH bytes; $NAME is configured at $SIZE ($WANT bytes). once it is mounted, grow it:" \
-        "  fallocate -l $SIZE $Q_IMG" \
-        "  sudo losetup -c \"\$(losetup -j $Q_IMG | cut -d: -f1)\"" \
-        "  sudo resize2fs \"\$(losetup -j $Q_IMG | cut -d: -f1)\""
+        "  fallocate -l $SIZE $Q_IMG"
+fi
+if [ "$REFRESH" = yes ]; then
+    remedy "  sudo losetup -c \"\$(losetup -j $Q_IMG | cut -d: -f1)\""
+fi
+if [ "$RESIZE" = yes ]; then
+    remedy "  sudo resize2fs \"\$(losetup -j $Q_IMG | cut -d: -f1)\""
 fi
 
 if [ "$STATUS" -eq 0 ]; then

@@ -624,6 +624,62 @@ def test_a_spent_once_entry_does_not_run_again_after_a_pump_restart(tmp_path):
     assert successor.started == []
 
 
+def test_once_requires_a_durable_attempt_before_spawning(tmp_path, monkeypatch):
+    engine, _, spawner = _make_pump(tmp_path, [_once(at="1970-01-01T00:00:00Z")])
+    engine.prepare()
+    with monkeypatch.context() as patch:
+
+        def full(*args):
+            raise OSError("state volume full")
+
+        patch.setattr(pump, "write_state", full)
+        engine.poll()
+        assert not engine.records["one"]["spent"]
+        assert spawner.started == []
+    engine.poll()
+    assert spawner.started == ["one"]
+    assert _state(tmp_path)["entries"]["one"]["outcome"] == "running"
+
+
+def test_interrupted_once_attempt_stays_spent_and_reports_uncertainty(tmp_path):
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt(entry, log_dir):
+        durable = _state(tmp_path)["entries"]["one"]
+        assert durable["spent"] and durable["outcome"] == "starting"
+        assert entry["attempt_id"] == durable["attempt_id"]
+        raise Interrupted()
+
+    engine, _, _ = _make_pump(tmp_path, [_once(at="1970-01-01T00:00:00Z")], spawner=interrupt)
+    engine.prepare()
+    with pytest.raises(Interrupted):
+        engine.poll()
+    attempt = _state(tmp_path)["entries"]["one"]["attempt_id"]
+    successor, _, spawner = _make_pump(tmp_path)
+    successor.prepare()
+    successor.poll()
+    result = _state(tmp_path)["entries"]["one"]
+    assert result["attempt_id"] == attempt and result["outcome"] == "uncertain"
+    assert not spawner.started
+
+
+def test_unreadable_prior_state_defers_launch_until_spent_record_can_be_restored(
+    tmp_path, monkeypatch
+):
+    first, _, _ = _make_pump(tmp_path, [_once(at="1970-01-01T00:00:00Z")])
+    first.poll()
+    prior = (tmp_path / "state.json").read_bytes()
+    successor, _, spawner = _make_pump(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(pump, "_load_state", lambda path: ({}, "unreadable"))
+        successor.prepare()
+        successor.poll()
+        assert (tmp_path / "state.json").read_bytes() == prior
+    successor.poll()
+    assert not spawner.started and _state(tmp_path)["entries"]["one"]["spent"]
+
+
 def test_an_interval_entry_reruns_only_after_its_period(tmp_path):
     engine, clock, spawner = _make_pump(tmp_path, [_interval(every_seconds=60)])
 

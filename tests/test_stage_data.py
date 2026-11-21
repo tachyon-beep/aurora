@@ -1630,3 +1630,20 @@ def test_event_fold_drops_cached_state_when_a_merge_raises(tmp_path, monkeypatch
     assert str(path) not in data._event_fold_state
     monkeypatch.undo()
     assert set(data._event_fold(str(path))["lanes"]) == {"aux", "other"}
+
+
+def test_declared_streams_do_not_supply_core_model_or_activity(tmp_path):
+    path = tmp_path / "turns.jsonl"
+    core = _entry(content="core")
+    aux = _entry(content="aux")
+    aux["stream"] = "worker"
+    aux["request"]["tools"] = [{"type": "function"}]
+    _write_jsonl(path, [core, aux])
+    turns, total = data.load_tail_turns(str(path))
+    assert total == 2
+    assert turns[0]["stream"] == "core"
+    assert data.load_tail_turns(str(path), max_turns=0) == ([], 2)
+    assert [(turn["index"], turn["content"]) for turn in turns] == [(0, "core")]
+    assert data.load_tail_turns(str(path), max_turns=1) == (turns, 2)
+    _write_jsonl(path, [aux])
+    assert data.load_tail_turns(str(path)) == ([], 1)

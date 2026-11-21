@@ -61,9 +61,9 @@ Each host can read and write every other host's working tree, see and signal its
 host finds its siblings by listing `/` — no surface has to announce them, and none does.
 
 What each host keeps to itself is a self to modify: its own `agent.py` and `agent_stock.py`, its own
-git `baseline` tag, its own session, its own `reset`, and its own recovery ladder. Its filigree
-store is its own too: `.weft` is seeded into `/opt/agent` at build time and copied into each host's
-tree, so every host finds the operator's entries independently and none can see another's tracker.
+git `baseline` tag, its own session, its own `reset`, and its own recovery ladder.
+The hosts share one Filigree store in `/work/.weft/filigree`. Each peer workspace links to that
+directory, including after a watchdog restores the workspace.
 
 Four consequences are deliberate and should not be mistaken for defects:
 

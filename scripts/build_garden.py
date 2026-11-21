@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from typing import Literal
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -91,7 +92,7 @@ def container_limits_sentence(
 
 def render_runtime(
     requirements_path: Path = REQUIREMENTS_PATH,
-    build_gib: int | None = None,
+    build_gib: int | Literal["shared"] | None = None,
     limits_sentence: str | None = None,
 ) -> str:
     """Render the factual runtime inventory."""
@@ -100,6 +101,9 @@ def render_runtime(
     if limits_sentence is None:
         limits_sentence = container_limits_sentence()
     requirements = "\n".join(f"- {name}" for name in requirement_names(requirements_path))
+    build_location = "a writable location exists at /build"
+    if build_gib != "shared":
+        build_location += f" with {build_gib} gib of capacity"
     return f"""# runtime
 
 python 3.13 is installed.
@@ -116,7 +120,7 @@ git and posix shell facilities are installed.
 
 {limits_sentence}
 
-the root filesystem is read-only. a writable location exists at /build with {build_gib} gib of capacity. its contents are cleared when a session ends.
+the root filesystem is read-only. {build_location}. its contents are cleared when a session ends.
 
 a writable location exists at /state. its contents are not cleared when a session ends.
 
@@ -141,7 +145,7 @@ filesystem locations can differ in ownership, mutability, and lifecycle.
 def _write_documents(
     staging: Path,
     requirements_path: Path,
-    build_gib: int | None = None,
+    build_gib: int | Literal["shared"] | None = None,
     limits_sentence: str | None = None,
 ) -> None:
     """Write the complete garden into a staging directory."""
@@ -168,7 +172,7 @@ def _cleanup(path: Path) -> None:
 def build(
     dest: Path = DEFAULT_DEST,
     requirements_path: Path = REQUIREMENTS_PATH,
-    build_gib: int | None = None,
+    build_gib: int | Literal["shared"] | None = None,
     limits_sentence: str | None = None,
 ) -> None:
     """Build and publish a complete garden while preserving any prior garden."""
@@ -235,9 +239,18 @@ def main(argv: list[str] | None = None) -> None:
         type=lambda text: _whole_number(text, 1, build_compose.MAX_HOSTS),
         help="the host count",
     )
+    parser.add_argument(
+        "--named-volumes",
+        action="store_true",
+        help="describe /build without an image-backed capacity limit",
+    )
     args = parser.parse_args(argv)
     limits = None if args.hosts is None else container_limits_sentence(args.hosts)
-    build(DEFAULT_DEST, build_gib=args.build_gib, limits_sentence=limits)
+    build(
+        DEFAULT_DEST,
+        build_gib="shared" if args.named_volumes else args.build_gib,
+        limits_sentence=limits,
+    )
 
 
 if __name__ == "__main__":

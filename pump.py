@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 
 PUMP_DIR = os.environ.get("PUMP_DIR", "/pump")
 ENTRIES_NAME = "entries.json"
@@ -117,7 +118,7 @@ def _parse_agent_json(raw):
         raise ValueError("unusable json") from e
 
 
-def _replace_file(path, write, binary=False):
+def _replace_file(path, write, binary=False, durable=False):
     """Write path through a temporary file in its directory and one os.replace.
 
     A pipe or other file at path is replaced rather than opened, so nothing
@@ -131,13 +132,18 @@ def _replace_file(path, write, binary=False):
     fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory)
     try:
         os.fchmod(fd, mode)
-        if binary:
-            with os.fdopen(fd, "wb") as f:
-                write(f)
-        else:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                write(f)
+        with os.fdopen(fd, "wb" if binary else "w", encoding=None if binary else "utf-8") as f:
+            write(f)
+            if durable:
+                f.flush()
+                os.fsync(f.fileno())
         os.replace(tmp, path)
+        if durable:
+            parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
     finally:
         try:
             os.remove(tmp)
@@ -484,6 +490,9 @@ def start_process(entry, log_dir, max_bytes=LOG_MAX_BYTES):
     log_path = os.path.join(log_dir, entry["name"] + ".log")
     proc = subprocess.Popen(
         entry["command"],
+        env={**os.environ, "PUMP_ATTEMPT_ID": entry["attempt_id"]}
+        if "attempt_id" in entry
+        else None,
         cwd=entry.get("cwd", DEFAULT_CWD),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -605,7 +614,9 @@ without a shell.
 
 modes:
   once: the command starts when the current time reaches at, and does not
-    start again while the entry keeps that name.
+    start again while the entry keeps that name. the scheduler records an
+    attempt_id before launch and passes it to the command as PUMP_ATTEMPT_ID.
+    if interrupted before it records the result, the outcome is uncertain.
   interval: the command starts when every_seconds have passed since its last
     start. a run still in progress suppresses the next start rather than
     queueing it.
@@ -672,6 +683,9 @@ def render_state(entries, records, rejected, status, now):
             item["process_start_ticks"] = record.get("process_start_ticks")
         if entry["mode"] == "once":
             item["spent"] = bool(record.get("spent"))
+            if record.get("attempt_id"):
+                item["attempt_id"] = record["attempt_id"]
+                item["outcome"] = record["outcome"]
         if "timeout_seconds" in entry:
             item["timeout_seconds"] = entry["timeout_seconds"]
         if record.get("last_error"):
@@ -689,7 +703,7 @@ def render_state(entries, records, rejected, status, now):
 
 def write_state(path, state):
     """Write the state document via a rename, so a reader never sees a torn file."""
-    _replace_file(path, lambda f: json.dump(state, f, indent=2))
+    _replace_file(path, lambda f: json.dump(state, f, indent=2), durable=True)
 
 
 def restore_records(document):
@@ -711,6 +725,13 @@ def restore_records(document):
             continue
         record = new_record()
         record["spent"] = item.get("spent") is True
+        attempt = item.get("attempt_id")
+        if record["spent"] and isinstance(attempt, str) and re.fullmatch("[0-9a-f]{32}", attempt):
+            record["attempt_id"] = attempt
+            outcome = item.get("outcome")
+            record["outcome"] = outcome if outcome in ("finished", "failed") else "uncertain"
+            if isinstance(item.get("last_error"), str):
+                record["last_error"] = item["last_error"][:REPORTED_ERROR_CAP]
         record["last_start"] = parse_timestamp(item.get("last_start"))
         record["last_exit_time"] = parse_timestamp(item.get("last_exit_at"))
         exit_code = item.get("last_exit")
@@ -750,16 +771,20 @@ def restore_processes(document):
     return processes
 
 
-def read_state(path):
-    """The state document last written, or an empty one."""
+def _load_state(path):
     raw, reason = _read_agent_file(path, STATE_MAX_BYTES)
     if reason is not None:
-        return {}
+        return {}, reason
     try:
         document = _parse_agent_json(raw)
     except ValueError:
-        return {}
-    return document if isinstance(document, dict) else {}
+        return {}, "invalid"
+    return document if isinstance(document, dict) else {}, None
+
+
+def read_state(path):
+    """The state document last written, or an empty one."""
+    return _load_state(path)[0]
 
 
 def load_records(path):
@@ -785,6 +810,7 @@ class Pump:
         self.records = {}
         self.runs = {}
         self.retained = {}
+        self.awaiting_state = False
 
     def prepare(self):
         """Create the directories, publish the README, adopt the prior records.
@@ -803,7 +829,11 @@ class Pump:
             write_readme(self.readme_file)
         except OSError:
             pass
-        document = read_state(self.state_file)
+        document, error = _load_state(self.state_file)
+        self.awaiting_state = error == "unreadable"
+        if self.awaiting_state:
+            print("cannot read pump state; deferring scheduled work", flush=True)
+            return
         stop_orphans(restore_processes(document), sleep=self.sleep)
         self.records = restore_records(document)
         retained = document.get("entries")
@@ -840,6 +870,8 @@ class Pump:
                 record["process_start_ticks"] = None
                 record["last_exit"] = code
                 record["last_exit_time"] = now
+                if record.get("attempt_id"):
+                    record["outcome"] = "finished"
                 record["terminated_at"] = None
                 entry = self.entry(name)
                 if entry is not None and entry["mode"] == "keepalive":
@@ -879,11 +911,17 @@ class Pump:
         """Start one entry, recording a command that could not be started."""
         name = entry["name"]
         record = self.records.setdefault(name, new_record())
+        if entry["mode"] == "once":
+            previous = record.copy()
+            attempt = uuid.uuid4().hex
+            record.update(spent=True, attempt_id=attempt, outcome="starting")
+            entry = {**entry, "attempt_id": attempt}
         record["last_start"] = now
         record["terminated_at"] = None
         record["last_error"] = None
-        if entry["mode"] == "once":
-            record["spent"] = True
+        if entry["mode"] == "once" and not self.publish(now):
+            self.records[name] = previous
+            return
         try:
             proc = self.spawn(entry, self.log_dir)
         except Exception as exc:
@@ -891,10 +929,14 @@ class Pump:
             record["last_exit"] = None
             record["last_exit_time"] = now
             record["last_error"] = str(exc)[:REPORTED_ERROR_CAP]
+            if entry["mode"] == "once":
+                record["outcome"] = "failed"
             if entry["mode"] == "keepalive":
                 record["backoff"] = next_backoff(record.get("backoff", 0), 0)
             return
         record["running"] = True
+        if entry["mode"] == "once":
+            record["outcome"] = "running"
         pid = getattr(proc, "pid", None)
         identity = process_identity(pid)
         record["pid"] = pid if isinstance(pid, int) else None
@@ -920,11 +962,17 @@ class Pump:
             if self.status != "ok" and not self.entries and self.retained:
                 document["entries"] = self.retained
             write_state(self.state_file, document)
-        except OSError:
-            pass
+        except OSError as exc:
+            print(f"cannot publish pump state: {exc}", flush=True)
+            return False
+        return True
 
     def poll(self):
         """One scheduling cycle."""
+        if self.awaiting_state:
+            self.prepare()
+            if self.awaiting_state:
+                return
         now = self.clock()
         self.reload()
         self.collect(now)

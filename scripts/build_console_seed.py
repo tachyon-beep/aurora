@@ -143,6 +143,12 @@ def build(dest: Path | None = None, source: Path | None = None) -> dict:
             split_models(env_value(ALLOW_VISION, source)),
         ),
     }
+    effort = env_value("STREAM_REASONING_EFFORT", source)
+    if effort:
+        if effort not in ("none", "minimal", "low", "medium", "high"):
+            raise SystemExit("unsupported STREAM_REASONING_EFFORT")
+        for stream in seed["streams"].values():
+            stream["reasoning_effort"] = effort
     text = json.dumps(seed, indent=2) + "\n"
     dest.parent.mkdir(parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(dir=str(dest.parent), prefix=dest.name, suffix=".tmp")

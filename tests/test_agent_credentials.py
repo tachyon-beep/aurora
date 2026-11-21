@@ -125,7 +125,7 @@ def test_no_dockerfile_copy_names_a_human_doc(name):
             assert name not in re.split(r"[\s/]+", line)[1:], line
 
 
-RECORDER_SOURCES = ["proxy.py", "recorder_streams.py"]
+RECORDER_SOURCES = ["proxy.py", "recorder_streams.py", "recorder_responses.py"]
 RECORDER_DIRECTORY = "/usr/local/lib/aurora"
 
 

@@ -261,8 +261,9 @@ def migrate() -> str:
                 }
             )
 
-        with open(session_file, "w", encoding="utf-8") as f:
-            json.dump(conversation_history, f)
+        from chassis import save_session
+
+        save_session(conversation_history, session_file)
 
         print("migrating session: restarting with new code")
         sys.stdout.flush()
@@ -300,6 +301,11 @@ def done(message: str) -> str:
             f.write(message)
         with open(latest_path, "w", encoding="utf-8") as f:
             f.write(message)
+        session_file = os.path.join(os.path.dirname(path), "session_context.json")
+        try:
+            os.remove(session_file)
+        except FileNotFoundError:
+            pass
         print(f"done: {note_path}")
         print(f"latest: {latest_path}")
         print(message)
@@ -340,8 +346,9 @@ def reset() -> str:
                 }
             )
 
-        with open(session_file, "w", encoding="utf-8") as f:
-            json.dump(conversation_history, f)
+        from chassis import save_session
+
+        save_session(conversation_history, session_file)
 
         if os.path.exists(stock_path):
             if os.path.exists(path):

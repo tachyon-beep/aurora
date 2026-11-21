@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 import viewer
 
 
@@ -198,3 +200,51 @@ def test_http_serves_page_and_api(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_cursor_resets_after_truncation_and_regrowth_between_polls(tmp_path):
+    path = tmp_path / "turns.jsonl"
+    _write_jsonl(path, [{"timestamp": "before"}])
+    _, _, cursor, generation = viewer._cursor_page(path, 0)
+    _write_jsonl(path, [{"timestamp": "after"}, {"timestamp": "later"}])
+    turns, total, cursor, new_generation = viewer._cursor_page(path, cursor, generation)
+    assert new_generation != generation
+    assert [turn["timestamp"] for turn in turns] == ["after", "later"]
+    assert total == cursor == 2
+
+
+@pytest.mark.parametrize("unfinished", [False, True])
+def test_caught_up_poll_reads_no_bytes(tmp_path, monkeypatch, unfinished):
+    path = tmp_path / "turns.jsonl"
+    _write_jsonl(path, [{"timestamp": str(n)} for n in range(1000)])
+    _, total, _, generation = viewer._cursor_page(path, 0)
+    if unfinished:
+        with path.open("ab") as out:
+            out.write(b"x" * (viewer.LINE_MAX_BYTES * 2))
+        assert viewer._cursor_page(path, total, generation) == ([], total, total, generation)
+    original_open = open
+    reads = []
+
+    class CountReads:
+        def __init__(self, *args):
+            self.handle = original_open(*args)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.handle.close()
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+        def read(self, size):
+            reads.append(size)
+            return self.handle.read(size)
+
+        def readline(self, size):
+            raise AssertionError("a caught-up poll should never scan lines")
+
+    monkeypatch.setattr(viewer, "open", CountReads, raising=False)
+    assert viewer._cursor_page(path, total, generation) == ([], total, total, generation)
+    assert reads == []

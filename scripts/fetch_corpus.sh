@@ -7,35 +7,66 @@ set -eu
 REPO_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 OUT="$REPO_DIR/volumes/corpus"
 mkdir -p "$OUT"
+WORK=$(mktemp -d "$OUT/.fetch.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT
+
+valid_download() {
+    python3 "$REPO_DIR/scripts/corpus_formats.py" "$1" "$2"
+}
+
+fetch() {
+    dest=$1
+    url=$2
+    curl -fsSL --retry 3 --retry-all-errors -o "$WORK/download" "$url"
+    if ! valid_download "$WORK/download" "$dest"; then
+        echo "invalid or empty download from $url" >&2
+        return 1
+    fi
+    mv "$WORK/download" "$dest"
+}
+
+cached_fetch() {
+    if ! valid_download "$1" "$1"; then
+        fetch "$1" "$2"
+    fi
+}
 
 echo "== sequences: OEIS stripped file"
 mkdir -p "$OUT/sequences"
-if [ ! -s "$OUT/sequences/stripped" ]; then
-    curl -sSL --retry 3 --retry-all-errors -o "$OUT/sequences/stripped.gz" https://oeis.org/stripped.gz
-    gunzip -f "$OUT/sequences/stripped.gz"
+if ! valid_download "$OUT/sequences/stripped" "$OUT/sequences/stripped"; then
+    fetch "$WORK/stripped.gz" https://oeis.org/stripped.gz
+    gunzip "$WORK/stripped.gz"
+    valid_download "$WORK/stripped" stripped
+    mv "$WORK/stripped" "$OUT/sequences/"
 fi
 
 echo "== sky: DE440s ephemeris and HYG star catalog"
 mkdir -p "$OUT/sky"
-[ -s "$OUT/sky/de440s.bsp" ] || curl -sSL --retry 3 --retry-all-errors -o "$OUT/sky/de440s.bsp" \
+cached_fetch "$OUT/sky/de440s.bsp" \
     https://ssd.jpl.nasa.gov/ftp/eph/planets/bsp/de440s.bsp
-[ -s "$OUT/sky/hygdata.csv" ] || curl -sSL --retry 3 --retry-all-errors -o "$OUT/sky/hygdata.csv" \
+cached_fetch "$OUT/sky/hygdata.csv" \
     https://github.com/astronexus/HYG-Database/raw/main/hyg/CURRENT/hygdata_v41.csv
 
 echo "== writing: Unicode UCD and Noto fonts"
 mkdir -p "$OUT/writing/ucd" "$OUT/writing/fonts"
-if [ ! -s "$OUT/writing/ucd/UnicodeData.txt" ]; then
-    curl -sSL --retry 3 --retry-all-errors -o /tmp/UCD.zip https://www.unicode.org/Public/UCD/latest/ucd/UCD.zip
-    python3 -c "import zipfile; zipfile.ZipFile('/tmp/UCD.zip').extractall('$OUT/writing/ucd')"
-    rm -f /tmp/UCD.zip "$OUT/writing/ucd/ReadMe.txt"
+if ! valid_download "$OUT/writing/ucd/UnicodeData.txt" "$OUT/writing/ucd/UnicodeData.txt"; then
+    fetch "$WORK/UCD.zip" https://www.unicode.org/Public/UCD/latest/ucd/UCD.zip
+    python3 -m zipfile -e "$WORK/UCD.zip" "$WORK/ucd"
+    valid_download "$WORK/ucd/UnicodeData.txt" UnicodeData.txt
+    rm -f "$WORK/ucd/ReadMe.txt"
+    python3 "$REPO_DIR/scripts/publish_directory.py" "$WORK/ucd" "$OUT/writing/ucd"
 fi
 if ! ls "$OUT/writing/fonts"/*.ttf >/dev/null 2>&1; then
-    docker run --rm -v "$OUT/writing/fonts":/fonts debian:trixie-slim sh -c '
+    mkdir "$WORK/fonts"
+    docker run --rm -v "$WORK/fonts":/fonts debian:trixie-slim sh -ec '
         apt-get update -qq >/dev/null
         cd /tmp && apt-get download -qq fonts-noto-core fonts-noto-mono >/dev/null
         for deb in *.deb; do dpkg-deb -x "$deb" ex; done
         find ex -name "*.ttf" -exec cp {} /fonts/ \;
         chown -R '"$(id -u):$(id -g)"' /fonts'
+    set -- "$WORK"/fonts/*.ttf
+    test -s "$1"
+    python3 "$REPO_DIR/scripts/publish_directory.py" "$WORK/fonts" "$OUT/writing/fonts"
 fi
 
 echo "== chess: Syzygy tablebases, pruned after mirroring"
@@ -45,13 +76,16 @@ echo "== chess: Syzygy tablebases, pruned after mirroring"
 # the classically studied material and drops the pawn-structure tail. The
 # oracle earns its place; its former byte dominance did not.
 SYZYGY_KEEP_PAWNLESS_5=${SYZYGY_KEEP_PAWNLESS_5:-1}
-mkdir -p "$OUT/chess/syzygy"
-wget -q -e robots=off -c -r -np -nd -A '*.rtbw,*.rtbz' -P "$OUT/chess/syzygy" \
+mkdir -p "$WORK/syzygy"
+if [ -d "$OUT/chess/syzygy" ]; then
+    cp -R --reflink=auto "$OUT/chess/syzygy/." "$WORK/syzygy/"
+fi
+wget -q -e robots=off -c -r -np -nd -A '*.rtbw,*.rtbz' -P "$WORK/syzygy" \
     https://tablebase.lichess.ovh/tables/standard/3-4-5-wdl/ \
     https://tablebase.lichess.ovh/tables/standard/3-4-5-dtz/
-find "$OUT/chess/syzygy" -name 'robots.txt*' -delete 2>/dev/null || true
-for f in "$OUT/chess/syzygy"/*.rtb*; do
-    [ -e "$f" ] || continue
+find "$WORK/syzygy" -name 'robots.txt*' -delete 2>/dev/null || true
+for f in "$WORK/syzygy"/*.rtb*; do
+    [ -s "$f" ] || exit 1
     stem=$(basename "$f"); stem=${stem%.*}
     pieces=$(printf '%s' "$stem" | tr -d v | wc -c)
     [ "$pieces" -le 4 ] && continue
@@ -61,61 +95,59 @@ for f in "$OUT/chess/syzygy"/*.rtb*; do
     esac
 done
 
+python3 "$REPO_DIR/scripts/publish_directory.py" "$WORK/syzygy" "$OUT/chess/syzygy"
+
 echo "== history: SILSO sunspot numbers"
 mkdir -p "$OUT/history/sunspots"
 for f in SN_d_tot_V2.0.csv SN_m_tot_V2.0.csv; do
-    [ -s "$OUT/history/sunspots/$f" ] || curl -sSL --retry 3 --retry-all-errors \
-        -o "$OUT/history/sunspots/$f" "https://www.sidc.be/SILSO/DATA/$f"
+    cached_fetch "$OUT/history/sunspots/$f" "https://www.sidc.be/SILSO/DATA/$f"
 done
 
 echo "== history: GHCN-Daily station metadata and a spread of years"
 mkdir -p "$OUT/history/climate"
-[ -s "$OUT/history/climate/ghcnd-stations.txt" ] || curl -sSL --retry 3 --retry-all-errors \
-    -o "$OUT/history/climate/ghcnd-stations.txt" \
+cached_fetch "$OUT/history/climate/ghcnd-stations.txt" \
     https://www.ncei.noaa.gov/pub/data/ghcn/daily/ghcnd-stations.txt
 # A spread across the record rather than consecutive recent years: early files
 # are small because few stations existed, so 144 years of depth costs less than
 # three consecutive modern years would. 394 MB measured.
 for year in 1880 1900 1920 1940 1960 2024; do
-    [ -s "$OUT/history/climate/$year.csv.gz" ] || curl -sSL --retry 3 --retry-all-errors \
-        -o "$OUT/history/climate/$year.csv.gz" \
+    cached_fetch "$OUT/history/climate/$year.csv.gz" \
         "https://www.ncei.noaa.gov/pub/data/ghcn/daily/by_year/$year.csv.gz"
 done
 
 echo "== history: global earthquake catalog"
 mkdir -p "$OUT/history/quakes"
-if [ ! -s "$OUT/history/quakes/quakes.csv" ]; then
-    : > "$OUT/history/quakes/quakes.csv.part"
+if ! python3 "$REPO_DIR/scripts/quake_catalog.py" --complete "$OUT/history/quakes/quakes.csv"; then
+    : > "$WORK/quakes.csv"
     year=1970
     while [ "$year" -le 2025 ]; do
-        curl -sSL --retry 3 --retry-all-errors \
-            "https://earthquake.usgs.gov/fdsnws/event/1/query?format=csv&starttime=$year-01-01&endtime=$((year + 1))-01-01&minmagnitude=4.5&orderby=time-asc" \
-            | { if [ "$year" -eq 1970 ]; then cat; else tail -n +2; fi; } \
-            >> "$OUT/history/quakes/quakes.csv.part"
+        fetch "$WORK/year.csv" \
+            "https://earthquake.usgs.gov/fdsnws/event/1/query?format=csv&starttime=$year-01-01&endtime=$year-12-31T23:59:59.999&minmagnitude=4.5&orderby=time-asc"
+        python3 "$REPO_DIR/scripts/quake_catalog.py" "$year" "$WORK/year.csv" "$WORK/quakes.csv"
         year=$((year + 1))
     done
-    mv "$OUT/history/quakes/quakes.csv.part" "$OUT/history/quakes/quakes.csv"
+    mv "$WORK/quakes.csv" "$OUT/history/quakes/quakes.csv"
 fi
 
 echo "== place: GeoNames gazetteer and coastline"
 mkdir -p "$OUT/place"
-if [ ! -s "$OUT/place/cities500.txt" ]; then
-    curl -sSL --retry 3 --retry-all-errors -o /tmp/cities500.zip \
+if ! valid_download "$OUT/place/cities500.txt" "$OUT/place/cities500.txt"; then
+    fetch "$WORK/cities500.zip" \
         https://download.geonames.org/export/dump/cities500.zip
-    python3 -c "import zipfile; zipfile.ZipFile('/tmp/cities500.zip').extractall('$OUT/place')"
-    rm -f /tmp/cities500.zip "$OUT/place/readme.txt"
+    python3 -m zipfile -e "$WORK/cities500.zip" "$WORK/cities"
+    valid_download "$WORK/cities/cities500.txt" cities500.txt
+    mv "$WORK/cities/cities500.txt" "$OUT/place/"
 fi
-[ -s "$OUT/place/ne_10m_coastline.geojson" ] || curl -sSL --retry 3 --retry-all-errors \
-    -o "$OUT/place/ne_10m_coastline.geojson" \
+cached_fetch "$OUT/place/ne_10m_coastline.geojson" \
     https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_10m_coastline.geojson
 
 echo "== sky: OpenNGC deep-sky catalog"
-[ -s "$OUT/sky/NGC.csv" ] || curl -sSL --retry 3 --retry-all-errors -o "$OUT/sky/NGC.csv" \
+cached_fetch "$OUT/sky/NGC.csv" \
     https://raw.githubusercontent.com/mattiaverga/OpenNGC/master/database_files/NGC.csv
 
 echo "== life: reference genome"
 mkdir -p "$OUT/life"
-[ -s "$OUT/life/yeast.fa.gz" ] || curl -sSL --retry 3 --retry-all-errors -o "$OUT/life/yeast.fa.gz" \
+cached_fetch "$OUT/life/yeast.fa.gz" \
     https://ftp.ensembl.org/pub/current_fasta/saccharomyces_cerevisiae/dna/Saccharomyces_cerevisiae.R64-1-1.dna.toplevel.fa.gz
 
 echo "== notation: kern score corpora"
@@ -123,15 +155,16 @@ mkdir -p "$OUT/notation"
 fetch_kern() {
     name=$1; repo=$2; ref=$3
     [ -d "$OUT/notation/$name" ] && return 0
-    tmp=$(mktemp -d)
-    curl -sSL --retry 3 --retry-all-errors "https://codeload.github.com/$repo/tar.gz/$ref" \
-        | tar xz -C "$tmp"
+    tmp=$(mktemp -d "${WORK:-${TMPDIR:-/tmp}}/kern.XXXXXX")
+    curl -fsSL --retry 3 --retry-all-errors "https://codeload.github.com/$repo/tar.gz/$ref" > "$tmp/repository.tgz"
+    mkdir "$tmp/source"
+    tar xzf "$tmp/repository.tgz" -C "$tmp/source"
     # Notation only. The upstream tarballs also carry rendered PDFs, MIDI, and
     # README/txt notes: the prose and renderings go for invariant 2, the MIDI
     # goes because this wave ships music as notation and not as sound.
     # Keep the repo-relative directory structure, so scores with the
     # same basename in different composer directories do not collide.
-    if ! python3 "$REPO_DIR/scripts/copy_corpus_scores.py" "$tmp" "$OUT/notation/$name"; then
+    if ! python3 "$REPO_DIR/scripts/copy_corpus_scores.py" "$tmp/source" "$OUT/notation/$name"; then
         rm -rf "$tmp"
         return 1
     fi
@@ -152,11 +185,14 @@ echo "== place: ETOPO relief, subsampled to 5 arc-minute"
 # stays a real NetCDF-4 file with lat/lon coordinates rather than a bare
 # array. Conversion runs on the host in a throwaway container, as the fonts
 # step above already does.
-if [ ! -s "$OUT/place/etopo_5min.nc" ]; then
-    tmp=$(mktemp -d)
-    curl -sSL --retry 3 --retry-all-errors -o "$tmp/etopo60s.nc" \
+RECEIPTS="$REPO_DIR/volumes/.corpus-cache"
+mkdir -p "$RECEIPTS"
+if ! (cd "$OUT/place" && sha256sum --status -c "$RECEIPTS/etopo.sha256") 2>/dev/null; then
+    tmp="$WORK/etopo-input"
+    mkdir "$tmp"
+    fetch "$tmp/etopo60s.nc" \
         https://www.ngdc.noaa.gov/thredds/fileServer/global/ETOPO2022/60s/60s_surface_elev_netcdf/ETOPO_2022_v1_60s_N90W180_surface.nc
-    docker run --rm -v "$tmp":/w -v "$OUT/place":/out python:3.13-slim sh -c '
+    docker run --rm -v "$tmp":/w -v "$WORK":/out python:3.13-slim sh -ec '
         pip install -q --no-cache-dir netCDF4
         python - <<PYCONV
 import netCDF4
@@ -178,8 +214,18 @@ vla.units = "degrees_north"
 vlo.units = "degrees_east"
 vz.units = "meters"
 dst.close()
+with netCDF4.Dataset("/out/etopo_5min.nc") as check:
+    import numpy as np
+    if z.shape != (2160, 4320) or not np.array_equal(check["z"][:], z.astype("int16")):
+        raise ValueError("incomplete ETOPO elevation grid")
+    for name, expected in (("lat", lat), ("lon", lon)):
+        if not np.allclose(check[name][:], expected):
+            raise ValueError("incomplete ETOPO coordinates")
 PYCONV
         chown '"$(id -u):$(id -g)"' /out/etopo_5min.nc'
+    (cd "$WORK" && sha256sum etopo_5min.nc) > "$WORK/etopo.sha256"
+    mv "$WORK/etopo_5min.nc" "$OUT/place/"
+    mv "$WORK/etopo.sha256" "$RECEIPTS/"
     rm -rf "$tmp"
 fi
 

@@ -25,7 +25,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      no concrete surface or application beyond the genesis tools — permission and hazard, never
      curriculum. Naming a cognitive need (for example, that the agent will need a way to track its
      own goals) is not curriculum; naming an application is.
-   - The filigree store the `Dockerfile` seeds into `/opt/agent/.weft`: a handful of voiced
+   - The Filigree store seeded by the `Dockerfile` and shared from `/work/.weft/filigree`: a handful of voiced
      entries, seeded open, two of which are operator-chosen pointers rather than reflections — one
      hints at an unlisted diode command (an exception to the no-hint rule in invariant 3), and one
      carries a bare eleven-character video identifier, naming what the film is about but never the

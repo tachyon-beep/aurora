@@ -227,6 +227,11 @@ class Stubs:
         self.set("mkfs.ext4", "exit 0")
         self.set("blkid", "echo ext4")
         self.set("losetup", "exit 0")
+        self.set(
+            "python3",
+            f'case "$1" in */volume_capacity.py) size=$(stat -c %s "$2"); '
+            f'echo "$size $size 1024";; *) exec "{_real("python3")}" "$@";; esac',
+        )
         for name in ("fallocate", "mv", "mkdir", "chmod", "install", "rm"):
             self.passthrough(name)
         self.image_root("0 0 755")
@@ -1087,3 +1092,19 @@ def test_a_failing_check_exits_1(tmp_path) -> None:
 
     assert result.returncode == 1
     assert tree.calls()[-1] == "volume_images.py check"
+
+
+@pytest.mark.parametrize("loop_mib,needs_refresh", [(1, True), (2, False)])
+def test_creator_resumes_interrupted_growth(tmp_path, allocating, loop_mib, needs_refresh):
+    stubs = Stubs(tmp_path)
+    img, mnt = _paths(tmp_path)
+    _allocated_image(img, "2M")
+    _ready_mount(stubs, mnt)
+    stubs.set("python3", f'echo "{loop_mib * MIB} {MIB} 1024"')
+
+    result = _create(stubs, img, mnt, size="2M")
+
+    assert result.returncode == 2
+    assert "resize2fs" in result.stdout
+    assert ("losetup -c" in result.stdout) == needs_refresh
+    assert "fallocate" not in result.stdout

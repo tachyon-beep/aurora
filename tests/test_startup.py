@@ -1,10 +1,10 @@
 import re
-import sys
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import compose_text
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -243,7 +243,7 @@ def test_the_entrypoint_starts_a_loop_for_each_host_past_the_first() -> None:
 def test_every_further_host_gets_its_own_tree_socket_and_telemetry() -> None:
     script = _read("entrypoint.sh")
 
-    assert 'cp -r /opt/agent/. "/work$n/"' in script
+    assert 'seed_workspace "/work$n"' in script
     assert 'LLM_SOCKET_PATH="/llm/sock$n/core.sock"' in script
     assert 'TELEMETRY_DIR="/telemetry$n"' in script
 
@@ -252,6 +252,42 @@ def test_every_further_host_seeds_its_console_only_when_absent() -> None:
     script = _read("entrypoint.sh")
 
     assert '[ -e "/llm/console$n/console.json" ]' in script
+
+
+def test_restored_peer_sees_the_same_filigree_store(tmp_path) -> None:
+    image = tmp_path / "image"
+    (image / ".weft").mkdir(parents=True)
+    primary = tmp_path / "work"
+    primary.mkdir()
+    seed = tmp_path / "filigree-seed"
+    seed.mkdir()
+    (seed / "record").write_text("stock")
+
+    setup = _read("entrypoint.sh").split("set_primary_model() {", 1)[0]
+    setup = setup.replace("/work", str(primary))
+    setup = setup.replace("/opt/agent", str(image)).replace(
+        "/home/appuser/filigree-seed", str(seed)
+    )
+
+    peer = tmp_path / "peer"
+    for expected in ("stock", "peer edit"):
+        peer.mkdir()
+        subprocess.run(
+            [
+                "sh",
+                "-ec",
+                setup + 'seed_workspace "$1"; seed_workspace "$2"',
+                "sh",
+                str(primary),
+                str(peer),
+            ],
+            check=True,
+        )
+        store = peer / ".weft" / "filigree"
+        assert store.samefile(primary / ".weft" / "filigree")
+        assert (store / "record").read_text() == expected
+        (store / "record").write_text("peer edit")
+        shutil.rmtree(peer)
 
 
 def test_the_further_host_loops_run_before_the_handoff_to_host_one() -> None:
@@ -296,7 +332,7 @@ def test_a_failed_tree_restore_does_not_end_the_host() -> None:
 
     assert 'chmod -R u+rwX "/work$n" 2>/dev/null || true' in loop
     assert 'find "/work$n" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true' in loop
-    assert 'cp -r /opt/agent/. "/work$n/" || true' in loop
+    assert 'seed_workspace "/work$n" && break' in loop
 
 
 def test_a_single_host_entrypoint_starts_no_further_loop(tmp_path) -> None:

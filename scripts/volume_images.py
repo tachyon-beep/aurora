@@ -22,6 +22,7 @@ import math
 import os
 import re
 import stat
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,6 +31,7 @@ from typing import Callable, NamedTuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from build_console_seed import env_value, source_path  # noqa: E402
+from volume_capacity import capacity
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -414,6 +416,7 @@ class Probes:
     lstat: Callable[[Path], os.stat_result | None] = _lstat
     statvfs: Callable[[Path], os.statvfs_result] = os.statvfs
     mountinfo: Callable[[], str] = _mountinfo
+    capacity: Callable[[Path, Path], tuple[int, int, int]] = capacity
     backing_file: Callable[[str], str | None] = _backing_file
 
 
@@ -608,6 +611,25 @@ def check_image(
             if backing == _canonical(image.img)
             else Verdict(False, f"{device} is backed by {backing}, not {image.img}")
         )
+
+    if (
+        img
+        and stat.S_ISREG(img.st_mode)
+        and fstype == "ext4"
+        and loop
+        and backing == _canonical(image.img)
+    ):
+        try:
+            device_bytes, filesystem_bytes, block = probes.capacity(image.img, image.mnt)
+            target = max(img.st_size, image.size_bytes)
+            if img.st_size < image.size_bytes:
+                verdicts.append(Verdict(False, "image is smaller than its configured size"))
+            if device_bytes < target:
+                verdicts.append(Verdict(False, "loop device has not reached the image size"))
+            if filesystem_bytes < target // block * block:
+                verdicts.append(Verdict(False, "ext4 filesystem has not reached the image size"))
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            verdicts.append(Verdict(False, f"cannot inspect volume capacity: {error}"))
 
     repo = probes.lstat(repo_root)
     if repo is None:

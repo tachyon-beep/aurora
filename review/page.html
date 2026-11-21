@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/ui.css" />
+    <script defer src="/ui.js"></script>
+    <title>Aurora · Experiment console</title>
+  </head>
+  <body>
+    <a class="skip" href="#content">Skip to content</a>
+    <header class="mast">
+      <a href="#fleet" class="brand" aria-label="Aurora experiment overview"
+        ><span class="brandmark" aria-hidden="true">A</span>Aurora</a
+      >
+      <span class="mast-title">Experiment console</span>
+      <span id="status" role="status">Connecting</span>
+    </header>
+    <div class="layout">
+      <aside aria-label="Console navigation">
+        <div class="rail">
+          <h2 class="rail-heading">Experiment</h2>
+          <nav aria-label="Experiment">
+            <a id="fleet-link" href="#fleet">Fleet overview</a
+            ><a id="review-link" href="#review">Astra review</a>
+          </nav>
+          <label class="mobile-picker" for="scope"
+            >Browse
+            <select id="scope">
+              <option value="fleet">Fleet overview</option>
+              <option value="review">Astra review</option>
+            </select>
+          </label>
+          <div class="agent-nav">
+            <h2>Agents</h2>
+            <nav id="agents" aria-label="Agents"></nav>
+          </div>
+        </div>
+      </aside>
+      <main id="content" tabindex="-1">
+        <div class="intro">
+          <p id="eyebrow">Experiment</p>
+          <h1 id="heading">Fleet overview</h1>
+          <p id="subtitle"></p>
+        </div>
+        <nav id="sections" aria-label="Agent sections" hidden></nav>
+        <div id="notice" role="status"></div>
+        <div id="view" aria-busy="true"></div>
+      </main>
+    </div>
+    <noscript>Enable JavaScript to navigate the experiment records.</noscript>
+  </body>
+</html>

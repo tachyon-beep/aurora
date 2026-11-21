@@ -42,6 +42,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from build_compose import primary_model
 from build_console_seed import env_value, source_path  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -94,11 +95,7 @@ def configured_model(n):
     accurate but reads as the host's own model, so the pump's configured model
     is read here from the same place the recorder gets it.
     """
-    if n > 1:
-        own = _env(f"HOST{n}_LLM_MODEL")
-        if own:
-            return own
-    return _env("LLM_MODEL") or None
+    return primary_model(n, _env)
 
 
 def _get_json(url, timeout=FETCH_TIMEOUT):

@@ -59,6 +59,8 @@ def _summarize_turn(entry, index):
     if choices:
         message = choices[0].get("message", {}) or {}
         reasoning = message.get("reasoning_content") or message.get("reasoning")
+        if summary := message.get("reasoning_summary"):
+            reasoning = f"Reasoning summary\n\n{summary}"
         content = message.get("content")
         for tc in message.get("tool_calls", []) or []:
             fn = tc.get("function", {}) or {}
@@ -93,24 +95,81 @@ def _unavailable_turn(index, message):
     }
 
 
-def load_turn_page(transcript_path, since):
-    """A bounded page, physical line count and next undisplayed physical index.
+class _TranscriptIndex:
+    """Index every 64th line offset and count only newly appended bytes."""
 
-    Oversized records produce visible diagnostics. The full record remains in
-    the transcript; neither physical reads nor page retention depend on its size.
-    """
-    if not os.path.exists(transcript_path):
-        return [], 0, 0
+    stride = 64
+
+    def __init__(self):
+        self.version = None
+        self.retry_index = None
+        self.identity = None
+        self.generation = ""
+        self.prefix = b""
+        self.scanned = 0
+        self.complete = 0
+        self.line_end = 0
+        self.offsets = [0]
+
+    def refresh(self, handle):
+        stat = os.fstat(handle.fileno())
+        identity = (stat.st_dev, stat.st_ino)
+        version = (identity, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        if self.version == version:
+            return self.total
+        prefix = handle.read(min(stat.st_size, 256))
+        if (
+            identity != self.identity
+            or stat.st_size < self.scanned
+            or not prefix.startswith(self.prefix)
+        ):
+            self.__init__()
+            self.identity = identity
+            self.generation = os.urandom(12).hex()
+        self.version = version
+        self.retry_index = None
+        self.prefix = prefix
+        handle.seek(self.scanned)
+        while self.scanned < stat.st_size:
+            chunk = handle.read(min(1_048_576, stat.st_size - self.scanned))
+            if not chunk:
+                break
+            for newline in re.finditer(b"\n", chunk):
+                self.complete += 1
+                self.line_end = self.scanned + newline.end()
+                if self.complete % self.stride == 0:
+                    self.offsets.append(self.line_end)
+            self.scanned += len(chunk)
+        return self.total
+
+    @property
+    def total(self):
+        if self.retry_index is not None:
+            return self.retry_index
+        return self.complete + int(self.scanned > self.line_end)
+
+
+_index = _TranscriptIndex()
+_index_lock = threading.Lock()
+
+
+def _cursor_page(transcript_path, since, generation=None):
     turns = []
-    total = 0
     unparsed = None
     next_index = None
     retained = 0
     try:
-        with open(transcript_path, "rb") as f:
-            while raw := f.readline(LINE_MAX_BYTES + 1):
-                index = total
-                total = index + 1
+        with _index_lock, open(transcript_path, "rb") as f:
+            total = _index.refresh(f)
+            current_generation = _index.generation
+            if generation and generation != current_generation:
+                since = 0
+            if since >= total:
+                return [], total, total, current_generation
+            block = since // _index.stride
+            f.seek(_index.offsets[block])
+            for index in range(block * _index.stride, total):
+                raw = f.readline(LINE_MAX_BYTES + 1)
                 oversized = len(raw) > LINE_MAX_BYTES
                 complete = raw.endswith(b"\n")
                 if oversized and not complete:
@@ -118,11 +177,11 @@ def load_turn_page(transcript_path, since):
                         if tail.endswith(b"\n"):
                             complete = True
                             break
-                if index < since or next_index is not None:
+                if index < since:
                     continue
                 if len(turns) >= PAGE_MAX_TURNS:
                     next_index = index
-                    continue
+                    break
                 if oversized:
                     if not complete:
                         unparsed = index
@@ -154,14 +213,25 @@ def load_turn_page(transcript_path, since):
                     size = len(json.dumps(turn).encode("utf-8"))
                 if turns and retained + size > PAGE_MAX_BYTES:
                     next_index = index
-                    continue
+                    break
                 retained += size
                 turns.append(turn)
+            if unparsed is not None and unparsed == total - 1:
+                _index.retry_index = unparsed
+                total = unparsed
     except OSError:
-        return [], 0, 0
-    if unparsed is not None and unparsed == total - 1:
-        total = unparsed
-    return turns, total, min(next_index, total) if next_index is not None else total
+        return [], 0, 0, ""
+    return (
+        turns,
+        total,
+        min(next_index, total) if next_index is not None else total,
+        current_generation,
+    )
+
+
+def load_turn_page(transcript_path, since):
+    """Return a bounded page, physical line count and next undisplayed index."""
+    return _cursor_page(transcript_path, max(0, since))[:3]
 
 
 def load_turns(transcript_path, since):
@@ -508,6 +578,7 @@ PAGE_HTML = r"""<!doctype html>
 <div id="live" class="sr-only" aria-live="polite"></div>
 <script>
 let have = 0;
+let generation = '';
 let following = true;
 let polling = false;
 let newWhilePaused = 0;
@@ -702,7 +773,7 @@ function setStatus(){
 }
 
 async function fetchTurns(since){
-  const res = await fetch('/api/turns?since='+since);
+  const res = await fetch('/api/turns?since='+since+'&generation='+encodeURIComponent(generation));
   if (!res.ok) return null;
   return await res.json();
 }
@@ -713,11 +784,14 @@ async function poll(){
   try {
     let data = await fetchTurns(have);
     if (!data) return;
-    if (typeof data.total === 'number' && data.total < have){
+    if (generation && generation !== data.generation){
+      resetFeed();
+    } else if (typeof data.total === 'number' && data.total < have){
       resetFeed();
       data = await fetchTurns(0);
       if (!data) return;
     }
+    generation = data.generation;
     if (typeof data.total === 'number'){
       emptyEl.style.display = data.total > 0 ? 'none' : '';
       countEl.textContent = turnCountText(data.total);
@@ -816,10 +890,14 @@ class ViewerHandler(http.server.BaseHTTPRequestHandler):
                 except ValueError:
                     since = 0
             transcript_path = os.path.join(TRANSCRIPT_DIR, TRANSCRIPT_NAME)
-            turns, total, next_index = load_turn_page(transcript_path, max(0, since))
+            turns, total, next_index, generation = _cursor_page(
+                transcript_path, max(0, since), query.get("generation", [None])[0]
+            )
             self._send(
                 200,
-                json.dumps({"turns": turns, "total": total, "next": next_index}),
+                json.dumps(
+                    {"turns": turns, "total": total, "next": next_index, "generation": generation}
+                ),
                 "application/json",
             )
             return

@@ -1,0 +1,160 @@
+import json
+import os
+
+from aurora_history.fixtures import build_fixture
+from aurora_history.sources import LIVE_NAME
+from review.records import Records
+
+
+def read(result):
+    assert result.status == 200, result.body
+    return json.loads(result.body)
+
+
+def test_history_covers_archives_live_summaries_and_agent_boundaries(tmp_path):
+    snapshot = tmp_path / "snapshot"
+    fixture = build_fixture(snapshot / "agent-1")
+    build_fixture(snapshot / "agent-2")
+    new = {
+        "timestamp": "2026-11-20T00:00:00Z",
+        "stream": "advisor",
+        "request": {"messages": [], "model": "example"},
+        "response": {
+            "choices": [
+                {
+                    "message": {
+                        "content": "Found a shared note.",
+                        "reasoning_content": "private reasoning",
+                        "reasoning_summary": "Looking for a peer's magnetometer.",
+                    }
+                }
+            ]
+        },
+    }
+    line = json.dumps(new).encode()
+    with (fixture.transcripts / LIVE_NAME).open("ab") as f:
+        f.write(line + b"\n")
+    records = Records(snapshot, tmp_path / "indexes", 2)
+    assert records.get(1, "activity", {}).status == 503
+    records.prepare()
+    assert records.get(11, "activity", {}).status == 404
+    lives = read(records.get(1, "lives", {}))["lives"]
+    assert len(lives) > 1
+    first = read(records.get(1, "turns", {"life": lives[0]["identity"]}))["rows"][0]
+    assert json.loads(records.get(1, "raw", {"key": first["key"]}).body)["timestamp"]
+
+    page = read(
+        records.get(1, "activity", {"stream": "advisor", "q": "magnetometer", "limit": "2"})
+    )
+    assert len(page["entries"]) == 1 and "advisor" in page["streams"]
+    entry = page["entries"][0]
+    assert entry["reasoning_summary"] == "Looking for a peer's magnetometer."
+    assert "private reasoning" not in str(page)
+    key = entry["key"]
+    assert (
+        read(records.get(1, "entry", {"key": key}))["reasoning_summary"]
+        == entry["reasoning_summary"]
+    )
+    assert records.get(1, "raw", {"key": key}).body == line
+    assert records.get(2, "raw", {"key": key}).status == 404
+    assert not read(records.get(1, "activity", {"before": str(entry["seq"]), "q": "magnetometer"}))[
+        "entries"
+    ]
+    assert not read(records.get(1, "activity", {"q": '"OR" %% *'}))["entries"]
+    assert records.get(1, "activity", {"q": "x" * 201}).status == 400
+    assert records.get(1, "turns", {}).status == 400
+    records.prepare()
+    assert read(records.get(1, "activity", {"q": "magnetometer"}))["entries"] == [entry]
+
+
+def test_files_previews_diff_attachments_and_root_boundaries(tmp_path):
+    snapshot = tmp_path / "snapshot"
+    work = snapshot / "agent-1/telemetry/work"
+    work.mkdir(parents=True)
+    (work / "agent_stock.py").write_text("original\n")
+    (work / "agent.py").write_text("revised\n")
+    (work / "data.txt").write_text("A" * 270_000 + "last line")
+    (work / "evil.html").write_text("<script>throw Error()</script>")
+    (work / "image.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+    outside = tmp_path / "secret"
+    outside.write_text("outside")
+    (work / "link").symlink_to(outside)
+    (work / "outdir").symlink_to(tmp_path)
+    (snapshot / "agent-1/stage_state").symlink_to(tmp_path)
+    os.mkfifo(work / "pipe")
+    records = Records(snapshot, tmp_path / "indexes", 2)
+    assert read(records.get(1, "roots", {}))["roots"] == ["telemetry", "work"]
+    assert read(records.get(2, "roots", {}))["roots"] == []
+    assert "+revised" in read(records.get(1, "diff", {}))["diff"]
+    assert read(records.get(1, "file", {"root": "work", "path": "data.txt", "tail": "1"}))[
+        "content"
+    ].endswith("last line")
+    for path in ("link", "outdir/secret", "../secret", "pipe", "/etc/passwd", "a\0b"):
+        assert records.get(1, "file", {"root": "work", "path": path}).status == 404
+    assert records.get(1, "browse", {"root": "work", "path": "outdir"}).status == 404
+    assert records.get(1, "media", {"root": "work", "path": "evil.html"}).status == 404
+    media = records.get(1, "media", {"root": "work", "path": "image.jpg"})
+    assert media.mime == "image/jpeg" and media.length == 4
+    with media.body as body:
+        assert len(body.read()) == media.length
+    download = records.get(1, "download", {"root": "work", "path": "evil.html"})
+    assert download.headers["Content-Disposition"].startswith("attachment;")
+    download.body.close()
+
+
+def test_shared_blog_and_local_sensor_frame_without_cross_host_paths(tmp_path):
+    snapshot = tmp_path / "snapshot"
+    blog = snapshot / "shared/diode/blog"
+    blog.mkdir(parents=True)
+    (blog / "20260101_000101_note.md").write_text("# Field note\nAgent 3 was here.")
+    sensor = snapshot / "shared/sense/2"
+    sensor.mkdir(parents=True)
+    (sensor / "004.jpg").write_bytes(b"\xff\xd8\xff\xd9")
+    (snapshot / "fleet.json").write_text(
+        json.dumps({"captured_at": 1000, "agents": [{"agent": 2, "blog_enabled": False}]})
+    )
+    records = Records(snapshot, tmp_path / "indexes", 10)
+    assert records.get(2, "blog", {}).status == 404
+    for n in (1, 10):
+        blog_view = read(records.get(n, "blog", {}))
+        assert blog_view["posts"][0]["path"] == "blog/20260101_000101_note.md"
+        assert blog_view["posts"][0]["title"] == "Field note"
+        assert "html" not in blog_view["posts"][0]
+        feed_report = read(records.get(n, "sense", {}))
+        assert feed_report["now"] == 1000
+        sense = feed_report["feeds"][0]
+        assert sense["url"] == f"/api/agent/{n}/media?root=sense&path=2%2F004.jpg"
+        assert records.get(n, "blog", {"page": "24"}).status == 404
+
+
+def test_infrastructure_search_uses_tool_arguments_and_scopes_to_agent(tmp_path):
+    snapshot = tmp_path / "snapshot"
+    for n in [1, 2]:
+        fixture = build_fixture(snapshot / f"agent-{n}")
+        message = {
+            "content": "Checking /diode",
+            "tool_calls": [
+                {
+                    "id": "test",
+                    "type": "function",
+                    "function": {
+                        "name": "read_text",
+                        "arguments": json.dumps(
+                            {"path": "/diode/output" if n == 1 else "/tmp/demo"}
+                        ),
+                    },
+                }
+            ],
+        }
+        line = {
+            "timestamp": "2026-11-20T00:00:00Z",
+            "request": {"model": "abc", "messages": []},
+            "response": {"choices": [{"message": message}]},
+        }
+        with (fixture.transcripts / LIVE_NAME).open("a") as f:
+            f.write(json.dumps(line) + "\n")
+    rec = Records(snapshot, tmp_path / "index", 2)
+    rec.prepare()
+    for n in [1, 2]:
+        results = read(rec.get(n, "activity", {"infrastructure": "1", "limit": "100"}))
+        assert any(r.get("output") == "Checking /diode" for r in results["entries"]) == (n == 1)

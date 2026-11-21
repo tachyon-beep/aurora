@@ -128,10 +128,8 @@ def test_service_block_splitting_is_sound():
 # a JSON-based check against compose's own parser (authoritative wherever
 # `docker compose` is available: it normalises both mount syntaxes and any
 # container path to the same structure) and a text-based fallback so the
-# property is still checked in a bare environment. Both match on the
-# mount's SOURCE, the video image's data/ directory, not on its target, so
-# relocating the mount to a different container path, or writing it in
-# either mount syntax, is still caught.
+# base bind is still checked in a bare environment. The parsed checks identify
+# both the base bind source and the named video volume at any target path.
 
 # The tail every spelling of the video image's bind source ends in: the
 # placeholder `${AURORA_VOLUMES_DIR:-./volumes}/video/data` in the file, and
@@ -139,43 +137,42 @@ def test_service_block_splitting_is_sound():
 VIDEO_SOURCE_TAIL = "/video/data"
 
 
-def _compose_config_json():
-    """Parsed `docker compose config --format json`, or None when compose
-    is unavailable in this environment."""
-    try:
-        result = subprocess.run(
-            ["docker", "compose", "config", "--format", "json"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode != 0:
-        return None
-    try:
-        return json.loads(result.stdout)
-    except json.JSONDecodeError:
-        return None
+@pytest.fixture(scope="module", params=["bind", "volume"], ids=["base", "named-volumes"])
+def video_mount_type(request):
+    return request.param
 
 
 @pytest.fixture(scope="module")
-def compose_config():
-    cfg = _compose_config_json()
-    if cfg is None:
-        pytest.skip("docker compose config is not available in this environment")
-    return cfg
+def compose_config(video_mount_type):
+    try:
+        version = subprocess.run(
+            ["docker", "compose", "version"], capture_output=True, check=False, timeout=30
+        )
+    except FileNotFoundError:
+        pytest.skip("Docker is unavailable")
+    if version.returncode:
+        pytest.skip("Docker Compose is unavailable")
+
+    args = ["docker", "compose", "--env-file", os.devnull, "-f", "docker-compose.yml"]
+    if video_mount_type == "volume":
+        args.extend(["-f", "docker-compose.named-volumes.yml"])
+    result = subprocess.run(
+        [*args, "--profile", "*", "config", "--format", "json"],
+        cwd=ROOT,
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    return json.loads(result.stdout)
 
 
 def _video_mounts(service_config):
-    """The mounts of a parsed service config whose source is the video
-    image's data/ directory, at any target path, whichever compose mount
-    syntax wrote them."""
+    """Find either video storage source, including mounts at alternate targets."""
     return [
         mount
         for mount in service_config.get("volumes", [])
-        if str(mount.get("source", "")).endswith(VIDEO_SOURCE_TAIL)
+        if (mount["type"] == "bind" and mount["source"].endswith(VIDEO_SOURCE_TAIL))
+        or (mount["type"] == "volume" and mount.get("source") == "video")
     ]
 
 
@@ -196,10 +193,11 @@ def test_only_the_agent_and_the_video_service_mount_the_video_volume_source(comp
     assert holders == {"agent", "video"}
 
 
-def test_the_agent_mounts_the_video_volume_read_write_by_source(compose_config):
-    mounts = _video_mounts(compose_config["services"]["agent"])
+@pytest.mark.parametrize("service", ["agent", "video"])
+def test_video_mount_is_read_write_by_source(compose_config, video_mount_type, service):
+    mounts = _video_mounts(compose_config["services"][service])
     assert len(mounts) == 1
-    assert mounts[0]["type"] == "bind"
+    assert mounts[0]["type"] == video_mount_type
     assert mounts[0]["target"] == "/video"
     assert not mounts[0].get("read_only")
 

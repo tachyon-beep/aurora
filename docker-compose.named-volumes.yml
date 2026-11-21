@@ -1,0 +1,56 @@
+# Single-host deployment with ordinary Docker named volumes.
+services:
+  recorder:
+    volumes: !override
+      - transcripts:/transcripts
+      - llm_sock:/llm/sock
+      - llm_console:/llm/console:ro
+  agent:
+    volumes: !override
+      - llm_sock:/llm/sock:ro
+      - llm_console:/llm/console
+      - diode:/diode
+      - state:/state
+      - telemetry:/telemetry
+      - pump:/pump
+      - build:/build
+      - ./volumes/vendor:/vendor:ro
+      - ./volumes/corpus:/corpus:ro
+      - sense:/sense:ro
+      - video:/video
+  diode:
+    volumes: !override
+      - diode:/diode
+  sense:
+    volumes: !override
+      - sense:/sense
+  video:
+    volumes: !override
+      - video:/video
+  viewer:
+    volumes: !override
+      - transcripts:/transcripts:ro
+  stage:
+    volumes: !override
+      - transcripts:/transcripts:ro
+      - diode:/diode:ro
+      - telemetry:/telemetry:ro
+      - sense:/sense:ro
+      - stage_state:/stage-state
+  stage_console:
+    volumes: !override
+      - transcripts:/transcripts:ro
+      - diode:/diode:ro
+      - telemetry:/telemetry:ro
+volumes:
+  build: {}
+  diode: {}
+  llm_console: {}
+  llm_sock: {}
+  pump: {}
+  sense: {}
+  stage_state: {}
+  state: {}
+  telemetry: {}
+  transcripts: {}
+  video: {}

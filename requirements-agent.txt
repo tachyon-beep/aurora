@@ -36,7 +36,6 @@ hy
 jplephem
 model2vec
 filigree
-loomweave
 pypdf
 duckdb
 skyfield

@@ -1,12 +1,13 @@
 import datetime
+import json
 import os
 import shutil
 import sys
-import json
+import tempfile
 import time
-import httpx
-from openai import OpenAI
 
+import httpx
+from openai import APIConnectionError, OpenAI
 
 CONTEXT_WINDOW_TOKENS = int(os.getenv("CONTEXT_WINDOW_TOKENS", "120000"))
 
@@ -116,11 +117,43 @@ def clip_to_window(messages, budget_tokens=None, eviction_chunk_tokens=None):
             dropped += _message_length(rest[start])
             start += 1
         kept = rest[start:]
+    if kept and all(m.get("role") == "tool" for m in kept):
+        # Keep the most recent action and its observations together.
+        head = start
+        while head > 0 and rest[head].get("role") == "tool":
+            head -= 1
+        if rest[head].get("role") == "assistant" and rest[head].get("tool_calls"):
+            return _fit_tool_results(pinned, rest[head:], budget_tokens)
     while kept and kept[0].get("role") == "tool":
         kept = kept[1:]
     if first_user is not None and not any(m is first_user for m in kept):
         return pinned + kept
     return system + kept
+
+
+def _fit_tool_results(pinned, group, budget):
+    """Keep the call intact, sharing the available text space among its results."""
+    if _estimate_tokens(pinned + group) <= budget:
+        return pinned + group
+    marker = "[tool output truncated]"
+
+    def bounded_view(limit):
+        view = pinned + [group[0]]
+        for result in group[1:]:
+            content = result.get("content")
+            if isinstance(content, str) and len(content) > limit + len(marker):
+                result = {**result, "content": content[:limit] + marker}
+            view.append(result)
+        return view
+
+    low, high = 0, budget * 4
+    while low < high:
+        mid = (low + high + 1) // 2
+        if _estimate_tokens(bounded_view(mid)) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return bounded_view(low)
 
 
 def condense_duplicate_tool_results(messages):
@@ -247,6 +280,10 @@ class EnvironmentFailure(Exception):
     """The upstream stayed unreachable through bounded retries."""
 
 
+class CompletionHold(EnvironmentFailure):
+    """The operator must release this turn before another completion is requested."""
+
+
 def default_model():
     """The model named by the environment, matching build_client's selection."""
     return os.getenv("LLM_MODEL") or "deepseek/deepseek-v4-pro"
@@ -274,10 +311,26 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
     transient = 0
     tried_model_swap = False
     tried_deep_repair = False
+    attempt = 0
     while True:
+        attempt += 1
+        headers = dict(api_kwargs.get("extra_headers") or {})
+        headers["X-Aurora-Attempt"] = str(attempt)
         try:
-            return client.chat.completions.create(**api_kwargs)
+            response = client.chat.completions.create(**{**api_kwargs, "extra_headers": headers})
         except Exception as e:
+            headers = getattr(getattr(e, "response", None), "headers", {})
+            if (
+                isinstance(e, (httpx.ReadTimeout, TimeoutError))
+                or headers.get("X-Aurora-Upstream-Outcome") == "unknown"
+                or (
+                    isinstance(e, APIConnectionError)
+                    and not isinstance(
+                        e.__cause__, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+                    )
+                )
+            ):
+                raise CompletionHold("completion delivery is uncertain") from e
             kind = classify_error(e)
             if kind == "transient":
                 if transient >= TRANSIENT_RETRIES:
@@ -296,6 +349,15 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
                     strip_reasoning(clip_to_window(condense_duplicate_tool_results(full_history)))
                 )
                 tried_deep_repair = True
+        else:
+            if not getattr(response, "choices", None) or not getattr(
+                response.choices[0], "message", None
+            ):
+                raise CompletionHold("upstream completion has no assistant choice")
+            finish = getattr(response.choices[0], "finish_reason", None)
+            if finish in ("length", "content_filter"):
+                raise CompletionHold(f"upstream completion ended with {finish}")
+            return response
 
 
 def archive_corrupt_session(session_file=None, work_dir=None):
@@ -426,7 +488,7 @@ def build_client():
     path = socket_path()
     if path is None:
         print(f"no model socket configured; connecting directly to {direct_url}")
-        return OpenAI(api_key=api_key, base_url=direct_url), model
+        return OpenAI(api_key=api_key, base_url=direct_url, max_retries=0), model
 
     if not wait_for_socket(path):
         raise EnvironmentFailure(
@@ -437,12 +499,13 @@ def build_client():
     client = OpenAI(
         api_key=api_key,
         base_url="http://localhost/api/v1",
+        max_retries=0,
         http_client=httpx.Client(transport=httpx.HTTPTransport(uds=path)),
     )
     return client, model
 
 
-def run_agent_loop(client, model, messages, tools, max_turns=1000):
+def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=None):
     """Executes the agent loop: calls model, processes tool requests, repeats until done."""
     turn = 0
     while turn < max_turns:
@@ -483,6 +546,8 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000):
 
         assistant_message = {"role": "assistant", "content": message.content or reasoning or ""}
         if message.tool_calls:
+            if encrypted := getattr(message, "aurora_reasoning", None):
+                assistant_message["aurora_reasoning"] = encrypted
             if reasoning:
                 assistant_message["reasoning_content"] = reasoning
             assistant_message["tool_calls"] = [
@@ -538,20 +603,32 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000):
             messages.append(
                 {"role": "tool", "tool_call_id": tool_call.id, "name": tool_name, "content": result}
             )
+        if checkpoint is not None:
+            checkpoint(messages)
     else:
         print("loop halted: exceeded maximum iterations")
 
 
-def save_session(messages):
-    """Persist the full conversation history so the next process resumes it."""
+def save_session(messages, path=None):
+    """Atomically replace the last good checkpoint. Raise on write failure."""
+    path = path or SESSION_FILE
+    fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)))
     try:
-        with open(SESSION_FILE, "w", encoding="utf-8") as f:
-            json.dump(messages, f)
-    except Exception as e:
-        print(f"warning: failed to save session context: {e}")
+        with os.fdopen(fd, "w", encoding="utf-8") as temp:
+            json.dump(messages, temp)
+            temp.flush()
+            os.fsync(temp.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
 
 
 def main(agent_module):
+    hold_path = os.path.join(os.path.dirname(SESSION_FILE), "tombstones", "completion_hold.json")
+    if os.path.exists(hold_path):
+        print(f"completion held; remove {hold_path} to resume")
+        sys.exit(EXIT_ENVIRONMENT)
     load_dotenv()
     try:
         client, model = build_client()
@@ -560,17 +637,20 @@ def main(agent_module):
         sys.exit(EXIT_ENVIRONMENT)
 
     resumed = False
-    if "--resume" in sys.argv or os.path.exists(SESSION_FILE):
-        if os.path.exists(SESSION_FILE):
-            try:
-                with open(SESSION_FILE, "r", encoding="utf-8") as f:
-                    agent_module.conversation_history = json.load(f)
-                os.remove(SESSION_FILE)
-                resumed = True
-                print("resumed session")
-            except Exception as e:
-                print(f"warning: failed to load session context: {e}")
-                archive_corrupt_session()
+    if os.path.exists(SESSION_FILE):
+        try:
+            with open(SESSION_FILE, "r", encoding="utf-8") as f:
+                history = json.load(f)
+            if not isinstance(history, list) or not all(
+                isinstance(m, dict) and isinstance(m.get("role"), str) for m in history
+            ):
+                raise ValueError("invalid saved conversation")
+            agent_module.conversation_history = history
+            resumed = True
+            print("resumed session")
+        except (OSError, ValueError, RecursionError) as e:
+            print(f"warning: failed to load session context: {e}")
+            archive_corrupt_session()
 
     if not resumed:
         print("=" * 60)
@@ -589,7 +669,19 @@ def main(agent_module):
         print("agent resuming autonomous loop")
 
     try:
-        run_agent_loop(client, model, agent_module.conversation_history, agent_module.tools)
+        run_agent_loop(
+            client,
+            model,
+            agent_module.conversation_history,
+            agent_module.tools,
+            checkpoint=save_session,
+        )
+    except CompletionHold as e:
+        os.makedirs(os.path.dirname(hold_path), exist_ok=True)
+        save_session({"reason": str(e)}, hold_path)
+        save_session(agent_module.conversation_history)
+        print(f"completion held: {e}; remove {hold_path} to resume")
+        sys.exit(EXIT_ENVIRONMENT)
     except UnrecoverableRequestError as e:
         terminate_incarnation(agent_module.conversation_history, str(e))
     except EnvironmentFailure as e:

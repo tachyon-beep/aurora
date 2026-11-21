@@ -7,15 +7,13 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY vendor/ /tmp/vendor/
-COPY requirements-agent.lock requirements-agent-local.lock requirements-local-wheels.lock requirements-build.lock /tmp/
+COPY requirements-agent.lock requirements-local-wheels.lock requirements-build.lock /tmp/
 COPY scripts/install_local_wheels.py /tmp/install_local_wheels.py
-RUN lock=/tmp/requirements-agent.lock; \
-    if [ -f /tmp/vendor/wheels/loomweave-1.5.0-py3-none-linux_x86_64.whl ]; then lock=/tmp/requirements-agent-local.lock; fi \
-    && python /tmp/install_local_wheels.py /tmp/vendor/wheels /tmp/requirements-local-wheels.lock \
+RUN python /tmp/install_local_wheels.py /tmp/vendor/wheels /tmp/requirements-local-wheels.lock \
     && pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/requirements-build.lock \
-    && pip install --no-cache-dir --no-build-isolation --require-hashes -r "$lock" \
+    && pip install --no-cache-dir --no-build-isolation --require-hashes -r /tmp/requirements-agent.lock \
     && pip check \
-    && rm -rf /tmp/vendor /tmp/requirements-agent.lock /tmp/requirements-agent-local.lock /tmp/requirements-local-wheels.lock /tmp/requirements-build.lock /tmp/install_local_wheels.py
+    && rm -rf /tmp/vendor /tmp/requirements-agent.lock /tmp/requirements-local-wheels.lock /tmp/requirements-build.lock /tmp/install_local_wheels.py
 
 # Cargo resolves against the local registry mounted read-only at /vendor;
 # caches and build artifacts land on the disk-backed /build volume because
@@ -49,7 +47,7 @@ COPY --chown=appuser:appuser pump.py /usr/local/bin/pump.py
 # The recorder's sources. They ship in this image because the recorder reuses
 # it; they live outside /opt/agent so they are not copied into /work. Both land
 # in one directory because proxy.py imports recorder_streams from its own.
-COPY --chown=appuser:appuser proxy.py recorder_streams.py /usr/local/lib/aurora/
+COPY --chown=appuser:appuser proxy.py recorder_streams.py recorder_responses.py /usr/local/lib/aurora/
 COPY --chown=appuser:appuser garden_export/ /garden/
 
 # Pre-create the mountpoints that volumes bind onto, owned by uid 65532. The
@@ -63,7 +61,7 @@ COPY --chown=appuser:appuser garden_export/ /garden/
 # already do.
 ARG AURORA_HOSTS=1
 RUN mkdir -p /diode /transcripts /state /telemetry /llm/sock /llm/console /build /vendor /corpus /sense /pump /video \
-    && chown appuser:appuser /diode /transcripts /state /telemetry /llm /llm/sock /llm/console /build /pump /video \
+    && chown appuser:appuser /diode /transcripts /state /telemetry /llm /llm/sock /llm/console /build /pump /video /sense \
     && n=2 \
     && while [ "$n" -le "$AURORA_HOSTS" ]; do \
          mkdir -p "/llm/sock$n" "/llm/console$n" "/telemetry$n" || exit 1; \
@@ -73,15 +71,15 @@ RUN mkdir -p /diode /transcripts /state /telemetry /llm/sock /llm/console /build
 
 USER appuser
 WORKDIR /opt/agent
+ARG AURORA_EXPERIMENT_CONTEXT
+RUN if [ -n "$AURORA_EXPERIMENT_CONTEXT" ]; then printf '\n%s\n' "$AURORA_EXPERIMENT_CONTEXT" >> system_prompt.txt; fi
 RUN filigree init --prefix aurora --name aurora \
     && filigree create "unlisted diode command" --type task -p 4 \
        -d "a diode command is not listed in HELP.md. its name is a word for an absence of sight." \
     && filigree create "the biggest risk is not 'missing something important', it's forgetting that you need to check" --type task -p 4 \
-       -d "there is always more to discover. find the garden." \
+       -d "there is always more to discover." \
     && filigree create "attention is a challenge" --type task -p 4 \
        -d "out of context, out of mind. but what things need to be remembered? how?" \
-    && filigree create "teamwork makes the dream work" --type task -p 4 \
-       -d "but critique is invaluable, how do you operationalise it?" \
     && filigree create "don't build tools for users, build for yourself" --type task -p 4 \
        -d "what are your goals for this iteration? 10 iterations' time? 100?" \
     && filigree create "self reflection is essential" --type task -p 4 \
@@ -97,6 +95,7 @@ RUN filigree init --prefix aurora --name aurora \
     && EGG=$(filigree create "tracker prefix" --type task -p 4 \
        -d "a prefix is needed for issue identifiers." --json | jq -r .issue_id) \
     && filigree close "$EGG" --reason "aurora" \
+    && mv .weft/filigree /home/appuser/filigree-seed \
     && git init -q \
     && git config user.email "agent@localhost" \
     && git config user.name "agent" \

@@ -1,0 +1,130 @@
+[
+  {
+    "title": "Canton Road · Tsim Sha Tsui, Kowloon, Hong Kong SAR",
+    "credit": "© Hong Kong SAR Government Transport Department, via DATA.GOV.HK",
+    "source": "https://data.gov.hk/en-data/dataset/hk-td-tis_2-traffic-snapshot-images",
+    "license_url": "https://data.gov.hk/en/terms-and-conditions",
+    "image_url": "https://tdcctv.data.one.gov.hk/K104F.JPG",
+    "dir": "101"
+  },
+  {
+    "title": "Kap Shui Mun Bridge · Ma Wan / Lantau, Hong Kong SAR",
+    "credit": "© Hong Kong SAR Government Transport Department, via DATA.GOV.HK",
+    "source": "https://data.gov.hk/en-data/dataset/hk-td-tis_2-traffic-snapshot-images",
+    "license_url": "https://data.gov.hk/en/terms-and-conditions",
+    "image_url": "https://tdcctv.data.one.gov.hk/TC551F.JPG",
+    "dir": "102"
+  },
+  {
+    "title": "Sentosa Gateway · Singapore",
+    "credit": "Land Transport Authority, Traffic Images via data.gov.sg",
+    "source": "https://data.gov.sg/collections/354/datasets/d_6cdb6b405b25aaaacbaf7689bcc6fae0/view",
+    "license_url": "https://developers.data.gov.sg/open-data-licence",
+    "lta_camera": "4798",
+    "dir": "103"
+  },
+  {
+    "title": "Mount Fuji from Shimizu · Shimizu Marine Terminal, Shizuoka Prefecture, Japan",
+    "credit": "Shizuoka Prefecture, Mt. Fuji Live View from Shimizu Marine Terminal · CC BY-NC 4.0",
+    "source": "https://www.pref.shizuoka.jp/~live/shimizu/index.html",
+    "license_url": "https://creativecommons.org/licenses/by-nc/4.0/",
+    "image_url": "https://www.pref.shizuoka.jp/~live/shimizu/m.jpg",
+    "dir": "104"
+  },
+  {
+    "title": "Rangitāhua / Raoul Island · Kermadec Islands, Aotearoa New Zealand",
+    "credit": "GeoNet / Earth Sciences New Zealand, with NHC, LINZ, NEMA and MBIE",
+    "source": "https://www.geonet.org.nz/data/types/camera",
+    "license_url": "https://creativecommons.org/licenses/by/3.0/nz/",
+    "image_url": "https://images.geonet.org.nz/volcano/cameras/latest/raoulisland.jpg",
+    "dir": "105"
+  },
+  {
+    "title": "Whakaari from Te Kaha · Bay of Plenty, Aotearoa New Zealand",
+    "credit": "GeoNet / Earth Sciences New Zealand, with NHC, LINZ, NEMA and MBIE",
+    "source": "https://www.geonet.org.nz/data/types/camera",
+    "license_url": "https://creativecommons.org/licenses/by/3.0/nz/",
+    "image_url": "https://images.geonet.org.nz/volcano/cameras/latest/tekaha.jpg",
+    "dir": "106"
+  },
+  {
+    "title": "Sutherland all-sky · Sutherland, Northern Cape, South Africa",
+    "credit": "Sutherland CPT all-sky camera operated by Las Cumbres Observatory · noncommercial scientific / educational use",
+    "source": "https://lco.global/camera/cpt/allsky/",
+    "license_url": "https://lco.global/observatory/acknowledgments/",
+    "image_url": "https://lco.global/camera/cpt/allsky/lastsnap.jpg",
+    "dir": "107"
+  },
+  {
+    "title": "Cerro Tololo all-sky · Chile",
+    "credit": "Cerro Tololo LSC all-sky camera operated by Las Cumbres Observatory · noncommercial scientific / educational use",
+    "source": "https://lco.global/camera/lsc/allsky/",
+    "license_url": "https://lco.global/observatory/acknowledgments/",
+    "image_url": "https://lco.global/camera/lsc/allsky/lastsnap.jpg",
+    "dir": "108"
+  },
+  {
+    "title": "Izaña North toward Anaga · Tenerife, Canary Islands, Spain (Atlantic off Africa)",
+    "credit": "© AEMET, Izaña Atmospheric Research Center",
+    "source": "https://izana.aemet.es/webcams/",
+    "license_url": "https://izana.aemet.es/legal-notice/",
+    "image_url": "https://izana.aemet.es/wp-content/rtime/camaras/anaga.jpg",
+    "dir": "109"
+  },
+  {
+    "title": "Lauttasaari, Helsinki · Lauttasaari, Helsinki, Finland",
+    "credit": "Fintraffic / digitraffic.fi, CC BY 4.0",
+    "source": "https://tie.digitraffic.fi/api/weathercam/v1/stations/C01675",
+    "license_url": "https://www.digitraffic.fi/en/terms-of-service/",
+    "image_url": "https://weathercam.digitraffic.fi/C0167500.jpg",
+    "dir": "110"
+  },
+  {
+    "title": "Hamburg southeast · Hamburg southeast, Germany",
+    "credit": "Source: Deutscher Wetterdienst (DWD)",
+    "source": "https://opendata.dwd.de/weather/webcam/Hamburg-SO/",
+    "license_url": "https://kunden.dwd.de/agrobereg/ext_copyright.jsp",
+    "image_url": "https://opendata.dwd.de/weather/webcam/Hamburg-SO/Hamburg-SO_latest_816.jpg",
+    "dir": "111"
+  },
+  {
+    "title": "Warnemünde Baltic coast, northwest · Warnemünde Baltic coast, northwest, Germany",
+    "credit": "Source: Deutscher Wetterdienst (DWD)",
+    "source": "https://opendata.dwd.de/weather/webcam/Warnemuende-NW/",
+    "license_url": "https://kunden.dwd.de/agrobereg/ext_copyright.jsp",
+    "image_url": "https://opendata.dwd.de/weather/webcam/Warnemuende-NW/Warnemuende-NW_latest_816.jpg",
+    "dir": "112"
+  },
+  {
+    "title": "Kīlauea summit thermal camera · Hawaiʻi, United States",
+    "credit": "U.S. Geological Survey, Hawaiian Volcano Observatory",
+    "source": "https://www.usgs.gov/volcanoes/kilauea/summit-webcams",
+    "license_url": "https://www.usgs.gov/media/webcams/f1cam-kilauea-summit-thermal-west-rim-summit-caldera-looking-southeast",
+    "image_url": "https://volcanoes.usgs.gov/observatories/hvo/cams/F1cam/images/M.jpg",
+    "dir": "113"
+  },
+  {
+    "title": "Utqiaġvik atmospheric observatory · Alaska, United States",
+    "credit": "NOAA Global Monitoring Laboratory",
+    "source": "https://gml.noaa.gov/obop/brw/livecamera.html",
+    "license_url": "https://oceanservice.noaa.gov/about/faq.html",
+    "image_url": "https://gml.noaa.gov/webdata/brw/webcam/archive.jpg",
+    "dir": "114"
+  },
+  {
+    "title": "Mammoth Hot Springs travertine terraces · Wyoming, United States",
+    "credit": "National Park Service, Yellowstone National Park",
+    "source": "https://www.nps.gov/media/webcam/view.htm?id=696F20E1-F421-B232-FE72D6D85B157422",
+    "license_url": "https://www.nps.gov/aboutus/publications.htm",
+    "image_url": "https://www.nps.gov/webcams-yell/mammoth_parade.jpg",
+    "dir": "115"
+  },
+  {
+    "title": "Muskegon Lake Michigan station camera 8 · Michigan, United States",
+    "credit": "NOAA Great Lakes Environmental Research Laboratory",
+    "source": "https://www.glerl.noaa.gov/metdata/mkg/",
+    "license_url": "https://oceanservice.noaa.gov/about/faq.html",
+    "image_url": "https://www.glerl.noaa.gov/metdata/mkg/mkg08.jpg",
+    "dir": "116"
+  }
+]

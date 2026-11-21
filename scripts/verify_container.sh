@@ -62,8 +62,8 @@ EOF
 
 VERIFY_HOSTS="${VERIFY_HOSTS:-2}"
 case "$VERIFY_HOSTS" in
-  [1-8]) ;;
-  *) echo "FAIL: VERIFY_HOSTS must be a whole number from 1 to 8" >&2; exit 1 ;;
+  [1-9]|10) ;;
+  *) echo "FAIL: VERIFY_HOSTS must be a whole number from 1 to 10" >&2; exit 1 ;;
 esac
 if [ -x .venv/bin/python ]; then
   PY=.venv/bin/python
@@ -174,7 +174,7 @@ export STAGE_STREAM_PORT="${VERIFY_STAGE_STREAM_PORT:-8191}"
 export STAGE_CONSOLE_PORT="${VERIFY_STAGE_CONSOLE_PORT:-8192}"
 export VIEWER_HOST_PORT="${VERIFY_VIEWER_PORT:-8190}"
 # Each further host takes three ports from 8193 up, clear of every default
-# host port (8090 to 8162).
+# host port (8090 to 8182).
 further_hosts=""
 n=2
 while [ "$n" -le "$VERIFY_HOSTS" ]; do
@@ -410,9 +410,8 @@ docker compose exec -T agent sh -c '
   command -v pforth swipl nasm mlr datamash jq sqlite3 rg >/dev/null
 '
 
-echo "==> agent new runtime packages import; loomweave and filigree respond"
+echo "==> agent new runtime packages import; filigree responds"
 docker compose exec -T agent python -c "import filigree, z3, hy, tenacity, jplephem, model2vec, duckdb, skyfield, scipy, netCDF4"
-docker compose exec -T agent loomweave --version >/dev/null
 docker compose exec -T agent filigree --version >/dev/null
 
 echo "==> /vendor and /corpus are read-only; the registry is present"
