@@ -26,56 +26,56 @@ The deferred controls are correctly absent. Deferring search and filters limits 
 
 **AH-I-01 — P2 — Overview’s selected life and copied link disagree**
 
-- **Evidence:** [overview.js:440](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/overview.js:440) changes `ovState().life`, while [app.js:180](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/app.js:180) constructs Copy link from `S.pos`. The navigator’s reading marker also uses `S.pos`.
+- **Evidence:** [overview.js:440](../../.claude/worktrees/agent-history/aurora_history/site/overview.js:440) changes `ovState().life`, while [app.js:180](../../.claude/worktrees/agent-history/aurora_history/site/app.js:180) constructs Copy link from `S.pos`. The navigator’s reading marker also uses `S.pos`.
 - **Impact:** After reading Life 2, selecting Life 4 in Overview highlights Life 4, but Copy link still identifies Life 2. The interface presents conflicting answers to “where am I?”
 - **Fix:** Synchronize the selected life, its remembered position, navigator marker and URL when selecting an Overview life, while preserving the hidden Turns viewport. Verify by reopening a copied link after changing lives in Overview.
 
 **AH-I-02 — P2 — Navigator following stops at the first page of a long life**
 
-- **Evidence:** [navigator.js:92](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/navigator.js:92) initially loads 200 rows. [navigator.js:315](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/navigator.js:315) ensures only that initial load; [navigator.js:353](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/navigator.js:353) substitutes the life row when the current entry’s row is absent.
+- **Evidence:** [navigator.js:92](../../.claude/worktrees/agent-history/aurora_history/site/navigator.js:92) initially loads 200 rows. [navigator.js:315](../../.claude/worktrees/agent-history/aurora_history/site/navigator.js:315) ensures only that initial load; [navigator.js:353](../../.claude/worktrees/agent-history/aurora_history/site/navigator.js:353) substitutes the life row when the current entry’s row is absent.
 - **Impact:** Go to turn 250, a deep link, or ordinary scrolling beyond the loaded rows can leave “Following reading position” displayed without showing the current turn. “Back to reading position” cannot repair the missing page.
 - **Fix:** Load a bounded navigator neighborhood around the current entry and follow that exact row. This is navigation correctness, independent of the deferred 100k-entry performance run.
 
 **AH-I-03 — P2 — Keyboard paging drops focus out of the navigator**
 
-- **Evidence:** “Later turns” and Retry have action identities but no entry key ([navigator.js:195](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/navigator.js:195)). Refreshing the group removes its children and restores focus only by entry key ([navigator.js:123](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/navigator.js:123)).
+- **Evidence:** “Later turns” and Retry have action identities but no entry key ([navigator.js:195](../../.claude/worktrees/agent-history/aurora_history/site/navigator.js:195)). Refreshing the group removes its children and restores focus only by entry key ([navigator.js:123](../../.claude/worktrees/agent-history/aurora_history/site/navigator.js:123)).
 - **Impact:** Pressing Enter to advance or retry removes the focused control without restoring focus. Keyboard readers lose their place precisely when navigating longer histories.
 - **Fix:** Preserve action-control identities as well as entry identities. Keep focus stable during loading; afterward, focus the first appended row or the retained Retry control.
 
 **AH-I-04 — P2 — Inspector Back and copied pins lose progress through long fields**
 
-- **Evidence:** [inspector.js:58](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/inspector.js:58) stores pin identity without field-page or scroll state. Back rerenders the item, and [inspector.js:309](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/inspector.js:309) restarts paging. Copy link serializes only `pin.id` at [app.js:184](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/app.js:184).
+- **Evidence:** [inspector.js:58](../../.claude/worktrees/agent-history/aurora_history/site/inspector.js:58) stores pin identity without field-page or scroll state. Back rerenders the item, and [inspector.js:309](../../.claude/worktrees/agent-history/aurora_history/site/inspector.js:309) restarts paging. Copy link serializes only `pin.id` at [app.js:184](../../.claude/worktrees/agent-history/aurora_history/site/app.js:184).
 - **Impact:** An operator who loads several pages, checks Raw JSON, then returns must reload and relocate the same evidence. A copied pin cannot reopen the field page being discussed.
 - **Fix:** Store loaded field pages and inspector position per pin, restore them on Back, and encode the relevant field/page in shared links. Inspector history is implemented scope; this is separate from deferred return-context detour stacks.
 
 **AH-I-05 — P2 — Inspector focus can return outside the visible viewport — needs verification**
 
-- **Evidence:** [inspector.js:110](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/inspector.js:110) treats any laid-out opener as a valid return target, including an offscreen one. Closing focuses it with `preventScroll:true` at line 164. Completing “Load more” similarly focuses the distant field heading at line 326.
+- **Evidence:** [inspector.js:110](../../.claude/worktrees/agent-history/aurora_history/site/inspector.js:110) treats any laid-out opener as a valid return target, including an offscreen one. Closing focuses it with `preventScroll:true` at line 164. Completing “Load more” similarly focuses the distant field heading at line 326.
 - **Impact:** After scrolling away from a pinned call, closing its inspector can leave keyboard focus invisible. Completing a long field can move focus thousands of characters above the text being read.
 - **Fix:** Ensure the chosen return target is visible below sticky UI. If preserving the newer reading position takes precedence, use its visible heading and announce the fallback. On completed paging, focus a visible continuation boundary.
 - **Verify:** Pin a call, scroll several screens, then close from the inspector; separately load the final page of a long field using the keyboard. The existing Escape ruling governs *when* focus returns, but does not resolve its visibility.
 
 **AH-I-06 — P2 — Switching hosts discards the reading workspace**
 
-- **Evidence:** [app.js:462](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/app.js:462) saves only target, revision and life memory. Reset clears navigator state, closes the inspector and resets Overview; switching back restores only that limited saved target.
+- **Evidence:** [app.js:462](../../.claude/worktrees/agent-history/aurora_history/site/app.js:462) saves only target, revision and life memory. Reset clears navigator state, closes the inspector and resets Overview; switching back restores only that limited saved target.
 - **Impact:** Moving between hosts loses the position within a long turn, pinned evidence, expanded lives and Overview context. This makes host comparison unnecessarily repetitive.
 - **Fix:** Save and restore each host’s view, reading offset, loaded continuation state, navigator state, pin and Overview position/disclosures. Ordinary host workspace restoration is required separately from the deferred detour stack.
 
 **AH-I-07 — P2 — Tombstone citations do not expose the complete cited note**
 
-- **Evidence:** Tombstone citations navigate to a life boundary ([overview.js:476](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/overview.js:476)). The boundary renders only `tomb.note` ([stream.js:182](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/stream.js:182)), which the API derives as an excerpt; full `tombstone.text` is supplied but unused ([views_stream.py:263](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/views_stream.py:263)). The citation renderer also drops the cited digest.
+- **Evidence:** Tombstone citations navigate to a life boundary ([overview.js:476](../../.claude/worktrees/agent-history/aurora_history/site/overview.js:476)). The boundary renders only `tomb.note` ([stream.js:182](../../.claude/worktrees/agent-history/aurora_history/site/stream.js:182)), which the API derives as an excerpt; full `tombstone.text` is supplied but unused ([views_stream.py:263](../../.claude/worktrees/agent-history/aurora_history/views_stream.py:263)). The citation renderer also drops the cited digest.
 - **Impact:** A summary can cite information later in a tombstone, but the operator cannot inspect it through that citation. For an older summary, navigation can also reach a different version of the note without checking the cited identity.
 - **Fix:** Keep the concise boundary excerpt, but make its citation open the full recorded note with its exact digest/revision. If that version is unavailable, say so instead of substituting current text.
 
 **AH-I-08 — P2 — “Partial inputs” does not explain the size of the evidence gap**
 
-- **Evidence:** [summary.js:135](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/summary.js:135) shows a covered-entry count and partly read entries, but no expected total or omitted range. The version response exposes the manifest without those coverage details ([worker.py:493](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/worker.py:493)).
+- **Evidence:** [summary.js:135](../../.claude/worktrees/agent-history/aurora_history/site/summary.js:135) shows a covered-entry count and partly read entries, but no expected total or omitted range. The version response exposes the manifest without those coverage details ([worker.py:493](../../.claude/worktrees/agent-history/aurora_history/worker.py:493)).
 - **Impact:** “Partial inputs” could mean one incomplete entry or most of a life missing. The operator cannot judge how cautiously to read the accomplishment statement.
 - **Fix:** Persist and display “X of Y indexed entries covered,” omitted ranges, and incomplete fields where known. This concerns coverage *within one summary*, not the deliberately deferred Overview missing-life ranges.
 
 **AH-I-09 — P2 — Fixed headers can consume excessive space at desktop zoom — needs verification**
 
-- **Evidence:** [app.js:249](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/app.js:249) disables only sticky turn headers when its height threshold is exceeded. It excludes the global header from that calculation. The reader header remains outside the scrolling panes ([style.css:125](/home/john/aurora/.claude/worktrees/agent-history/aurora_history/site/style.css:125)), so it never releases its space.
+- **Evidence:** [app.js:249](../../.claude/worktrees/agent-history/aurora_history/site/app.js:249) disables only sticky turn headers when its height threshold is exceeded. It excludes the global header from that calculation. The reader header remains outside the scrolling panes ([style.css:125](../../.claude/worktrees/agent-history/aurora_history/site/style.css:125)), so it never releases its space.
 - **Impact:** At 200% zoom, wrapping controls and notices can leave a shallow reading viewport. This directly works against the operator’s priority of maximizing readable content.
 - **Fix:** Measure all persistent header space and implement the specified staged release: turn header first, then reader header.
 - **Verify:** Test 1440 × 900 and 1920 × 1080 desktop windows at 200%, including a visible failure notice and an open inspector. The supplied screenshots do not establish this behavior.

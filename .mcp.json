@@ -2,7 +2,7 @@
   "mcpServers": {
     "filigree": {
       "args": [],
-      "command": "/home/john/.local/bin/filigree-mcp",
+      "command": "filigree-mcp",
       "env": {},
       "type": "stdio"
     },
@@ -10,7 +10,7 @@
       "args": [
         "serve"
       ],
-      "command": "/home/john/.local/share/uv/tools/loomweave/bin/loomweave",
+      "command": "loomweave",
       "env": {},
       "type": "stdio"
     },
@@ -22,7 +22,7 @@
         "--loomweave-url",
         "http://127.0.0.1:10325"
       ],
-      "command": "/home/john/.local/bin/wardline",
+      "command": "wardline",
       "type": "stdio"
     }
   }

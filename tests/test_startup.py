@@ -57,7 +57,7 @@ def test_host_preparation_builds_missing_offline_assets_before_the_garden() -> N
 
 def test_every_advertised_quick_start_runs_host_preparation_before_compose() -> None:
     readme_quick_start = (
-        _read("README.md").split("## Quick start", 1)[1].split("### Building the workshop", 1)[0]
+        _read("README.md").split("## Quick start", 1)[1].split("### Building the image", 1)[0]
     )
     agents_commands = (
         _read("AGENTS.md")

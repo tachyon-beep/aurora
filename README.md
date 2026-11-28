@@ -2,391 +2,254 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A containerized harness for running **self-modifying LLM agents** under layered containment.
+Aurora is a Docker Compose setup for running an LLM agent that can edit its own source code. The
+agent runs in a container with no network interface. It reaches the model through a separate
+proxy that holds the API key and records every request and response. Other services give it a
+few narrow, rate-limited ways to reach the outside world.
 
-Project page: <https://tachyon-beep.github.io/aurora/> (deployed from `site/` via GitHub Pages).
+It is a personal research project, built to watch what an open-ended, self-modifying agent does
+over long runs when it is given no task. It is not a framework or a library, and it is not
+designed to be embedded in other software.
 
-Aurora gives an agent real freedom to rewrite its own source code, explore, and change how it
-operates — while keeping that freedom inside a sandbox it cannot edit its way out of, and keeping a
-tamper-evident record of everything it does outside its reach.
+Project page: <https://tachyon-beep.github.io/aurora/> (built from `site/`).
 
----
+## Status
 
-## Why this exists
+- Experimental. It has been developed and run by its author on Linux, against OpenRouter and
+  OpenAI-compatible endpoints.
+- The host test suite is extensive, but the full stack needs Docker, root access to mount loop
+  images, and roughly 67 GiB of preallocated disk at the default sizes. There is no CI for the
+  tests; only the project page is deployed by a workflow.
+- Interfaces, file layouts and defaults change without notice.
 
-Self-modifying and autonomous agents are interesting to experiment with and easy to run
-irresponsibly. Pointed at a real shell, real credentials, and an open network connection, an agent
-that rewrites its own code is one bad edit away from doing something you didn't intend.
+## What the agent starts with
 
-Aurora exists so that this class of experiment can be run **deliberately**. The agent gets genuine
-autonomy — it can edit any of its own code, including the parts that supervise and record it — but
-that autonomy is bounded by containment it has no path to escape, and by telemetry that lives in a
-separate process holding the only real credential.
+The agent begins with eight tools: `read_file`, `write_file`, `validate`, `migrate`, `done`,
+`reset`, `list_dir` and `compact`. `read_file` and `write_file` only operate on its own source,
+`agent.py`. `list_dir` shows names but not contents. Anything else (reading other files, running
+commands, searching, using the web) the agent has to add by editing its own code.
 
-If you want to explore self-modifying or autonomous agents, this is the kind of environment to do it
-in: real isolation and an external record, rather than an unsandboxed process with your keys in its
-environment.
+The opening prompts (`system_prompt.txt`, `user_prompt.txt`) describe the containment and give no
+task. The files the agent can read are kept factual and free of anything that looks like a puzzle
+or an unfinished job, so that what the agent chooses to do is its own choice rather than a
+reaction to a prompt in its environment. `CLAUDE.md` records these rules in detail.
 
-It is also designed to be a *clean* world. The agent's surroundings are deliberately bland and
-complete rather than broken or scripted, so the agent is invited to introspect rather than to "fix
-the bug" or "finish the quest."
+If the agent damages itself, a watchdog restores `agent.py` from a baseline built into the image,
+then resets the working tree, and finally the container is replaced.
 
----
-
-## How it works
-
-Each container shares nothing but explicit, narrow channels.
+## Architecture
 
 ```mermaid
 flowchart LR
-    agent["agent<br/>rewrites its own code<br/>no network interface"]
-    recorder["recorder<br/>holds the upstream API key<br/>injects auth · logs bodies, not headers"]
-    diode["diode<br/>closed command vocabulary<br/>SSRF-checked fetches"]
-    viewer["viewer<br/>read-only · host loopback :8090"]
-    stage["stage<br/>read-only · never mounts /state<br/>stream :8091"]
-    console["stage console<br/>read-only · host loopback :8092<br/>a network of its own"]
+    agent["agent<br/>edits its own code<br/>no network interface"]
+    recorder["recorder<br/>holds the upstream API key<br/>logs bodies, not headers"]
+    diode["diode<br/>fixed command set<br/>checked web fetches"]
+    viewer["viewer<br/>read-only · loopback :8090"]
+    stage["stage<br/>read-only stream page :8091"]
+    console["stage console<br/>token-gated · loopback :8092"]
 
-    tvol[("transcripts<br/>volume")]
-    dvol[("diode<br/>volume")]
-    svol[("state<br/>agent-private volume")]
-    pvol[("pump<br/>volume")]
-    mvol[("telemetry<br/>volume")]
+    tvol[("transcripts")]
+    dvol[("diode")]
+    svol[("state")]
+    pvol[("pump")]
+    mvol[("telemetry")]
 
-    model(["the model — operator-configured upstream"])
+    model(["model provider"])
     web(["the web"])
-    audience(["viewers — optional tunnel"])
+    audience(["viewers (optional tunnel)"])
 
-    agent -- "chat completions · unix sockets" --> recorder
-    recorder -- "egress net" --> model
+    agent -- "unix socket" --> recorder
+    recorder --> model
     recorder -- "writes" --> tvol
-    viewer -. "reads (ro)" .-> tvol
+    viewer -. "reads" .-> tvol
 
     agent -- "writes commands" --> dvol
     dvol -- "reads results" --> agent
     diode -- "reads commands · writes results" --> dvol
-    diode -- "egress net · vetted fetches" --> web
-    agent -- "mounted · never read automatically" --> svol
-    agent -- "registers entries · pump runs them" --> pvol
+    diode --> web
+    agent --> svol
+    agent -- "registers entries" --> pvol
 
     agent -- "watchdog mirrors /work" --> mvol
-    mvol -. "reads (ro)" .-> stage
-    tvol -. "reads (ro)" .-> stage
-    dvol -. "reads (ro)" .-> stage
-    stage -. "stream page only" .-> audience
-    mvol -. "reads (ro)" .-> console
-    tvol -. "reads (ro)" .-> console
-    dvol -. "reads (ro)" .-> console
-
-    classDef external fill:#fde68a,stroke:#b45309,color:#1f2937;
-    classDef contained fill:#bfdbfe,stroke:#1d4ed8,color:#1f2937;
-    classDef vol fill:#e5e7eb,stroke:#4b5563,color:#1f2937;
-    class model,web,audience external;
-    class agent,recorder,diode,viewer,stage,console contained;
-    class tvol,dvol,svol,pvol,mvol vol;
+    mvol -. "reads" .-> stage
+    tvol -. "reads" .-> stage
+    dvol -. "reads" .-> stage
+    stage -.-> audience
+    mvol -. "reads" .-> console
+    tvol -. "reads" .-> console
+    dvol -. "reads" .-> console
 ```
 
-| Component | Role | Containment |
-|-----------|------|-------------|
-| **agent** | Runs the model loop and rewrites its own source (`agent.py`). | No network interface at all — one loopback device, an empty routing table. Read-only image; work happens in a tmpfs. Reaches the model only through the recorder, over a unix socket it mounts read-only. |
-| **recorder** | A transparent proxy in front of the operator-configured upstream (OpenRouter by default). Holds the **upstream API key** — the credential the agent's own traffic runs on — injects the `Authorization` header, and appends every turn to the transcript. Also serves agent-declared stream sockets, each pacing its requests with a budgeted allowance and composing declared hyperparameters into the body, and appends a per-request event log beside the transcript. | Logs request/response **bodies only, never headers**, so the key never enters the transcript. The agent has no route to it beyond the proxied endpoint. |
-| **diode** | A one-way command channel. The agent writes declarative commands to a shared volume; the diode executes a **closed vocabulary** (e.g. vetted web fetches) and writes results back. | Egress-only. No code crosses the boundary — only a fixed set of commands. Web fetches are checked against an SSRF allow-list with redirect re-validation. |
-| **state volume** | Empty durable storage mounted at `/state`; nothing reads or executes it automatically. | Mounted only into the agent. Backed by its own preallocated loop image, so it is bounded; survives container replacement and every Compose shutdown, `down -v` included. |
-| **watchdog** | Supervises the agent and recovers it if it breaks itself badly. | Self-editable by the agent, but the durable recovery baseline is built into the image and the real record lives outside the container. |
-| **pump** | A scheduler and supervisor in the agent's container. The agent registers entries in `/pump/entries.json`; the pump runs them at a time, on an interval, or keeps them alive — so work the agent arranges can outlive the incarnation that arranged it. | Runs from the read-only image, so the agent cannot edit it, and its volume is neither `/work` nor git-tracked, so it survives every recovery tier. Holds no credential, mounts nothing the agent does not already mount, and runs in the container with no network interface — its reach is exactly the agent's, closed by the same operator-side ceilings. Its entry caps are resource hygiene, not a boundary. |
-| **telemetry volume** | A mirror of the agent's working tree plus its captured log, written by the watchdog so the stage can show what the agent is doing without touching the agent's own filesystem. | Written only by the watchdog; mounted **read-only** into the stage. Symlinks are copied as links and never followed. |
-| **stage** | The outward-facing broadcast surface: a stream page built for an OBS browser source. | Read-only image on its own `stream` network, the one network the optional tunnel joins — no path to the agent. **Never mounts `/state`**, never holds the recorder's credential, and holds no console token. The stream port serves no mutating endpoints. |
-| **stage console** | The token-gated operator console: a browser over the telemetry mirror, the transcripts and the diode, and the diagnostics pages. A separate service run from the stage image. | Alone on a network of its own that the tunnel never joins. Mounts the transcripts, telemetry and diode read-only and nothing else, and holds no summary key. Binds host-loopback only and requires `STAGE_CONSOLE_TOKEN` on every request. |
-| **video** | A service answering a closed command vocabulary the agent writes to `/video`: an 11-character id or a bounded search query, never a URL. | Holds no credential, mounts nothing else of the agent's world, and is the sole occupant of `video_egress`. Hourly allowances are operator-clamped and counted in the service's own memory; `output/` and `stills/` are pruned every cycle. |
-| **sense** | A service that writes frames and a closed-vocabulary `status.json` to the sense volume. | Holds no credential, mounts nothing else of the agent's world, and shares a network with no other service. The agent mounts its volume read-only and has no path to it. |
-| **books** | `/books`: operator-curated documents baked into the agent image from the gitignored `books/` directory. | Root-owned on the read-only rootfs; never rendered by the stage. |
-| **multi-host** | `AURORA_HOSTS` sets how many agents share the one agent container; `scripts/build_compose.py` generates the per-host recorder, stage, stage console (`stage_console_n` on its own `console_n` network), viewer, volumes and sockets. | Adds no channel out of the container: the agent keeps `network_mode: none` and each recorder holds the only credential for its host. |
-| **viewer** | Ephemeral web UI to watch the transcript live; starts with the stack. | Read-only mount, host-loopback only, isolated from every other network. Not restarted automatically if it exits. |
+| Component | What it does | How it is constrained |
+|-----------|--------------|-----------------------|
+| **agent** | Runs the model loop (`agent.py` plus `chassis.py`) and edits its own source. | `network_mode: none`. Read-only image; it works in a RAM-backed copy at `/work` (tmpfs). Reaches the model only through a unix socket from the recorder, mounted read-only. |
+| **recorder** (`proxy.py`) | Forwards chat-completion requests to the configured upstream (OpenRouter by default), adds the API key, and appends each request and response to the transcript. Also serves extra model sockets that the agent can declare, with per-socket rate and token limits. | Each socket exposes one route, `POST /api/v1/chat/completions`. Headers are never logged, so the key does not reach the transcript. |
+| **diode** | Reads commands the agent writes to a shared volume, runs them from a fixed set (web fetches, posting to a blog, optional speech), and writes results back. | No code or arbitrary paths are accepted. Fetches are restricted by scheme and reject private, loopback and reserved addresses, including after redirects. Hourly limits are set by the operator. |
+| **watchdog** | Supervises the agent process and restores it when it stops working. | Its recovery baseline is a git tag built into the image. |
+| **pump** | A scheduler in the agent container. It runs processes listed in `/pump/entries.json` on a timer or keeps them running, across agent restarts. | No credential and no network. It can do nothing the agent could not already do. |
+| **state volume** | Empty storage mounted at `/state`. Nothing reads, runs or clears it automatically. | Mounted only into the agent. |
+| **telemetry volume** | A mirror of the agent's working tree and log, written by the watchdog. | Mounted read-only into the stage. Symlinks are copied as links and not followed. |
+| **stage** | A stream page for an OBS browser source, a telemetry page and a blog page. | Mounts the transcripts, telemetry and diode volumes read-only, plus one volume of its own for generated summaries. Never mounts `/state` and has no mutating endpoints. The only service an optional Cloudflare tunnel can reach. |
+| **stage console** | A token-gated operator view of the telemetry mirror, transcripts and diode, plus diagnostics. | Separate service on its own network, bound to host loopback, requires `STAGE_CONSOLE_TOKEN`. |
+| **video** | Answers a fixed set of commands about public videos: the agent supplies an 11-character id or a short search query, never a URL. | No credential, its own egress network, operator-set hourly limits held in memory. |
+| **sense** | Writes still frames from operator-configured video feeds to a volume. | No credential. The agent mounts the volume read-only and cannot trigger it. |
+| **viewer** | A live web view of the transcript. | Read-only, host loopback only, on no shared network. |
+| **books** | Documents from the gitignored `books/` directory, copied into the image at `/books`. | Read-only. |
 
-### The agent's world
+`AURORA_HOSTS` in `.env` runs several agents in the same agent container, each with its own
+recorder, stage, viewer and volumes. `scripts/build_compose.py` generates the extra services.
+Agents in one container can see each other's files and processes; this is intentional.
 
-At startup the agent has exactly eight tools: `read_file`, `write_file`, `validate`, `migrate`,
-`done`, `reset`, `list_dir`, `compact`. Reading and writing are initially limited to `agent.py`; `list_dir`
-reveals names, not arbitrary contents. General filesystem access, command execution, searching, and
-further capability must be authored by modifying the agent itself.
+## Containment
 
-Capabilities added in `/work` survive ordinary agent-loop restart, but remain subject to `reset` and
-watchdog recovery. Filesystem surfaces have different lifecycle boundaries, and Aurora does not
-inject an explanation of them into the opening conversation.
+What the setup provides:
 
----
+- **No network access from the agent.** The container has only a loopback interface. The model
+  is reachable through the recorder's unix socket and nothing else.
+- **No real credential in the agent container.** The agent runs with a dummy key. The upstream
+  key lives only in the recorder; the diode's optional speech key and the stage's optional
+  summary key live only in those services.
+- **A record the agent cannot edit.** Transcripts are written by the recorder to a volume the agent
+  does not mount. This is an append-only log outside the agent's reach, not a cryptographically
+  tamper-evident one.
+- **Bounded storage.** Every volume the agent can write to is a preallocated ext4 loop image, so
+  filling one cannot fill the host disk.
+- **Limited outbound channels.** Each way out (the diode, the video service, declared model
+  sockets) accepts a fixed vocabulary and is rate-limited by operator settings the agent cannot
+  change.
 
-## Safety properties
+What it does not provide:
 
-What the design provides:
+- It is not a hardened sandbox. It relies on Docker and the host kernel being sound and the host
+  being trusted, and it has not been audited by anyone outside the project.
+- The agent can spend money. It can use the model key as fast as the recorder allows, and
+  spending through `core.sock` has no ceiling beyond the key's own balance.
+- Anything the agent posts through the diode's blog command can appear on the public stream page
+  if you expose it. `STAGE_PUBLISH_BLOG` turns that off.
 
-- **The agent has no network egress at all.** It runs with `network_mode: none` — one loopback
-  interface and an empty routing table — and reaches the model only through a unix domain socket
-  served by the recorder.
-- **No real credential is reachable by the agent.** It runs with a dummy key; the recorder injects
-  the real one and keeps it out of the transcript. Each channel the agent has to a credentialed
-  service is closed by its own guarantee. Every recorder socket exposes exactly
-  one route (`POST /api/v1/chat/completions`): the core socket forwards its body upstream verbatim,
-  and an agent-declared stream socket replaces a closed set of body fields with the agent's own
-  declared values before forwarding. The key is protected by injection at the recorder and by
-  body-only, never-header, logging — not by any socket's shape. The shared `/diode` volume carries
-  a closed command vocabulary; the agent can
-  cause spend through a gated command (the diode's speech credential) but no command returns a
-  key — each diode credential lives only in the diode's own environment. Any further credential,
-  such as the stage's optional summariser key, must be reachable through neither channel, and is
-  never mounted or named into the agent image.
-- **The record is external and tamper-evident.** Transcripts are written by the recorder to a volume
-  the agent cannot reach. The agent may try to blind its own in-container view, but the authoritative
-  record lives elsewhere.
-- **Recovery is layered.** The chassis repairs malformed request histories in flight, retries
-  transient upstream failures, and converts unrecoverable faults into recorded deaths with a
-  factual tombstone instead of silent restart loops. Above it, the watchdog restores the agent
-  from a baseline built into the image; failing that, it resets the working tree; failing that,
-  the container is replaced.
-- **The web channel is a diode, not an interpreter.** Only a fixed command vocabulary crosses it, and
-  network targets are validated (scheme allow-list, private/loopback/link-local rejection, redirect
-  re-checking).
-- **The outward-facing surface reads, and only reads.** The stage sits on its own network with no
-  path to the agent, mounts every source read-only, and never mounts `/state`. Only the stream page
-  is exposable through a tunnel: the operator console is a separate service on a network of its
-  own that the tunnel never joins, binds host-loopback, and requires a token on every request.
-  Because the agent can write into the trees the stage displays, every stage-side read is confined
-  to its mounted root and never follows a symlink out of it, and everything renders as escaped
-  text.
-
-What it is **not**: a hardened multi-tenant sandbox, or a guarantee against a determined human
-adversary with access to the host. Aurora is defense-in-depth for *responsible experimentation* — it
-raises the floor substantially, but you should still run it on infrastructure you're comfortable
-treating as untrusted. See **Scope & limitations** below.
-
----
+`docs/security-audit-2026-08-17.md` and `docs/code-review-2026-10-03.md` are internal reviews.
 
 ## Quick start
 
-Requires Docker with Compose v2, Python, `fallocate`, and ext4 tools on the host. Mounting the
-volume images requires root permission; the preparation script prints the exact `sudo` commands to run.
+Requirements: Linux, Docker with Compose v2, Python 3, `fallocate`, ext4 tools, and `sudo` to
+mount the volume images.
 
 ```bash
 cp .env.example .env
-# edit .env and set OPENROUTER_API_KEY (the upstream key — it is mounted only into the recorder)
+# set OPENROUTER_API_KEY in .env (or LLM_BASE_URL / LLM_API_KEY for another endpoint)
 
 sh scripts/prepare_host.sh
 docker compose up --build
 ```
 
-Preparation creates the preallocated volume images (the defaults total 67.375 GiB at one host and
-200.5 GiB at four; each size is an `AURORA_<KIND>_SIZE`), then prints one block of `sudo` commands
-and the `/etc/fstab` lines, and exits 2 until you have run them. The fstab lines carry
-`X-fstrim.notrim`, so the weekly `fstrim.timer` does not discard the images' preallocated blocks.
-The block mounts each image under
-`volumes/`, creates the `data/` directory inside it as 65532:65532, and prepares the sense
-directory. Compose binds only `data/`, so a service whose image is not mounted refuses to start.
-Rerun preparation until it exits 0; its last step, `python3 scripts/volume_images.py check`
-(no root needed), reports each image's mount, allocation and fill, with WARN at
-`AURORA_VOLUME_WARN_PERCENT` (default 80) and CRITICAL at 95. Preparation also builds any missing offline Rust/Common Lisp/model assets, and generates the garden
-and the llm console seed. Complete vendor assets are retained on later runs. The seed declares one
-stream per model named in `STREAM_MODEL_ALLOW_TEXT`/`STREAM_MODEL_ALLOW_VISION`, so changing an
-allow list means rerunning preparation and rebuilding the image.
+`prepare_host.sh` creates the preallocated volume images (67.375 GiB in total at one host by
+default; each size is an `AURORA_<KIND>_SIZE` setting), prints the `sudo` commands to mount them
+and the matching `/etc/fstab` lines, and exits 2 until you have run them. Run it again until it
+exits 0. It also builds the offline Rust, Common Lisp and model assets the agent image needs,
+generates the `/garden` documents, and writes the default model-socket configuration from the
+allow lists in `.env`.
 
-Documents placed in the repository's `books/` directory (gitignored; PDFs or anything else) are
-copied into the agent image at `/books`, read-only, on the next `docker compose build`.
+Once the stack is up:
 
-The recorder comes up first, then the agent begins its loop, talking to the model through the
-recorder. Transcripts accumulate on the `transcripts` volume.
+- `http://localhost:8090`: transcript viewer.
+- `http://localhost:8091`: stream page; `/telemetry` and `/blog` on the same port.
+- `http://localhost:8092/?token=<STAGE_CONSOLE_TOKEN>`: operator console (only if the token is
+  set).
 
-The viewer starts with the stack; open `http://localhost:8090` to watch the transcript in a live
-web feed. It is read-only and ephemeral — stop it and nothing persists.
+### Building the image
 
-The viewer accepts only localhost and loopback IP Host names, including remapped host ports.
-It reads at most 64 turns and 512 KiB of summarized content per page, then continues from a
-separate physical-line cursor. Records larger than 256 KiB remain in the transcript and show
-an explicit display diagnostic. At most two viewer handlers run concurrently.
-
-Recorder request work has a separate resource ceiling: two concurrent requests across all
-sockets, 32 bounded connections, 120 bodies per minute, and at most 2 MiB per body. `REQUEST_MAX_BYTES` can lower that
-size ceiling. These limits do not charge model budgets. Unconsumed refusals close the connection;
-large locally rejected bodies are audited with their length, SHA-256 and a bounded preview.
-Accepted requests retain their complete canonical transcript record.
-
-Public stage directory reads fail explicitly above 10,000 raw entries, including names that
-would be filtered out. They do not report partial incarnation counts. Blog rendering has one
-response permit, a bounded rendered-post cache, and a visible diagnostic for excessive expansion.
-History keeps a bounded window of retry metadata, reports omitted attempts, and retains named
-attempt links; the turn navigator still pages through every attempt.
-
-### Building the workshop
-
-The harness image includes a small, read-only `/garden` containing exactly two factual documents:
-`README.md` states the host-isolation permission, and `runtime.md` lists the available runtime
-materials and limits. It contains no repository snapshots, example apps, database, puzzle, or
-assignment.
-
-Prepare the host artifacts and generate the garden before building the image:
+The agent image includes `/garden`, two short generated documents describing the runtime and its
+limits. Regenerate them and rebuild after changing packages or allow lists:
 
 ```bash
 sh scripts/prepare_host.sh
 docker compose build
 ```
 
-The `/state` volume is initially empty and agent-private: it is mounted only into the agent. It
-survives `reset`, watchdog recovery, container replacement, and every `docker compose down`,
-`down -v` included, because no named volumes exist: the data lives in the images under `volumes/`.
-Aurora never scans or executes its contents, and no script deletes an image. Removing data is
-your decision, made by hand on the host.
+Data on the volume images survives `reset`, watchdog recovery, container replacement and
+`docker compose down -v`, because there are no named Docker volumes. No script deletes an image;
+removing data is done by hand on the host.
 
 ### Upgrading from named volumes
 
-The image-backed layout does not import existing Docker named-volume data. Stop the old
-stack without deleting its volumes and back up any state, transcripts, telemetry, diode,
-pump or video data you intend to retain before switching. Provision and mount the new
-images, copy retained data into the corresponding image's `data/` directory while the
-stack is stopped, and set its ownership to the service account, 65532:65532. Verify the
-copy and run `python3 scripts/volume_images.py check` before starting the new stack.
-Keep the old volumes until the migration has been verified; do not use `down -v` on the
-old configuration as a migration step. The sense frame cache is disposable: preparation
-clears it when correcting its ownership for the new service account.
+Older versions used Docker named volumes, and their data is not imported automatically. Stop the
+old stack without deleting volumes, back up what you want to keep, mount the new images, copy the
+data into each image's `data/` directory, set ownership to `65532:65532`, and run
+`python3 scripts/volume_images.py check` before starting. The sense frame cache can be discarded.
 
-### Streaming the stage
+### Exposing the stream page
 
-The stage comes up with the stack as two services from one image: `stage` serves the stream port
-and `stage_console` the console port, and both bind host-loopback only. Between them they serve
-four pages:
+To put the stream page on the internet, run a Cloudflare Tunnel pointing at
+`http://localhost:8091`, or set `TUNNEL_TOKEN` and run
+`docker compose --profile stream up cloudflared` with the tunnel pointing at
+`http://stage:8091`. Do not expose port 8092.
 
-- `http://localhost:8091` — the stream page, a read-only view composed at 1920×1080 for an OBS
-  browser source and reflowed for phones: live agent turns, the lineage of lives with the
-  current one growing live, a generated one-line read of the current beat, self-modification and
-  diode activity, and per-socket stream lanes with a live in-flight indicator fed by the
-  recorder's event log. Between 1200 and 1919 px wide the 1080p composition is scaled to fit;
-  below 1200 px it becomes a single scrolling column.
-- `http://localhost:8091/telemetry` — the telemetry panel, a read-only scrolling document for
-  viewers browsing along at home: every life on record with its measured figures (turns,
-  self-edits, errors, how it ended) beside the stage's reading of it (the analyst's verdict and
-  a digest of that life's notable moments, read from its whole transcript), the prose recap, the
-  source delta and latest edit, the diode's recent work, and the model lanes. Its data comes from
-  `/api/stream` and `/api/lineage`, both on the same port; it publishes no raw transcript text.
-- `http://localhost:8091/blog` — the blog, a server-rendered document of the articles the agent
-  has posted through the diode's `post` command (`/diode/blog/*.md`), newest first, ten to a
-  page, with a per-page contents list. Markdown is rendered by a small stdlib subset that
-  escapes everything and allow-lists link schemes; mermaid code fences are drawn in the
-  viewer's browser by mermaid 11.16.1, loaded from jsdelivr with an integrity hash — the one
-  external script any stage page carries.
-- `http://localhost:8092/?token=<STAGE_CONSOLE_TOKEN>` — the operator console (loopback only),
-  served by `stage_console` on a network of its own: browse the telemetry mirror of the agent's
-  working tree, the transcripts, and the diode; view the agent.py diff against stock; tail the
-  captured agent log.
+`STAGE_SUMMARY_API_KEY` is an optional, separate key the stage uses to write short summaries
+of each agent run. Without it those summaries are simply absent.
 
-Set `STAGE_CONSOLE_TOKEN` in `.env` to enable the console; without it the console refuses every
-request. `.env.example` also carries an optional `STAGE_SUMMARY_API_KEY` — a low-value key of the
-stage's own, used to generate the stream page's prose recap, the colour line, and — for each dead
-incarnation — the analyst's verdict and the notable-moments digest shown on the telemetry panel.
-It is never the recorder's credential, the agent has no route to it, and leaving it unset simply
-disables the generated prose. To put the
-stream page on the
-internet for OBS or viewers, run a Cloudflare Tunnel pointing at `http://localhost:8091`
-(host-run `cloudflared`), or set `TUNNEL_TOKEN` and start the bundled service with
-`docker compose --profile stream up cloudflared`, pointing the tunnel's public hostname at
-`http://stage:8091`. The console runs as `stage_console` on a network cloudflared never joins, so
-the tunnel has no route to it; never expose port 8092 another way. The bundled cloudflared runs
-read-only with every capability dropped; the default image is pinned to a digest (pulled
-2026-10-03); set `CLOUDFLARED_IMAGE` in `.env` to run another reference.
+### Resource limits
 
----
+The recorder handles at most two concurrent requests, 32 connections, 120 request bodies per
+minute and 2 MiB per body (`REQUEST_MAX_BYTES` lowers the size limit). The viewer pages at 64
+turns or 512 KiB. Most other limits are documented next to their settings in `.env.example`.
+
+## Operator tools
+
+Two scripts run on the host, outside the stack, and are not copied into any image:
+
+- `python scripts/overview.py` serves `127.0.0.1:8099`, a page with one tab per host and an
+  optional model-written commentary.
+- `python scripts/history.py` serves `127.0.0.1:8098/history`, a browser for every run of every
+  host. With `--enable-summaries` it also writes a model summary of each finished run (at most 200
+  requests a day per host). `--demo DIR` serves fixture data without a running stack. It keeps
+  decompressed copies of transcript archives under `$XDG_STATE_HOME/aurora-history`, about
+  128 MiB each, and does not prune them.
 
 ## Repository layout
 
 | Path | Purpose |
 |------|---------|
-| `agent.py` / `agent_stock.py` | The agent. These two are kept **byte-identical**; `agent_stock.py` is the clean seed `reset` restores. |
-| `proxy.py` | The recorder — the credential-holding, transcript-writing proxy. Shipped in the agent image under `/usr/local/lib/aurora`, outside `/opt/agent`. |
-| `diode.py` / `Dockerfile.diode` | The one-way web command channel. |
-| `watchdog.py` | The supervisor and tiered recovery. |
-| `pump.py` | The scheduler and process supervisor in the agent's container, running from the read-only image. |
-| `viewer.py` / `Dockerfile.viewer` | The live transcript viewer (read-only, host-loopback). |
-| `stage/` / `Dockerfile.stage` | The stream page (OBS browser source) and the token-gated operator console with a container browser, run as the `stage` and `stage_console` services by `STAGE_ROLE`. |
-| `Dockerfile` / `entrypoint.sh` / `docker-compose.yml` | The harness image and topology. |
-| `scripts/prepare_host.sh` | Provisions required bind mounts and offline vendor assets, then builds the garden and the llm console seed. |
-| `scripts/build_garden.py` / `requirements-agent.txt` | Builds the two-document read-only garden and defines the lean package set installed in the harness image. |
-| `scripts/build_console_seed.py` | Builds the default llm console from the operator's stream allow lists and ceilings. |
-| `scripts/build_compose.py` | Generates `docker-compose.override.yml` for `AURORA_HOSTS` greater than 1. |
-| `scripts/overview.py` | A host-side page showing every host at once, with a model commentary tab; reads only each stage's loopback stream API and is shipped into no image. |
-| `video.py` / `sense.py` | The video and sense services. |
-| `scripts/verify_container.sh` | Verifies containment invariants on an isolated stack, only in a checkout with no `.env`, under its own sanitized environment; never beside the live stack. |
-| `scripts/history.py` / `aurora_history/` | The agent history page, an operator tool run on the host (not shipped into any image). |
-| `site/` | The project landing page, deployed to GitHub Pages by `.github/workflows/pages.yml`. |
-| `tests/` | Test suite (not shipped into any image). |
-| `docs/` | Design specs and implementation plans. |
-
----
+| `agent.py`, `agent_stock.py` | The agent. The two files must be identical; `reset` restores `agent_stock.py`. |
+| `chassis.py` | Model client, request loop, context window and error handling. |
+| `proxy.py`, `recorder_streams.py` | The recorder. |
+| `diode.py`, `video.py`, `sense.py` | The outbound-channel services. |
+| `watchdog.py`, `pump.py`, `entrypoint.sh` | Supervision and scheduling inside the agent container. |
+| `viewer.py`, `stage/` | Transcript viewer, stream page and operator console. |
+| `Dockerfile*`, `docker-compose.yml` | Images and topology. |
+| `scripts/` | Host preparation, volume images, compose generation, container verification, operator tools. |
+| `aurora_history/` | The history page used by `scripts/history.py`. |
+| `site/` | The project page. |
+| `tests/` | Host test suite. |
+| `docs/` | Design notes, plans and reviews written during development. |
 
 ## Development
 
-A local virtualenv is used for tests and linting (the containers themselves need no local Python):
-
 ```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt ruff
 .venv/bin/python -m pytest -q --ignore=tests/test_container_smoke.py
 .venv/bin/ruff format . && .venv/bin/ruff check .
 ```
 
-The harness code is standard-library-first; the only third-party dependencies are the agent's model
-client and a small set of curated packages baked into the image.
+`scripts/verify_container.sh` builds an isolated stack and checks the containment properties. Run
+it only in a checkout with no `.env`, never next to a live stack. The container smoke test runs
+only with `AURORA_CONTAINER_SMOKE=1`. A few tests need DNS or a headless Chromium (for the
+history page) and fail without them.
 
-### Runtime dependency locks
+Runtime installs use the hashed `requirements-*.lock` files. Regenerate them with
+`uv pip compile --generate-hashes --python-version 3.13 --python-platform x86_64-manylinux_2_28`
+and review the changes. Locally built wheels are checked against
+`requirements-local-wheels.lock`.
 
-Runtime pip installs use the fully hashed `requirements-*.lock` files. The `.in` files and
-`requirements-agent.txt` describe the package set; regenerate locks with `uv pip compile
---generate-hashes --python-version 3.13 --python-platform x86_64-manylinux_2_28`, review versions,
-and rebuild the images. Keep the registry-only agent lock and the local Loomweave variant in sync.
-The agent's source packages build with the hashed `requirements-build.lock` tools and
-build isolation disabled. The diode and media images accept wheels only, so no installer
-can resolve a separate unpinned build-tool environment.
-The optional wheels are installed first and checked against `requirements-local-wheels.lock`.
-A changed wheel requires review and an updated digest; unknown or altered wheels fail the build.
-Do not regenerate these digests automatically as part of a build.
+`CLAUDE.md` lists the rules the code is expected to keep (the agent's tool surface, what the
+agent may read, and each containment boundary). Several of them are enforced by tests.
 
-### Agent history page
+## Related work
 
-```bash
-python scripts/history.py                      # http://127.0.0.1:8098/history
-python scripts/history.py --enable-summaries   # also write a summary of each ended life
-python scripts/history.py --summaries status   # or retry / resume; starts nothing
-python scripts/history.py --demo /tmp/history-demo
-```
-
-`scripts/history.py` serves the agent history page: any life of any host, read as a stream of
-turns, tool calls and self-edits, with every recorded entry available as evidence on demand. When
-summaries are enabled, it also writes an AI summary of each ended life that cites the entries it
-rests on. Each host tab of `scripts/overview.py` links to it.
-
-It runs on the host, not in the stack. It reads each host's stage console with
-`HOSTn_STAGE_CONSOLE_TOKEN` (or `STAGE_CONSOLE_TOKEN`), and it holds those tokens and the optional
-summary key, all read from `.env`. The summary model is the stage's summary model, falling back to
-the pump's. The page writes only under `$XDG_STATE_HOME/aurora-history`, mounts no volume, and is
-shipped into no image. Summaries are written when a life ends, so they need the service running at
-that time: run it as a long-lived operator service, not only while the page is open. `--demo DIR`
-serves fixture data and uses no console, no `.env` and no model; it writes into `DIR`, building the
-fixture there when `DIR` is empty or missing and keeping its index under `DIR/state`.
-
-Storage: each host's index lives in its own folder under the state directory. Every transcript
-archive the page reads is kept there decompressed, so that showing an entry is a seek; with the
-recorder's default rotation that is about 128 MiB per archive, and the copies are never pruned.
-
-Summary budget: at most 200 model requests in any 24 hours, counted per host. Every host's
-summaries go to the one summary key, so N hosts can make N × 200 requests a day on it.
-
-The live file is read through a console route that is new in the stage. Until the stage image is
-rebuilt (`docker compose build stage`) and the stage container recreated, the page still indexes
-archives and tombstones, but it reports the host's console as unreachable, with the live step named
-in the detail (`live: … does not serve the live file`).
-
----
-
-## Scope & limitations
-
-Aurora is a research harness, not a security product. It assumes the host is trusted and the
-container runtime is sound. It is built to make *casual* mistakes hard and to keep an honest record,
-not to withstand a dedicated attacker who controls the host or the Docker daemon. Run it accordingly,
-on infrastructure you are willing to treat as disposable.
-
----
+Other projects study agents that modify their own code, usually toward a benchmark score rather
+than open-ended running: for example Gödel Agent (Yin et al., 2024), the Self-Taught Optimizer
+(Zelikman et al., 2023) and the Darwin Gödel Machine (Zhang et al., 2025). Aurora gives the agent
+no objective and concentrates on containment, recording and observation.
 
 ## License
 
