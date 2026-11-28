@@ -6,7 +6,7 @@
 
 **Architecture:** The stage page is one Python string, `stage/pages.py:STREAM_PAGE_HTML` (CSS + HTML + one `<script>`), served by `stage/server.py` with data from `/api/stream` (`server._assemble_snapshot`). Two changes: (1) `stage/records.py` gains a `lives` list in the memoized record book and `server._public_records` passes it through capped; (2) `pages.py` loses `#subject/#story/#dead` (markup, CSS, JS) and gains `#lineage` and `#now`, plus a `@media` flow tier and a JS `fitStage()` scale handler. Tests are string greps over `STREAM_PAGE_HTML` plus node-executed JS blocks cut between sentinel comments (see `tests/test_stage_pages_js.py`).
 
-**Tech Stack:** Python 3 stdlib (`http.server`), vanilla JS/CSS in a Python string, pytest, node (v24 at `/home/john/.nvm/versions/node/v24.13.0/bin/node`) for JS block tests, Docker Compose for the container check, Playwright MCP for screenshots.
+**Tech Stack:** Python 3 stdlib (`http.server`), vanilla JS/CSS in a Python string, pytest, node (v24) for JS block tests, Docker Compose for the container check, Playwright MCP for screenshots.
 
 **Spec:** `docs/superpowers/specs/2026-08-17-stage-rail-and-responsive-design.md` (read it first; it carries the reasoning and the pixel budget). Amendment applied by this plan: the NOW colour line clamps to **three** lines (22px/30px), not two — the 216px panel has the room and a 140-char sentence at 22px sans in 658px needs it.
 
