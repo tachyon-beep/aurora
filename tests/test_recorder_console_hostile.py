@@ -1,6 +1,5 @@
 import json
-
-import pytest
+import signal
 
 import proxy
 import recorder_streams
@@ -142,6 +141,9 @@ def test_main_loop_survives_a_poll_fault(tmp_path, monkeypatch, capsys):
         def __init__(self, *args, **kwargs):
             pass
 
+        def shutdown(self):
+            pass
+
         def server_close(self):
             pass
 
@@ -158,19 +160,19 @@ def test_main_loop_survives_a_poll_fault(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(proxy, "UnixHTTPServer", FakeServer)
     monkeypatch.setattr(proxy.threading, "Thread", FakeThread)
 
-    class Stop(Exception):
-        pass
-
     sleeps = []
 
-    def stop_sleep(seconds):
+    def stop_wait(event, seconds):
         sleeps.append(seconds)
         if len(sleeps) == 2:
-            raise Stop
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+        return event.is_set()
 
-    monkeypatch.setattr(proxy.time, "sleep", stop_sleep)
-    with pytest.raises(Stop):
-        proxy.main()
+    previous_handler = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(proxy.threading.Event, "wait", stop_wait)
+    proxy.main()
+    assert signal.getsignal(signal.SIGTERM) is previous_handler
+    assert not (tmp_path / ".recorder-alive").exists()
     assert len(sleeps) == 2
     assert capsys.readouterr().err.count("poll fault") == 2
 

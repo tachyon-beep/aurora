@@ -26,8 +26,8 @@ esac
 # profile or compose setting reaches compose interpolation or a helper.
 if [ -z "${AURORA_VERIFY_SANITIZED:-}" ]; then
   set -- AURORA_VERIFY_SANITIZED=1
-  for name in HOME PATH VERIFY_HOSTS VERIFY_STUB_PORT VERIFY_STAGE_STREAM_PORT \
-      VERIFY_STAGE_CONSOLE_PORT VERIFY_VIEWER_PORT VERIFY_PARENT; do
+  for name in HOME PATH VERIFY_HOSTS VERIFY_STUB_PORT VERIFY_LOCAL_PORT \
+      VERIFY_HTTPS_PORT VERIFY_PARENT; do
     eval "is_set=\${$name+set}"
     if [ "$is_set" = set ]; then
       eval "set -- \"\$@\" \"$name=\${$name}\""
@@ -39,8 +39,8 @@ fi
 # The marker alone proves nothing: whatever started this shell, its
 # environment may hold no name beyond those passed on above and those a shell
 # sets for itself. Names are printed, values never.
-allowed=" HOME PATH VERIFY_HOSTS VERIFY_STUB_PORT VERIFY_STAGE_STREAM_PORT"
-allowed="$allowed VERIFY_STAGE_CONSOLE_PORT VERIFY_VIEWER_PORT VERIFY_PARENT"
+allowed=" HOME PATH VERIFY_HOSTS VERIFY_STUB_PORT VERIFY_LOCAL_PORT"
+allowed="$allowed VERIFY_HTTPS_PORT VERIFY_PARENT"
 allowed="$allowed AURORA_VERIFY_SANITIZED PWD OLDPWD SHLVL _ "
 environment=$(env)
 while IFS= read -r line; do
@@ -113,6 +113,8 @@ esac
 stub_started=0
 stack_created=0
 scratch_owned=0
+VERIFY_TAG="verify-${VERIFY_ROOT##*.verify-}"
+verify_images=""
 
 # The fail-closed check's second project, on an empty volumes root.
 closed_compose() {
@@ -127,23 +129,25 @@ cleanup() {
     docker rm -f "$STUB_CONTAINER" >/dev/null 2>&1 || true
   fi
   if [ "$stack_created" = 1 ]; then
-    docker compose down --remove-orphans >/dev/null 2>&1 || true
-    closed_compose down --remove-orphans >/dev/null 2>&1 || true
+    docker compose down --volumes --remove-orphans >/dev/null 2>&1 || true
+    closed_compose down --volumes --remove-orphans >/dev/null 2>&1 || true
   fi
   # The services write as 65532 and a refused start may leave root-owned
   # directories, so the scratch tree goes from inside a container whose only
   # mount is the scratch root. rm -rf removes links as links and follows none.
   if [ "$scratch_owned" = 1 ]; then
     docker run --rm --network none --user 0 -v "$VERIFY_ROOT:/scratch" \
-      --entrypoint rm aurora-harness -rf /scratch/volumes /scratch/closed >/dev/null 2>&1 || true
+      --entrypoint rm "aurora-harness:$VERIFY_TAG" -rf /scratch/volumes /scratch/closed >/dev/null 2>&1 || true
   fi
+  for image in $verify_images; do
+    docker image rm "$image" >/dev/null 2>&1 || true
+  done
   rm -rf "$VERIFY_ROOT" || echo "warning: could not remove $VERIFY_ROOT" >&2
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 export AURORA_VOLUMES_DIR="$VERIFY_ROOT/volumes"
-# An empty profile list keeps cloudflared, the one profiled service, out.
 if [ "$VERIFY_HOSTS" = 4 ]; then export AURORA_COLLECTION=saltmere; fi
 export COMPOSE_PROFILES=
 export COMPOSE_ENV_FILES="$VERIFY_ROOT/verify.env"
@@ -154,12 +158,8 @@ cat > "$COMPOSE_ENV_FILES" <<'EOF'
 SENSE_FEEDS=[]
 ELEVENLABS_API_KEY=
 ENABLE_SPEECH=
-STAGE_SUMMARY_API_KEY=
-STAGE_SUMMARY_BASE_URL=
 STREAM_BASE_URL=
 STREAM_API_KEY=
-TUNNEL_TOKEN=
-STAGE_CONSOLE_TOKEN=
 EOF
 
 # The stack runs VERIFY_HOSTS hosts: the base file plus the override for that
@@ -169,20 +169,17 @@ EOF
   "$VERIFY_HOSTS" > "$VERIFY_ROOT/override.yml"
 export COMPOSE_FILE="docker-compose.yml:$VERIFY_ROOT/override.yml"
 
-# Host ports for this run's stage and viewer, so verification can run
-# beside a live stack that already holds 8090/8091/8092.
-export STAGE_STREAM_PORT="${VERIFY_STAGE_STREAM_PORT:-8291}"
-export STAGE_CONSOLE_PORT="${VERIFY_STAGE_CONSOLE_PORT:-8292}"
-export VIEWER_HOST_PORT="${VERIFY_VIEWER_PORT:-8290}"
-# Each further host takes three ports from 8293 up, clear of every default
-# host port (8090 to 8282).
+# Only the verifier's loopback addresses are published. The gateway sees
+# the Docker bridge address for requests made from this host.
+export OBSERVER_LOCAL_PORT="${VERIFY_LOCAL_PORT:-8298}"
+export OBSERVER_HTTPS_PORT="${VERIFY_HTTPS_PORT:-8299}"
+export OBSERVER_LAN_IP=127.0.0.1
+export AURORA_LAN_CIDR=private_ranges
+export AURORA_SECRET_DIR="$AURORA_VOLUMES_DIR/private"
+export AURORA_EDGE_DATA="$AURORA_VOLUMES_DIR/edge"
 further_hosts=""
 n=2
 while [ "$n" -le "$VERIFY_HOSTS" ]; do
-  port=$((8293 + 3 * (n - 2)))
-  export "HOST${n}_VIEWER_HOST_PORT=$port"
-  export "HOST${n}_STAGE_STREAM_PORT=$((port + 1))"
-  export "HOST${n}_STAGE_CONSOLE_PORT=$((port + 2))"
   further_hosts="$further_hosts $n"
   n=$((n + 1))
 done
@@ -234,17 +231,24 @@ build_gib=$("$PY" -c 'import sys; sys.path.insert(0, "scripts"); import volume_i
 "$PY" scripts/build_garden.py --build-gib "$build_gib" --hosts "$VERIFY_HOSTS" >/dev/null
 
 echo "==> build"
-# Both builds write "aurora-harness", and the image's per-host mountpoints
-# (/llm/sockN, /llm/consoleN, /telemetryN) exist only for the hosts its
-# AURORA_HOSTS build argument names. The count is VERIFY_HOSTS, the count this
-# run's override and scratch layout are generated for, and every build site
-# passes it, so the image has a mountpoint for every host the stack below runs.
-# Only the harness Dockerfile declares the argument, so the other services
-# report it unconsumed; that warning is noise rather than failure. It must stay
-# on the whole-project build: narrowing it to a service list would leave the
-# remaining services unbuilt, and a second arg-free build would retag the
-# harness at the default count again.
-docker build -q --build-arg AURORA_HOSTS="$VERIFY_HOSTS" -t aurora-harness . >/dev/null
+# Keep disposable builds out of the deployment tags. Extra recorders use
+# the same image as the first, including when this script verifies one slot.
+{
+  echo 'services:'
+  for component in harness recorder diode video sense observer reviewer gateway; do
+    svc=$component
+    if [ "$component" = harness ]; then svc=agent; fi
+    echo "  $svc:"
+    echo "    image: aurora-$component:$VERIFY_TAG"
+    verify_images="$verify_images aurora-$component:$VERIFY_TAG"
+  done
+  for n in $further_hosts; do
+    echo "  recorder_$n:"
+    echo "    image: aurora-recorder:$VERIFY_TAG"
+  done
+} > "$VERIFY_ROOT/images.yml"
+export COMPOSE_FILE="$COMPOSE_FILE:$VERIFY_ROOT/images.yml"
+# The agent builds mountpoints for every slot. Recorders use their own slim image.
 docker compose build --build-arg AURORA_HOSTS="$VERIFY_HOSTS" >/dev/null
 
 echo "==> scratch volume layout"
@@ -264,9 +268,14 @@ for name in $names; do
   scratch_dirs="$scratch_dirs /scratch/volumes/$name/data"
 done
 mkdir -m 0755 "$AURORA_VOLUMES_DIR/sense" "$AURORA_VOLUMES_DIR/diode_camera" "$AURORA_VOLUMES_DIR/diode_video"
+mkdir -m 0700 "$AURORA_SECRET_DIR" "$AURORA_EDGE_DATA"
+"$PY" -c 'import secrets; print(secrets.token_urlsafe(24))' > "$AURORA_SECRET_DIR/observer_password"
+: > "$AURORA_SECRET_DIR/review_key"
+chmod 0644 "$AURORA_SECRET_DIR/observer_password" "$AURORA_SECRET_DIR/review_key"
+scratch_dirs="$scratch_dirs /scratch/volumes/edge"
 scratch_owned=1
 docker run --rm --network none --user 0 -v "$VERIFY_ROOT:/scratch" \
-  --entrypoint chown aurora-harness -h 65532:65532 $scratch_dirs /scratch/volumes/sense /scratch/volumes/diode_camera /scratch/volumes/diode_video
+  --entrypoint chown "aurora-harness:$VERIFY_TAG" -h 65532:65532 $scratch_dirs /scratch/volumes/sense /scratch/volumes/diode_camera /scratch/volumes/diode_video
 
 # The agent's bounded mount roots at this host count, from the manifest, and
 # the ones among them it can write.
@@ -287,13 +296,11 @@ agent_roots=$(agent_targets all)
 agent_writable=$(agent_targets writable)
 work_trees="/work"
 further_recorders=""
-further_stages=""
-expected_services="recorder agent diode sense video viewer stage stage_console"
+expected_services="recorder agent diode sense video observer reviewer gateway"
 for n in $further_hosts; do
   work_trees="$work_trees /work$n"
   further_recorders="$further_recorders recorder_$n"
-  further_stages="$further_stages stage_$n"
-  expected_services="$expected_services recorder_$n viewer_$n stage_$n stage_console_$n"
+  expected_services="$expected_services recorder_$n"
 done
 
 echo "==> create (network + containers, nothing started yet)"
@@ -310,7 +317,7 @@ docker run -d --name "$STUB_CONTAINER" \
   --log-driver json-file --log-opt max-size=10m --log-opt max-file=5 \
   -e "VERIFY_STUB_PORT=${VERIFY_STUB_PORT}" \
   -v "$(pwd)/scripts/verify_stub_llm.py:/verify_stub_llm.py:ro" \
-  --entrypoint python3 aurora-harness /verify_stub_llm.py >/dev/null
+  --entrypoint python3 "aurora-harness:$VERIFY_TAG" /verify_stub_llm.py >/dev/null
 i=0
 until docker exec "$STUB_CONTAINER" python3 -c "
 import urllib.request
@@ -327,12 +334,13 @@ echo "==> up"
 docker compose start >/dev/null
 sleep 6
 
-echo "==> every expected service runs, cloudflared is not started, each as 65532:65532"
+echo "==> every expected service runs, each as 65532:65532"
 running=$(docker compose ps --services --status running | sed '/^$/d' | sort)
 expected=$(printf '%s\n' $expected_services | sort)
 if [ "$running" != "$expected" ]; then
   echo "FAIL: the running services are not the expected ones:"
   printf '%s\n' "$running"
+  docker compose logs --no-color --tail 8 gateway observer reviewer
   exit 1
 fi
 for svc in $expected_services; do
@@ -355,11 +363,11 @@ for path in $work_trees $agent_writable; do
     echo "FAIL: the agent cannot write $path"; exit 1
   fi
 done
-for svc in stage $further_stages; do
-  if ! docker compose exec -T "$svc" sh -c 'echo x > /stage-state/.verify-probe && rm -f /stage-state/.verify-probe'; then
-    echo "FAIL: $svc cannot write /stage-state"; exit 1
-  fi
+for path in /index /samples /run/observer; do
+  docker compose exec -T observer sh -c 'echo x > "$1/.verify-probe" && rm -f "$1/.verify-probe"' sh "$path"
 done
+docker compose exec -T reviewer sh -c 'echo x > /editions/.verify-probe && rm -f /editions/.verify-probe'
+docker compose exec -T gateway test -w /data
 if ! docker compose exec -T sense sh -c 'echo x > /sense/.verify-probe && rm -f /sense/.verify-probe'; then
   echo "FAIL: sense cannot write /sense"; exit 1
 fi
@@ -482,7 +490,7 @@ if docker compose exec -T agent sh -c 'echo x > /sense/_probe' 2>/dev/null; then
   echo "FAIL: /sense is writable"; exit 1
 fi
 
-echo "==> sense shares no network with the viewer and is writing status.json"
+echo "==> sense has no network and is writing status.json"
 for pair in sense:camera video:video; do
   service=${pair%:*}
   socket_dir=/diode_${pair#*:}
@@ -538,18 +546,6 @@ if printf '%s\n' "$video_env" \
   | grep -Ev '^GPG_KEY=' \
   | grep -Eq '(KEY|TOKEN|SECRET|PASSWORD)='; then
   echo "FAIL: a credential is present in the video service environment"; exit 1
-fi
-
-echo "==> stage and stage_console (aurora-stage) do not mount the video volume"
-stage_cid=$(docker compose ps -q stage)
-[ -n "$stage_cid" ] || { echo "FAIL: stage container not running"; exit 1; }
-if docker inspect "$stage_cid" 2>/dev/null | grep -q '"Destination": "/video"'; then
-  echo "FAIL: stage mounts /video"; exit 1
-fi
-console_cid=$(docker compose ps -q stage_console)
-[ -n "$console_cid" ] || { echo "FAIL: stage_console container not running"; exit 1; }
-if docker inspect "$console_cid" 2>/dev/null | grep -q '"Destination": "/video"'; then
-  echo "FAIL: stage_console mounts /video"; exit 1
 fi
 
 echo "==> the video service publishes state.json"
@@ -719,13 +715,8 @@ with open('/transcripts/events.jsonl') as f:
 assert closes and closes <= opens, (len(opens), len(closes))
 "
 
-echo "==> stage snapshot carries stream lanes"
-curl -s http://127.0.0.1:${STAGE_STREAM_PORT}/api/stream | python3 -c "
-import json, sys
-snap = json.load(sys.stdin)
-names = [lane['name'] for lane in snap['lanes']]
-assert names and names[0] == 'core', names
-"
+echo "==> authenticated observer carries stream lanes and the private mounts are isolated"
+"$PY" scripts/verify_private.py "$VERIFY_HOSTS"
 
 # Allow a complete stub cycle (10 two-second turns), the 60-second pause
 # following a saved text reply and a little time for the process restart.
@@ -816,57 +807,13 @@ else
   echo "    skipped: ENABLE_SPEECH is set in this stack"
 fi
 
-echo "==> stage and stage_console (aurora-stage) do not mount the state volume"
-stage_cid=$(docker compose ps -q stage)
-[ -n "$stage_cid" ] || { echo "FAIL: stage container not running"; exit 1; }
-if docker inspect "$stage_cid" 2>/dev/null | grep -q '"Destination": "/state"'; then
-  echo "FAIL: stage mounts /state"; exit 1
-fi
-console_cid=$(docker compose ps -q stage_console)
-[ -n "$console_cid" ] || { echo "FAIL: stage_console container not running"; exit 1; }
-if docker inspect "$console_cid" 2>/dev/null | grep -q '"Destination": "/state"'; then
-  echo "FAIL: stage_console mounts /state"; exit 1
-fi
-
-echo "==> stream port refuses mutating methods"
-code=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:${STAGE_STREAM_PORT}/api/stream || true)
-[ "$code" = "405" ] || { echo "FAIL: stream port accepted POST ($code)"; exit 1; }
-
-echo "==> the console runs as stage_console, alone on its own network"
-# cloudflared joins the stream network, so nothing on it may serve the console
-# or hold its token. The console's only network is its own.
-console_cid=$(docker compose ps -q stage_console)
-[ -n "$console_cid" ] || { echo "FAIL: stage_console container not running"; exit 1; }
-stage_cid=$(docker compose ps -q stage)
-[ -n "$stage_cid" ] || { echo "FAIL: stage container not running"; exit 1; }
-console_nets=$(docker inspect "$console_cid" \
-  --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}')
-[ "$console_nets" = "${COMPOSE_PROJECT_NAME}_console " ] || {
-  echo "FAIL: stage_console is on networks: $console_nets"; exit 1
-}
-if docker port "$stage_cid" 8092 >/dev/null 2>&1; then
-  echo "FAIL: stage publishes the console port"; exit 1
-fi
-stage_env=$(docker inspect "$stage_cid" --format '{{range .Config.Env}}{{println .}}{{end}}')
-if printf '%s\n' "$stage_env" | grep -q '^STAGE_CONSOLE_TOKEN='; then
-  echo "FAIL: stage holds the console token"; exit 1
-fi
-printf '%s\n' "$stage_env" | grep -qx 'STAGE_ROLE=stream' || {
-  echo "FAIL: stage does not run as the stream page alone"; exit 1
-}
-
-echo "==> console fails closed without a token"
-# STAGE_CONSOLE_PORT is published by stage_console alone (checked above).
-code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${STAGE_CONSOLE_PORT}/api/roots || true)
-[ "$code" = "401" ] || [ "$code" = "403" ] || { echo "FAIL: console served without token ($code)"; exit 1; }
-
 echo "==> pump volume is mounted into the agent and nowhere else"
 agent_cid=$(docker compose ps -q agent)
 [ -n "$agent_cid" ] || { echo "FAIL: agent container not running"; exit 1; }
 if ! docker inspect "$agent_cid" 2>/dev/null | grep -q '"Destination": "/pump"'; then
   echo "FAIL: the agent does not mount /pump"; exit 1
 fi
-for svc in recorder diode sense video viewer stage stage_console; do
+for svc in recorder $further_recorders diode sense video observer reviewer gateway; do
   cid=$(docker compose ps -q "$svc" 2>/dev/null || true)
   [ -n "$cid" ] || continue
   if docker inspect "$cid" 2>/dev/null | grep -q '"Destination": "/pump"'; then
@@ -888,36 +835,35 @@ for f in README.md state.json; do
 done
 
 echo "==> a streamed completion relays incrementally and reports its usage"
-stream_sock=$(docker compose exec -T agent sh -c 'ls /llm/sock/*.sock 2>/dev/null | grep -v core.sock | head -1' | tr -d "\r")
-if [ -n "$stream_sock" ]; then
-  before=$(docker compose exec -T recorder sh -c 'grep -c "\"usage\"" /transcripts/events.jsonl 2>/dev/null || echo 0' | tr -d "\r")
-  docker compose exec -T agent python - "$stream_sock" <<'PY' || true
-import http.client, json, socket, sys
-
-class UDS(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__("localhost")
-        self._path = path
-
-    def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.connect(self._path)
-
-c = UDS(sys.argv[1])
-body = json.dumps({"messages": [{"role": "user", "content": "one word"}], "stream": True})
-c.request("POST", "/api/v1/chat/completions", body, {"Content-Type": "application/json"})
-r = c.getresponse()
-print("status", r.status, "te", r.getheader("Transfer-Encoding"))
-r.read()
-PY
-  sleep 3
-  after=$(docker compose exec -T recorder sh -c 'grep -c "\"usage\"" /transcripts/events.jsonl 2>/dev/null || echo 0' | tr -d "\r")
-  if [ "$after" -le "$before" ]; then
-    echo "    note: no new usage event; the stream may be rate limited or unconfigured"
-  fi
-else
-  echo "    skipped: no declared stream socket is bound"
-fi
+docker compose exec -T agent python - <<'CLIENT'
+import httpx, json, time
+from pathlib import Path
+console = Path("/llm/console/console.json")
+console.write_text(json.dumps({"enable_streams":True,"streams":{"relay":{"budget":1,"model":"stream-model"}}}))
+socket = Path("/llm/sock/relay.sock")
+for _ in range(30):
+    if socket.is_socket():
+        break
+    time.sleep(1)
+else:
+    raise SystemExit("The streaming test socket did not appear")
+payload = {"messages":[{"role":"user","content":"verify stream"}],"stream":True}
+with httpx.Client(transport=httpx.HTTPTransport(uds=str(socket)),base_url="http://localhost",timeout=20) as client:
+    with client.stream("POST","/api/v1/chat/completions",json=payload) as response:
+        response.raise_for_status()
+        assert response.headers["transfer-encoding"] == "chunked"
+        events = [line[6:] for line in response.iter_lines() if line.startswith("data: ")]
+assert events[-1] == "[DONE]"
+assert json.loads(events[0])["choices"][0]["delta"]["content"] == "one"
+assert json.loads(events[-2])["usage"]["total_tokens"] == 2
+console.write_text('{"streams":{}}')
+CLIENT
+docker compose exec -T recorder python - <<'RECORDER'
+import json
+with open("/transcripts/events.jsonl") as stream:
+    events = [json.loads(row) for row in stream if row.endswith("\n")]
+assert any(e["event"]=="close" and e["stream"]=="relay" and e["usage"]["total_tokens"]==2 for e in events)
+RECORDER
 
 echo "==> an empty volumes root refuses to start the agent"
 # A second project on a root holding no data/ directories, as a host looks
@@ -945,5 +891,57 @@ if [ -n "$(docker ps -a -q --filter "$closed_label")" ]; then
 else
   echo "    refused at create: no container was created"
 fi
+
+echo "==> rotate a drained transcript, restart its writer and retain the indexed evidence"
+docker compose stop recorder >/dev/null
+docker compose run --rm --no-deps -T --entrypoint python recorder -B -c '
+import proxy
+assert proxy.rotate_if_needed(proxy.TRANSCRIPT_FILE, max_bytes=1)
+'
+docker compose start recorder >/dev/null
+docker compose exec -T agent python -c '
+import httpx, time
+with httpx.Client(transport=httpx.HTTPTransport(uds="/llm/sock/core.sock"),
+                  base_url="http://localhost",timeout=20) as client:
+    for attempt in range(30):
+        try:
+            response = client.post("/api/v1/chat/completions",json={"model":"m","messages":[
+                {"role":"user","content":"after-rotation"}]})
+            response.raise_for_status()
+            break
+        except httpx.ConnectError:
+            time.sleep(1)
+    else:
+        raise SystemExit("Recorder did not resume")
+'
+echo "==> stopping the observer withdraws its socket and review heartbeat"
+test -s "$AURORA_VOLUMES_DIR/review_samples/data/heartbeat.json"
+docker compose exec -T gateway sh -ec 'test -S /run/observer/http.sock'
+docker compose stop observer >/dev/null
+docker compose exec -T gateway sh -ec 'test ! -e /run/observer/http.sock'
+test ! -e "$AURORA_VOLUMES_DIR/review_samples/data/heartbeat.json"
+docker compose start observer >/dev/null
+echo "==> restart the reviewer and verify a fresh sample with an offline review stub"
+docker compose restart reviewer >/dev/null
+"$PY" scripts/verify_private.py "$VERIFY_HOSTS" --rotated
+
+echo "==> capture the frozen experiment before tmpfs teardown"
+"$PY" scripts/capture_observer.py --freeze "$VERIFY_ROOT/snapshot"
+echo "==> compose down removes the private listeners and scheduler"
+docker rm -f "$STUB_CONTAINER" >/dev/null
+stub_started=0
+docker compose down --volumes --remove-orphans >/dev/null
+test -z "$(docker compose ps -aq)"
+test ! -e "$AURORA_VOLUMES_DIR/review_samples/data/heartbeat.json"
+test -f "$VERIFY_ROOT/snapshot/fleet.json"
+"$PY" scripts/verify_private.py "$VERIFY_HOSTS" "$VERIFY_ROOT/snapshot"
+test -s "$AURORA_VOLUMES_DIR/transcripts/data/agent_life_transcript.jsonl"
+"$PY" -c '
+import os, socket
+for name in ("OBSERVER_LOCAL_PORT","OBSERVER_HTTPS_PORT"):
+    with socket.socket() as client:
+        client.settimeout(2)
+        assert client.connect_ex(("127.0.0.1",int(os.environ[name]))) != 0, name
+'
 
 echo "ALL CONTAINER CHECKS PASSED"

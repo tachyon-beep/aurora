@@ -1,0 +1,15 @@
+FROM python:3.13-slim
+WORKDIR /opt/observer
+RUN mkdir -p /index /samples /editions /run/observer /evidence/shared/diode /evidence/shared/sense \
+    && for n in $(seq 1 20); do \
+         mkdir -p "/evidence/agent-$n/transcripts" "/evidence/agent-$n/telemetry"; \
+       done \
+    && chown -R 65532:65532 /index /samples /editions /run/observer /evidence \
+    && chmod 0750 /run/observer
+COPY aurora_history/ ./aurora_history/
+COPY stage/ ./stage/
+COPY review/__init__.py review/cameras.py review/evidence.py review/export.py review/live.py review/records.py review/server.py review/samples.py review/protocol.py review/editions.py ./review/
+COPY review/*.js review/*.css review/*.html review/*.svg ./review/
+COPY camera_catalog.json ./
+USER 65532:65532
+ENTRYPOINT ["python", "-B", "-u", "-m", "review.server", "--live", "--socket", "/run/observer/http.sock", "--password-file", "/run/secrets/observer_password", "--state", "/index", "--samples", "/samples"]

@@ -1,10 +1,4 @@
-"""Operator settings for the history page, read from the same `.env` as scripts/overview.py.
-
-The page runs on the operator's host beside overview.py and reuses its helpers (console
-ports and tokens, the host count, the summary endpoint) rather than reading `.env` a
-second way. Its own state lives under the operator's XDG state directory, outside the
-repository and every container volume.
-"""
+"""Operator settings for optional directory-based history inspection."""
 
 import os
 import sys

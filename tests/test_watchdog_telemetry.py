@@ -209,3 +209,38 @@ def test_mirror_failure_prints_one_line(tmp_path, monkeypatch, capsys):
     assert err.count("\n") == 1
     assert "telemetry mirror" in err
     assert "disk full" in err
+
+
+def test_recovery_waits_keep_the_work_mirror_live_without_extending_the_pause(monkeypatch):
+    from types import SimpleNamespace
+
+    clock = [0.0]
+    mirrors = []
+
+    def advance(duration):
+        clock[0] += duration
+
+    def mirror():
+        mirrors.append(clock[0])
+        advance(0.4)
+
+    monkeypatch.setattr(watchdog, "mirror_work", mirror)
+    monkeypatch.setattr(watchdog, "git_reset_all", lambda: None)
+    monkeypatch.setattr(watchdog, "clear_build_dir", lambda: None)
+    monkeypatch.setattr(watchdog, "file_hash", lambda _: "hash")
+    monkeypatch.setattr(
+        watchdog, "time", SimpleNamespace(sleep=advance, monotonic=lambda: clock[0])
+    )
+    for status, duration in [
+        (watchdog.EXIT_REPLY, 60),
+        (watchdog.EXIT_ENVIRONMENT, 60),
+        (watchdog.EXIT_DONE, 60),
+        (watchdog.EXIT_TERMINATED, 10),
+    ]:
+        clock[0] = 0
+        mirrors.clear()
+        action, *_ = watchdog.plan_recovery(status, [], [], [], 0)
+        watchdog.apply_recovery(action, status, "hash")
+        assert clock[0] == duration
+        assert mirrors and mirrors[0] == 0
+        assert max(b - a for a, b in zip(mirrors, mirrors[1:] + [duration], strict=True)) <= 6

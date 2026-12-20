@@ -31,7 +31,7 @@ def _memo_key(work_dir, paths):
         dir_mtime = os.stat(os.path.join(work_dir, "tombstones")).st_mtime_ns
     except OSError:
         dir_mtime = None
-    return (dir_mtime, len(paths), paths[-1] if paths else None)
+    return (os.fspath(work_dir), dir_mtime, len(paths), paths[-1] if paths else None)
 
 
 def record_book(work_dir, transcript_path=None, now=None):

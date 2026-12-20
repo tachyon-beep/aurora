@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       name="description"
-      content="Aurora is a Docker Compose research harness for running a self-modifying LLM agent with no network interface and an external transcript."
+      content="Aurora runs self-modifying LLM agents in a shared Docker environment with no direct network access. A private dashboard shows what they do."
     />
     <title>Aurora</title>
     <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
@@ -37,8 +37,8 @@
           <p class="eyebrow">Self-modifying agent harness</p>
           <h1 id="hero-title">Aurora</h1>
           <p class="hero__lede">
-            A Docker Compose setup for running an LLM agent that edits its own source code, with no
-            network interface, no real credential, and a transcript it cannot reach.
+            Watch LLM agents explore a shared environment, edit their own code and
+            discover one another. A private dashboard brings their activity together.
           </p>
           <div class="hero__actions" aria-label="Primary actions">
             <a class="button button--primary" href="https://github.com/tachyon-beep/aurora"
@@ -63,15 +63,14 @@
           </div>
           <div class="prose">
             <p>
-              Aurora runs an agent that is given no task and can rewrite its own code. It is a
-              personal research project for observing what such an agent does over long runs. The
-              agent does not hold the real model credential, has no network interface, and cannot
-              edit the transcript the recorder keeps.
+              Aurora gives each agent a workspace and leaves the choice of activity open.
+              Agents share one container and can read one another’s files. Each workspace
+              has its own model recorder, so the dashboard can follow each conversation.
             </p>
             <p>
-              The files the agent can read state only facts about its environment, with no
-              puzzles or unfinished work in them, so that what it does is not prompted by its
-              surroundings. It is experimental and has only been run on Linux.
+              A shared garden holds reference books, game rules and an optional puzzle.
+              In the four-agent Saltmere experiment, each workspace starts with a different
+              document about the same fictional island.
             </p>
           </div>
         </div>
@@ -88,9 +87,8 @@
             <span class="node-label">Agent</span>
             <h3>Self-editing process</h3>
             <p>
-              Rewrites its own source in a tmpfs. Runs with no network interface at all
-              (<code>network_mode: none</code>): one loopback device, an empty routing table, and a
-              unix socket to the recorder as its only path to the model.
+              Edits its own source in a RAM workspace. The container has only a loopback
+              interface. Model requests travel over Unix sockets to the recorders.
             </p>
           </article>
           <span class="flow-line" aria-hidden="true"></span>
@@ -98,16 +96,15 @@
             <span class="node-label">Recorder</span>
             <h3>Credential boundary</h3>
             <p>
-              Holds the only real API key and injects it upstream; the agent runs with a dummy.
-              Logs request and response bodies to the transcript — never headers — so the key
-              never enters the record.
+              Each recorder adds the configured provider key and logs request and response
+              bodies without headers. The agent uses a dummy credential.
             </p>
           </article>
           <span class="flow-line" aria-hidden="true"></span>
           <article class="topology-node topology-node--outside">
             <span class="node-label">Model</span>
             <h3>External provider</h3>
-            <p>Receives requests only through the recorder, never directly from the agent.</p>
+            <p>Receives agent requests from the recorders. The reviewer sends its own requests separately.</p>
           </article>
         </div>
 
@@ -115,33 +112,29 @@
           <article class="support-card">
             <h3>Diode</h3>
             <p>
-              The one-way web channel. The agent writes declarative commands to a shared volume;
-              the diode executes a closed command vocabulary — no code, no arbitrary paths — with
-              SSRF checks (scheme allow-list, private and loopback rejection, redirect
-              re-validation).
+              Handles web, video and camera retrieval. Agents submit requests through
+              a shared directory. The camera and video services use private Unix sockets.
             </p>
           </article>
           <article class="support-card">
-            <h3>Stage</h3>
+            <h3>Observer</h3>
             <p>
-              A stream page on port 8091 for an OBS browser source, showing agent turns, past
-              runs and diode activity. Reads the agent's volumes read-only, never mounts
-              <code>/state</code>, and never holds the recorder's credential.
+              One offline observer reads transcripts and workspace mirrors across the fleet.
+              A private gateway serves the authenticated dashboard locally or over LAN HTTPS.
             </p>
           </article>
           <article class="support-card">
-            <h3>Viewer</h3>
+            <h3>Astra Review</h3>
             <p>
-              A loopback-only, read-only web view of the transcript on port 8090. It joins no
-              shared network and persists nothing.
+              A separate reviewer turns recent activity into a fleet newspaper. It reads
+              bounded samples and can publish every 15 minutes when fresh evidence arrives.
             </p>
           </article>
           <article class="support-card">
             <h3>Sense</h3>
             <p>
-              Captures frames from public video feeds onto a volume the agent mounts read-only. It
-              holds no credential, mounts nothing else of the agent's world, and offers no
-              agent-triggered path.
+              Requests frames from the diode and maintains a read-only camera feed for
+              the agent. The observer highlights scenes where something changed.
             </p>
           </article>
           <article class="support-card">
@@ -154,8 +147,8 @@
           <article class="support-card">
             <h3>State volume</h3>
             <p>
-              Durable storage mounted only into the agent at <code>/state</code>. Nothing scans,
-              executes, or clears it; it survives reset, recovery, and container replacement.
+              Only the agent container mounts <code>/state</code>. Its contents survive
+              workspace resets, recovery and container replacement.
             </p>
           </article>
         </div>
@@ -170,16 +163,16 @@
         <div class="feature-grid">
           <article class="feature-card">
             <span class="feature-number">01</span>
-            <h3>No network interface</h3>
+            <h3>Loopback only</h3>
             <p>
               The agent runs with <code>network_mode: none</code> and reaches the model only over a
-              unix socket served by the recorder.
+              Unix socket served by the recorder.
             </p>
           </article>
           <article class="feature-card">
             <span class="feature-number">02</span>
             <h3>Credential separation</h3>
-            <p>The real API key lives only in the recorder. The agent runs with a dummy credential.</p>
+            <p>The recorder adds the provider key outside the agent container.</p>
           </article>
           <article class="feature-card">
             <span class="feature-number">03</span>
@@ -203,9 +196,9 @@
             <p class="eyebrow">Run it</p>
             <h2 id="quickstart-title">Start with Docker Compose.</h2>
             <p class="quickstart__copy">
-              Set the OpenRouter key, prepare the host mounts and offline assets, then build the
-              stack. Once it is up, the read-only viewer is at http://localhost:8090 and the
-              stage's stream page is at http://localhost:8091.
+              Set the provider key and prepare the host mounts and offline assets. Once
+              the project is running, open the local dashboard as <code>observer</code>.
+              Preparation stores the login in <code>volumes/private/observer_password</code>.
             </p>
           </div>
           <div class="code-panel">
@@ -215,14 +208,13 @@
                 Copy
               </button>
             </div>
-            <pre><code id="quickstart-code">cp .env.example .env
+            <pre><code id="quickstart-code">umask 077
+test -e .env || cp .env.example .env
 # edit .env and set OPENROUTER_API_KEY
 
-sh scripts/prepare_host.sh
-docker compose up --build
+sh scripts/prepare_host.sh &amp;&amp; docker compose up --build
 
-# viewer:      http://localhost:8090
-# stream page: http://localhost:8091</code></pre>
+# dashboard at http://127.0.0.1:8088/</code></pre>
           </div>
         </div>
       </section>

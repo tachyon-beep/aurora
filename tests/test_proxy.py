@@ -1895,7 +1895,7 @@ def test_a_rotation_that_runs_out_of_space_commits_nothing_and_keeps_earlier_arc
     assert "Error rotating transcript: [Errno 28]" in capsys.readouterr().err
 
 
-def test_the_only_removals_in_the_recorder_are_its_own_temporary_and_socket_files():
+def test_the_recorder_only_removes_its_own_temp_socket_and_heartbeat_files():
     import ast
 
     tree = ast.parse(open(proxy.__file__, encoding="utf-8").read())
@@ -1909,6 +1909,12 @@ def test_the_only_removals_in_the_recorder_are_its_own_temporary_and_socket_file
             and isinstance(node.func, ast.Attribute)
             and node.func.attr in {"remove", "unlink", "rmtree", "rmdir", "truncate"}
         ):
+            if function == "main" and isinstance(node.args[0], ast.Call):
+                assert node.func.attr == "unlink"
+                assert (
+                    ast.unparse(node.args[0]) == "os.path.join(TRANSCRIPT_DIR, '.recorder-alive')"
+                )
+                return
             removals.append((function, node.func.attr))
         for child in ast.iter_child_nodes(node):
             visit(child, function)

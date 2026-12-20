@@ -30,7 +30,7 @@ from stage.data import parse_epoch
 from tests.test_history_api import Host, get, request, serving
 
 SITE = Path(__file__).resolve().parent.parent / "aurora_history" / "site"
-CHROME = Path("/usr/bin/google-chrome")
+CHROME = Path(os.environ.get("AURORA_TEST_CHROME", "/usr/bin/google-chrome"))
 SCRIPTS = sorted(SITE.glob("*.js"))
 TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -1539,9 +1539,11 @@ def test_keyboard_paging_keeps_focus_in_the_navigator(tmp_path):
             driven = _open(browser, server, "")
             driven.run(
                 f"""
-                const slot = await until(() => document.querySelector('#tree .tr[data-slot="later"]'));
+                const slot = () => document.querySelector('#tree .tr[data-slot="later"]');
+                await until(slot);
                 await wait(300);
-                slot.focus();
+                // The initial workspace render can replace the first row we saw.
+                (await until(slot)).focus();
                 {_failing("/api/turns")}
                 return 1;
                 """
@@ -1987,6 +1989,7 @@ def test_choosing_a_life_in_overview_moves_the_position_and_its_link(served, pag
 
 RESULT_STATE = """
 const insp = document.getElementById("insp");
+if (!insp) return null;
 const result = [...insp.querySelectorAll(".ifield")].find((f) => f.querySelector("h3").textContent === "Result");
 return result && JSON.stringify({
   meta: result.querySelector(".ifh .dim").textContent,
@@ -2008,7 +2011,7 @@ def test_back_and_pin_links_keep_a_fields_loaded_pages(tmp_path):
             read = json.loads(
                 driven.run(
                     """
-                    const insp = document.getElementById("insp");
+                    const insp = await until(() => document.getElementById("insp"));
                     const more = () => [...insp.querySelectorAll("button")]
                       .find((b) => b.textContent.startsWith("Load more") && !b.hidden);
                     for (let i = 0; i < 2; i += 1) {

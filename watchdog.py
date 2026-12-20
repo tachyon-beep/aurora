@@ -411,6 +411,16 @@ def reap_children(agent):
                 agent.returncode = status
 
 
+def pause_with_telemetry(seconds):
+    """Keep mirroring during a normal pause, counting copy time towards its duration."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        mirror_work()
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(MIRROR_INTERVAL_SECONDS, remaining))
+
+
 def apply_recovery(action, ret, own_hash):
     """Carry out one recovery action and return the watchdog's own file hash.
 
@@ -422,9 +432,9 @@ def apply_recovery(action, ret, own_hash):
         git_reset_all()
         clear_build_dir()
         own_hash = file_hash(WATCHDOG_FILE)
-        time.sleep(60 if ret == EXIT_DONE else 10)
+        pause_with_telemetry(60 if ret == EXIT_DONE else 10)
     elif action == "pause":
-        time.sleep(ENVIRONMENT_PAUSE_SECONDS)
+        pause_with_telemetry(ENVIRONMENT_PAUSE_SECONDS)
     elif action == "restart":
         pass
     elif action == "tier1":

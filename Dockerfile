@@ -36,10 +36,6 @@ COPY --chown=appuser:appuser llm_console_seed.json /usr/local/share/aurora/llm_c
 # The process scheduler, started by the entrypoint. Outside /opt/agent for the
 # same reason as the console seed above.
 COPY --chown=appuser:appuser pump.py /usr/local/bin/pump.py
-# The recorder's sources. They ship in this image because the recorder reuses
-# it; they live outside /opt/agent so they are not copied into /work. Both land
-# in one directory because proxy.py imports recorder_streams from its own.
-COPY --chown=appuser:appuser proxy.py recorder_streams.py recorder_responses.py /usr/local/lib/aurora/
 COPY --chown=appuser:appuser garden_export/ /garden/
 COPY seeds/saltmere/ /usr/local/share/aurora/saltmere/
 COPY seeds/press.md /usr/local/share/aurora/press.md
@@ -55,8 +51,8 @@ RUN ln -s /diode/press /press
 # it; changing AURORA_HOSTS therefore needs a rebuild, as the stream allow-lists
 # already do.
 ARG AURORA_HOSTS=1
-RUN mkdir -p /diode /transcripts /state /telemetry /llm/sock /llm/console /build /vendor /corpus /sense /pump /video \
-    && chown appuser:appuser /diode /transcripts /state /telemetry /llm /llm/sock /llm/console /build /pump /video /sense \
+RUN mkdir -p /diode /state /telemetry /llm/sock /llm/console /build /vendor /corpus /sense /pump /video \
+    && chown appuser:appuser /diode /state /telemetry /llm /llm/sock /llm/console /build /pump /video /sense \
     && n=2 \
     && while [ "$n" -le "$AURORA_HOSTS" ]; do \
          mkdir -p "/llm/sock$n" "/llm/console$n" "/telemetry$n" || exit 1; \

@@ -8,10 +8,11 @@ import subprocess
 from pathlib import Path
 
 if __package__:
-    from . import build_compose, volume_images
+    from . import build_compose, prepare_observer, volume_images
     from .build_console_seed import env_value, source_path
 else:
     import build_compose
+    import prepare_observer
     import volume_images
     from build_console_seed import env_value, source_path
 
@@ -45,6 +46,7 @@ def main() -> None:
         if not path.is_dir():
             raise SystemExit(f"Missing input directory {path}")
     hosts = build_compose.host_count(source)
+    prepare_observer.prepare(source)
     create_run(run, hosts)
     print(f"Prepared {run} for {hosts} agents")
 

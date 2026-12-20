@@ -28,9 +28,9 @@ def test_the_emitted_text_is_the_block_the_reader_parses() -> None:
     assert parsed["a"]["logging"] == build_compose.LOGGING
 
 
-def test_every_base_service_carries_the_block_cloudflared_included() -> None:
+def test_every_base_service_carries_the_block_gateway_included() -> None:
     services = compose_text.services(_base())
-    assert "cloudflared" in services
+    assert "gateway" in services
     for name, body in services.items():
         assert body.get("logging") == build_compose.LOGGING, name
 
@@ -38,11 +38,7 @@ def test_every_base_service_carries_the_block_cloudflared_included() -> None:
 @pytest.mark.parametrize("count", range(2, 9))
 def test_every_merged_service_carries_the_block(count: int) -> None:
     services = compose_text.merged(_base(), build_compose.build_text(count))
-    assert {
-        f"{role}_{n}"
-        for role in ("recorder", "viewer", "stage", "stage_console")
-        for n in range(2, count + 1)
-    } <= set(services)
+    assert {f"{role}_{n}" for role in ("recorder",) for n in range(2, count + 1)} <= set(services)
     for name, body in services.items():
         assert body.get("logging") == build_compose.LOGGING, name
 
@@ -50,7 +46,7 @@ def test_every_merged_service_carries_the_block(count: int) -> None:
 @pytest.mark.parametrize("count", range(2, 9))
 def test_every_generated_service_writes_the_block_itself(count: int) -> None:
     generated = compose_text.services(build_compose.build_text(count))
-    patched = {"agent", "recorder"}
+    patched = {"agent", "observer", "reviewer"}
     for name, body in generated.items():
         if name in patched or name.rsplit("_", 1)[-1].isdigit() is False:
             assert "logging" not in body, name

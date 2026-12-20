@@ -1,4 +1,4 @@
-"""Read agent records and artifacts through the operator's frozen experiment snapshot."""
+"""Read agent records and artifacts through scoped evidence mounts or a frozen snapshot."""
 
 import json
 import math
@@ -56,10 +56,10 @@ class RecordResponse:
         return cls(status, "application/json", encoded, len(encoded))
 
     @classmethod
-    def attachment(cls, body, name):
+    def attachment(cls, body, name, *, size=None):
         # Only generated field names or a URL-encoded filesystem name enter headers.
         disp = "attachment; filename*=UTF-8''" + quote(name, safe="", errors="replace")
-        length = len(body) if isinstance(body, bytes) else os.fstat(body.fileno()).st_size
+        length = len(body) if size is None else size
         return cls(200, "application/octet-stream", body, length, {"Content-Disposition": disp})
 
 
@@ -88,6 +88,7 @@ class ReviewIndexer(Indexer):
 class Records:
     def __init__(self, snapshot_dir, state_dir, agent_count, source_factory=None):
         self.snapshot = Path(snapshot_dir).resolve() if snapshot_dir is not None else None
+        self.live = source_factory is not None
         self.captured_at = None
         self.blog_enabled = {}
         if self.snapshot is not None and source_factory is None:
@@ -131,7 +132,12 @@ class Records:
         with closing(runtime.store.connect()) as conn:
             previous = runtime.status.get("cache_cursor", 0)
             cursor, totals = Records._usage(conn, previous, runtime.status.get("cache"))
-        runtime.status = host_status(result) | {"cache_cursor": cursor, "cache": totals}
+        runtime.status = host_status(result) | {
+            "cache_cursor": cursor,
+            "cache": totals,
+            "live_complete": result["live_complete"],
+            "observed_at": time.time(),
+        }
 
     @staticmethod
     def _usage(conn, cursor=0, previous=None):
@@ -166,6 +172,8 @@ class Records:
         shared = self.snapshot / "shared"
         roots = {name: base / name for name in ("telemetry", "transcripts", "stage_state")}
         roots.update({name: shared / name for name in ("diode", "sense", "video")})
+        if self.live:
+            del roots["stage_state"], roots["video"]
         roots["work"] = base / "telemetry/work"
         return {
             name: path
@@ -179,7 +187,7 @@ class Records:
         }
 
     def get(self, agent, route, params):
-        runtime = self.runtimes.get(agent)
+        runtime = self.runtimes.get(agent) if type(agent) is int else None
         if runtime is None:
             return RecordResponse.json({"error": "agent_not_found"}, 404)
         try:
@@ -363,7 +371,7 @@ class Records:
         if route == "browse":
             if not os.path.isdir(target):
                 raise views.NotFound("directory_not_found")
-            return RecordResponse.json({"entries": browse.list_directory(target)})
+            return RecordResponse.json({"entries": browse.list_directory(target, root=root)})
         mime = MEDIA_TYPES.get(Path(target).suffix.lower())
         if route == "media" and not mime:
             raise views.NotFound("unsupported_media")
@@ -374,13 +382,24 @@ class Records:
             return RecordResponse.json(
                 browse.read_text_preview(handle, tail=params.get("tail") == "1")
             )
+        size = os.fstat(handle.fileno()).st_size
+        limit = 512 * 2**20
+        if route == "media":
+            limit = 32 * 2**20
+            if params["root"] == "sense":
+                limit = sensecam.FRAME_MAX_BYTES
+            elif params["root"] == "diode" and path.startswith("spoken/"):
+                limit = 4_000_000
+        if size > limit:
+            handle.close()
+            return RecordResponse.json({"error": "file_too_large"}, 413)
         if route == "download":
-            return RecordResponse.attachment(handle, os.path.basename(target))
+            return RecordResponse.attachment(handle, os.path.basename(target), size=size)
         return RecordResponse(
             200,
             mime,
             handle,
-            os.fstat(handle.fileno()).st_size,
+            size,
             {"Content-Security-Policy": "default-src 'none'; sandbox"},
         )
 
@@ -389,7 +408,7 @@ class Records:
             result = diag.volume_usage({k: str(v) for k, v in roots.items()})
             for row in result["volumes"]:
                 row["path"] = row["name"]
-            return result | {"basis": "snapshot filesystem"}
+            return result | {"basis": "live filesystem" if self.live else "snapshot filesystem"}
         if route not in {
             "diag/streams",
             "diag/stream",

@@ -180,12 +180,21 @@ def _count_lines(path):
         return _count_lines_locked(path)
 
 
+def transcript_identity(handle, scanned):
+    """Check both replacement and truncate-in-place rotation between observations."""
+    info = os.fstat(handle.fileno())
+    return info.st_dev, info.st_ino, os.pread(handle.fileno(), min(scanned, 1024), 0)
+
+
 def _count_lines_locked(path):
-    scanned, count, ends_with_newline = _line_count_state.get(path, (0, 0, True))
+    scanned, count, ends_with_newline, identity = _line_count_state.get(path, (0, 0, True, None))
     try:
-        if os.path.getsize(path) < scanned:
-            scanned, count, ends_with_newline = 0, 0, True
         with open(path, "rb") as f:
+            if (
+                os.fstat(f.fileno()).st_size < scanned
+                or transcript_identity(f, scanned) != identity
+            ):
+                scanned, count, ends_with_newline = 0, 0, True
             f.seek(scanned)
             while True:
                 chunk = f.read(1_048_576)
@@ -194,10 +203,11 @@ def _count_lines_locked(path):
                 count += chunk.count(b"\n")
                 scanned += len(chunk)
                 ends_with_newline = chunk.endswith(b"\n")
+            identity = transcript_identity(f, scanned)
     except OSError:
         pass
     else:
-        _line_count_state[path] = (scanned, count, ends_with_newline)
+        _line_count_state[path] = (scanned, count, ends_with_newline, identity)
     if scanned > 0 and not ends_with_newline:
         return count + 1
     return count

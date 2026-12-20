@@ -28,19 +28,25 @@ EXCERPT_CAP = 1600
 POLL_SECONDS = 5
 
 _LOCK = threading.Lock()
-_MEMO = {"key": None, "lines": None, "edit": None}
+
+
+def edit_state():
+    return {"key": None, "lines": None, "edit": None}
+
+
+_MEMO = edit_state()
 _START_LOCK = threading.Lock()
 _THREAD = None
 _STARTED = False
 
 
-def cached_edit():
+def cached_edit(memo=_MEMO):
     """A copy of the most recently observed edit, or None. Never reads a file."""
     with _LOCK:
-        return _current_edit()
+        return _current_edit(memo)
 
 
-def latest_edit(work_dir, now=None):
+def latest_edit(work_dir, now=None, *, memo=_MEMO):
     """Observe work_dir/agent.py once and return the most recent edit, or None.
 
     Observes through data.contained_file. The first observation records state
@@ -52,28 +58,28 @@ def latest_edit(work_dir, now=None):
     """
     path = data.contained_file(work_dir, os.path.join(work_dir, "agent.py"))
     if path is None:
-        return cached_edit()
+        return cached_edit(memo)
     key = _key(path)
     with _LOCK:
-        if key is None or key == _MEMO["key"]:
-            return _current_edit()
-        previous = _MEMO["lines"]
+        if key is None or key == memo["key"]:
+            return _current_edit(memo)
+        previous = memo["lines"]
     lines = _read_lines(work_dir, path)
     if lines is None:
-        return cached_edit()
+        return cached_edit(memo)
     edit = None
     if previous is not None:
         edit = _describe(previous, lines, now)
         if edit is not None:
             edit["restored"] = lines == _seed_lines(work_dir)
     with _LOCK:
-        if _MEMO["lines"] is not previous:
-            return _current_edit()
+        if memo["lines"] is not previous:
+            return _current_edit(memo)
         if edit is not None:
-            _MEMO["edit"] = edit
-        _MEMO["key"] = key
-        _MEMO["lines"] = lines
-        return _current_edit()
+            memo["edit"] = edit
+        memo["key"] = key
+        memo["lines"] = lines
+        return _current_edit(memo)
 
 
 def _seed_lines(work_dir):
@@ -84,9 +90,9 @@ def _seed_lines(work_dir):
     return _read_lines(work_dir, seed)
 
 
-def _current_edit():
+def _current_edit(memo):
     """A copy of the stored edit, or None. Callers hold _LOCK."""
-    edit = _MEMO["edit"]
+    edit = memo["edit"]
     return dict(edit) if edit is not None else None
 
 

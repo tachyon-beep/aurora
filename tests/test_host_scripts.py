@@ -1017,6 +1017,7 @@ def test_prepare_host_creates_every_image_before_the_garden(tmp_path) -> None:
         "build_garden.py",
         "build_console_seed.py",
         "build_compose.py",
+        "prepare_observer.py",
         "volume_images.py fstab",
         "volume_images.py check",
     ]

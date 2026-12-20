@@ -126,39 +126,26 @@ def test_no_dockerfile_copy_names_a_human_doc(name):
 
 
 RECORDER_SOURCES = ["proxy.py", "recorder_streams.py", "recorder_responses.py"]
-RECORDER_DIRECTORY = "/usr/local/lib/aurora"
 
 
-def test_the_recorder_sources_ship_outside_the_agent_workspace():
-    # The entrypoint copies /opt/agent into /work, so a source placed there would
-    # become a file in the agent's own tree. Both land in one directory because
-    # proxy.py imports recorder_streams from its own.
-    text = (ROOT / "Dockerfile").read_text(encoding="utf-8").replace("\\\n", " ")
-    recorder_copies = []
-    for line in text.splitlines():
-        if not line.startswith("COPY "):
-            continue
-        words = [word for word in line.split()[1:] if not word.startswith("--")]
-        sources, destination = words[:-1], words[-1]
-        if any(name in sources for name in RECORDER_SOURCES):
-            recorder_copies.append((sources, destination))
-        if destination.startswith("/opt/agent"):
-            for name in RECORDER_SOURCES:
-                assert name not in sources, name
-    assert recorder_copies == [(RECORDER_SOURCES, RECORDER_DIRECTORY + "/")]
+def test_recorder_image_is_separate_and_contains_only_its_own_sources():
+    agent = (ROOT / "Dockerfile").read_text()
+    recorder = (ROOT / "Dockerfile.recorder").read_text()
+    assert not any(name in agent for name in RECORDER_SOURCES)
+    assert [line for line in recorder.splitlines() if line.startswith("COPY ")] == [
+        "COPY " + " ".join(RECORDER_SOURCES) + " ./"
+    ]
+    assert "WORKDIR /opt/recorder" in recorder
+    assert "USER 65532:65532" in recorder
+    assert 'ENTRYPOINT ["python", "-B", "-u", "proxy.py"]' in recorder
 
 
-def _entrypoint(body):
-    return body["entrypoint"]
-
-
-def test_every_recorder_entrypoint_runs_from_the_recorder_directory():
-    expected = ["python", f"{RECORDER_DIRECTORY}/proxy.py"]
-    base = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    assert _entrypoint(compose_text.services(base)["recorder"]) == expected
-    for count in range(2, build_compose.MAX_HOSTS + 1):
-        services = compose_text.services(build_compose.build_text(count))
-        recorders = [name for name in services if name.startswith("recorder_")]
-        assert len(recorders) == count - 1, count
-        for name in recorders:
-            assert _entrypoint(services[name]) == expected, (count, name)
+def test_every_recorder_inherits_the_slim_image_entrypoint():
+    base = (ROOT / "docker-compose.yml").read_text()
+    for count in range(1, build_compose.MAX_HOSTS + 1):
+        stack = compose_text.merged(base, build_compose.build_text(count))
+        recorders = [service for name, service in stack.items() if name.startswith("recorder")]
+        assert len(recorders) == count
+        for service in recorders:
+            assert service["image"] == "aurora-recorder" and "entrypoint" not in service
+            assert service["stop_grace_period"] == "330s"

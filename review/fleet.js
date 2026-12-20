@@ -262,7 +262,7 @@ function roster(view, rows) {
       add(c[1], "span", stats.last_epoch ? "Awaiting index" : "No activity recorded");
       timeLabel(c[2], stats.last_epoch);
     }
-    if (!s.stats) add(c[1], "small", "Stage unavailable", "warn");
+    if (a.error || !s.stats) add(c[1], "small", a.error || "Evidence unavailable", "warn");
     if (s.pulse?.buckets?.length) spark(c[5], s.pulse.buckets, max);
     else c[5].textContent = "Unavailable";
   }

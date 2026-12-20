@@ -73,9 +73,8 @@ class Kind(NamedTuple):
 
     mounts holds (role, target, read_only). Roles are the services that mount
     the volume: the base service for host 1 and <role>_n for each further host,
-    except the agent, which is one container whose mounts all belong to the
-    agent role. "{n}" in a target is the host suffix: empty for host 1 and the
-    host number otherwise.
+    except for the single agent, observer and reviewer. "{n}" is the host
+    suffix, empty for host 1. "{slot}" is the actual slot number.
     """
 
     name: str
@@ -99,8 +98,7 @@ KINDS: tuple[Kind, ...] = (
         (
             ("agent", "/diode", False),
             ("diode", "/diode", False),
-            ("stage", "/diode", True),
-            ("stage_console", "/diode", True),
+            ("observer", "/evidence/shared/diode", True),
         ),
     ),
     Kind("pump", "1G", "AURORA_PUMP_SIZE", SHARED, True, True, (("agent", "/pump", False),)),
@@ -123,8 +121,7 @@ KINDS: tuple[Kind, ...] = (
         True,
         (
             ("agent", "/telemetry{n}", False),
-            ("stage", "/telemetry", True),
-            ("stage_console", "/telemetry", True),
+            ("observer", "/evidence/agent-{slot}/telemetry", True),
         ),
     ),
     Kind(
@@ -136,9 +133,7 @@ KINDS: tuple[Kind, ...] = (
         True,
         (
             ("recorder", "/transcripts", False),
-            ("viewer", "/transcripts", True),
-            ("stage", "/transcripts", True),
-            ("stage_console", "/transcripts", True),
+            ("observer", "/evidence/agent-{slot}/transcripts", True),
         ),
     ),
     Kind(
@@ -160,13 +155,31 @@ KINDS: tuple[Kind, ...] = (
         (("agent", "/llm/sock{n}", True), ("recorder", "/llm/sock", False)),
     ),
     Kind(
-        "stage_state",
-        "256M",
-        "AURORA_STAGE_STATE_SIZE",
-        PER_HOST,
+        "observer_index",
+        "8G",
+        "AURORA_OBSERVER_INDEX_SIZE",
+        SHARED,
         False,
         True,
-        (("stage", "/stage-state", False),),
+        (("observer", "/index", False),),
+    ),
+    Kind(
+        "review_samples",
+        "64M",
+        "AURORA_REVIEW_SAMPLES_SIZE",
+        SHARED,
+        False,
+        True,
+        (("observer", "/samples", False), ("reviewer", "/samples", True)),
+    ),
+    Kind(
+        "review_editions",
+        "256M",
+        "AURORA_REVIEW_EDITIONS_SIZE",
+        SHARED,
+        False,
+        True,
+        (("observer", "/editions", True), ("reviewer", "/editions", False)),
     ),
 )
 
@@ -229,8 +242,7 @@ def mounts_for(role: str, n: int, count: int | None = None) -> list[tuple[str, s
 
     Each source is the interpolation placeholder for the image's data/
     directory, never a resolved path. A shared kind is mounted at every host by
-    the services each host has its own copy of; the agent is one container, so
-    its shared mounts belong to host 1 alone. count defaults to n.
+    the services each host has its own copy of; the singletons mount shared data only once. count defaults to n.
     """
     if count is None:
         count = n
@@ -240,7 +252,7 @@ def mounts_for(role: str, n: int, count: int | None = None) -> list[tuple[str, s
     entries = []
     for kind in KINDS:
         if kind.scope == SHARED:
-            if role == AGENT_ROLE and n > 1:
+            if role in {AGENT_ROLE, "observer", "reviewer"} and n > 1:
                 continue
             name = kind.name
         else:
@@ -248,7 +260,7 @@ def mounts_for(role: str, n: int, count: int | None = None) -> list[tuple[str, s
         for mount_role, target, read_only in kind.mounts:
             if mount_role == role:
                 source = f"{SOURCE_ROOT}/{name}/data"
-                entries.append((source, target.format(n=_host_suffix(n)), read_only))
+                entries.append((source, target.format(n=_host_suffix(n), slot=n), read_only))
     return entries
 
 

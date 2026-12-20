@@ -36,7 +36,7 @@ def test_named_volumes_preserve_mounts_and_access(tmp_path, monkeypatch, hosts):
         assert mounts.keys() == {v["target"] for v in service.get("volumes", [])}
         for original in service.get("volumes", []):
             mount = mounts[original["target"]]
-            if mount["target"] in ("/vendor", "/corpus"):
+            if name == "gateway" or mount["target"] in ("/vendor", "/corpus", "/run/observer"):
                 assert mount == original
                 continue
             path = Path(original["source"])
@@ -44,8 +44,8 @@ def test_named_volumes_preserve_mounts_and_access(tmp_path, monkeypatch, hosts):
             assert mount["source"] == (path.parent.name if path.name == "data" else path.name)
             assert mount.get("read_only", False) == original.get("read_only", False)
     if hosts > 1:
-        for name in ("agent", "recorder"):
-            assert named[name]["build"]["args"]["AURORA_HOSTS"] == str(hosts)
+        assert named["agent"]["build"]["args"]["AURORA_HOSTS"] == str(hosts)
+        assert "args" not in named["recorder"]["build"]
     assert named["agent"]["network_mode"] == "none"
 
 
@@ -68,8 +68,8 @@ def test_external_storage_keeps_all_writes_on_run_disk(tmp_path, monkeypatch, ho
     monkeypatch.setenv("AURORA_VOLUMES_DIR", str(run))
     stack = _compose(*files)
     assert stack.keys() == _compose(*files[:2]).keys()
-    for name in ("agent", "recorder"):
-        assert stack[name]["build"]["target"] == "runtime"
+    assert stack["agent"]["build"]["target"] == "runtime"
+    assert stack["recorder"]["build"]["dockerfile"] == "Dockerfile.recorder"
     runtime, bundled = (ROOT / "Dockerfile").read_text().split("FROM runtime AS bundled")
     assert "COPY books/" not in runtime
     assert "COPY books/ /books/" in bundled
@@ -82,6 +82,13 @@ def test_external_storage_keeps_all_writes_on_run_disk(tmp_path, monkeypatch, ho
     writers = set()
     for name, service in stack.items():
         for mount in service.get("volumes", []):
+            if mount["target"] == "/run/observer":
+                assert mount["type"] == "volume" and mount["source"] == "observer_socket"
+                assert name in {"gateway", "observer"}
+                continue
+            if name == "gateway":
+                assert mount["target"] in {"/etc/caddy/Caddyfile", "/data"}
+                continue
             assert mount["type"] == "bind"
             assert not mount.get("bind", {}).get("create_host_path")
             path = Path(mount["source"])

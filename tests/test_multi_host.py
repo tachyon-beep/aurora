@@ -146,28 +146,17 @@ def test_verification_runs_the_override_it_generates_into_its_scratch_root() -> 
     assert "docker-compose.override.yml" not in script
 
 
-def test_host_ports_are_offset_by_ten_per_host() -> None:
-    assert build_compose.ports(1) == (8090, 8091, 8092)
-    assert build_compose.ports(2) == (8100, 8101, 8102)
-    assert build_compose.ports(3) == (8110, 8111, 8112)
-
-
 def test_a_per_host_setting_falls_back_to_the_global_of_the_same_name() -> None:
     assert build_compose.fallback(2, "LLM_MODEL") == "${HOST2_LLM_MODEL:-${LLM_MODEL:-}}"
 
 
-def test_a_per_host_port_does_not_fall_back_to_the_global() -> None:
-    # The unsuffixed port variables belong to host 1; a fallback would collide.
-    assert build_compose.port_var(2, "VIEWER_HOST_PORT", 8100) == "${HOST2_VIEWER_HOST_PORT:-8100}"
-
-
-def test_two_hosts_generate_the_second_host_services() -> None:
-    text = build_compose.build_text(2)
-
-    for service in ("  recorder_2:", "  viewer_2:", "  stage_2:", "  stage_console_2:"):
-        assert service in text
-    for absent in ("  recorder_3:", "  viewer_3:", "  stage_3:", "  stage_console_3:"):
-        assert absent not in text
+def test_two_hosts_add_only_a_recorder_and_patch_the_shared_services():
+    assert set(compose_text.services(build_compose.build_text(2))) == {
+        "agent",
+        "observer",
+        "reviewer",
+        "recorder_2",
+    }
 
 
 def test_two_hosts_bind_the_second_host_images() -> None:
@@ -176,21 +165,17 @@ def test_two_hosts_bind_the_second_host_images() -> None:
         source for body in services.values() for source, _, _ in compose_text.mount_flags(body)
     }
 
-    for image in ("transcripts_2", "llm_sock_2", "llm_console_2", "telemetry_2", "stage_state_2"):
+    for image in ("transcripts_2", "llm_sock_2", "llm_console_2", "telemetry_2"):
         assert _image(image) in sources
 
 
 def test_three_hosts_generate_both_further_hosts() -> None:
     text = build_compose.build_text(3)
 
-    for service in (
-        "  recorder_2:",
-        "  recorder_3:",
-        "  stage_3:",
-        "  viewer_3:",
-        "  stage_console_3:",
-    ):
-        assert service in text
+    for n in (2, 3):
+        assert f"  recorder_{n}:" in text
+        assert f"/evidence/agent-{n}/transcripts" in text
+        assert f"/evidence/agent-{n}/telemetry" in text
 
 
 def test_the_second_recorder_carries_its_own_upstream_and_transcripts() -> None:
@@ -223,80 +208,15 @@ def test_each_generated_recorder_is_told_its_own_hosts_console() -> None:
         assert f"      AGENT_CONSOLE_FILE: /llm/console{n}/console.json\n" in environment
 
 
-def test_the_second_stage_reads_its_own_lineage_and_the_shared_diode() -> None:
-    text = build_compose.build_text(2)
-    block = _override_block(text, "stage_2")
-
-    assert _mounts(text, "stage_2") == [
-        (_image("diode"), "/diode", True),
-        (f"{SOURCE_ROOT}/sense", "/sense", True),
-        (_image("stage_state_2"), "/stage-state", False),
-        (_image("telemetry_2"), "/telemetry", True),
-        (_image("transcripts_2"), "/transcripts", True),
-    ]
-    assert "      SENSE_DIR: /sense\n" in block
-
-
-def test_the_second_stage_binds_its_ports_to_loopback_only() -> None:
-    # Host ports are unchanged by the console split: host 2's console is still
-    # on 8102, now published by stage_console_2 rather than by stage_2.
-    text = build_compose.build_text(2)
-
-    stage = _override_block(text, "stage_2")
-    console = _override_block(text, "stage_console_2")
-    assert '"127.0.0.1:${HOST2_STAGE_STREAM_PORT:-8101}:8091"' in stage
-    assert '"127.0.0.1:${HOST2_STAGE_CONSOLE_PORT:-8102}:8092"' in console
-    assert ":8092" not in stage
-    assert '"127.0.0.1:${HOST2_VIEWER_HOST_PORT:-8100}:8090"' in _override_block(text, "viewer_2")
-
-
-def test_each_generated_stage_serves_the_stream_page_alone() -> None:
-    text = build_compose.build_text(3)
-
-    for n in (2, 3):
-        environment = _environment(text, f"stage_{n}")
-        assert "      STAGE_ROLE: stream\n" in environment
-        assert "STAGE_CONSOLE_TOKEN" not in _override_block(text, f"stage_{n}")
-        assert "networks: [stream]" in _override_block(text, f"stage_{n}")
-
-
-def test_each_generated_console_carries_its_hosts_token_and_warning_threshold_and_nothing_else() -> (
-    None
-):
+def test_observer_has_only_public_slot_labels():
     services = compose_text.services(build_compose.build_text(3))
-
+    assert services["reviewer"]["environment"] == {"AURORA_HOSTS": "3"}
+    expected = {"AURORA_HOSTS": "3"}
     for n in (2, 3):
-        environment = services[f"stage_console_{n}"]["environment"]
-        assert environment == {
-            "STAGE_ROLE": "console",
-            "TRANSCRIPT_DIR": "/transcripts",
-            "DIODE_DIR": "/diode",
-            "TELEMETRY_DIR": "/telemetry",
-            "STAGE_CONSOLE_TOKEN": build_compose.fallback(n, "STAGE_CONSOLE_TOKEN"),
-            "AURORA_VOLUME_WARN_PERCENT": build_compose.fallback(n, "AURORA_VOLUME_WARN_PERCENT"),
-        }
-
-
-def test_each_generated_console_reads_its_own_lineage_and_the_shared_diode_read_only() -> None:
-    services = compose_text.services(build_compose.build_text(3))
-
-    for n in (2, 3):
-        mounts = compose_text.mount_flags(services[f"stage_console_{n}"])
-        assert sorted(mounts) == [
-            (_image("diode"), "/diode", True),
-            (_image(f"telemetry_{n}"), "/telemetry", True),
-            (_image(f"transcripts_{n}"), "/transcripts", True),
-        ]
-
-
-def test_each_generated_console_runs_from_the_stage_image_after_its_stage() -> None:
-    services = compose_text.services(build_compose.build_text(3))
-
-    for n in (2, 3):
-        console = services[f"stage_console_{n}"]
-        assert console["image"] == "aurora-stage"
-        assert "build" not in console
-        assert console["depends_on"] == [f"stage_{n}"]
+        for field in ("LLM_MODEL", "REASONING_EFFORT", "STAGE_PUBLISH_BLOG"):
+            default = "1" if field == "STAGE_PUBLISH_BLOG" else ""
+            expected[f"HOST{n}_{field}"] = build_compose.fallback(n, field, default)
+    assert services["observer"]["environment"] == expected
 
 
 def test_no_generated_service_reaches_the_state_volume() -> None:
@@ -448,20 +368,11 @@ def test_the_agent_environment_carries_each_hosts_cognition_knobs() -> None:
     assert "HOST2_REASONING_EFFORT: ${HOST2_REASONING_EFFORT:-${REASONING_EFFORT:-}}" in text
 
 
-def test_both_services_building_the_harness_image_get_the_host_count() -> None:
-    # The agent and the recorder share the aurora-harness image and both
-    # declare build:, so both must pass the same argument or whichever builds
-    # last owns the tag. An image built at the wrong count lacks the per-host
-    # mountpoints, and the capability-dropped entrypoint then dies seeding a
-    # root-owned console directory -- taking host 1 down with it.
-    #
-    # Asserted on each service's build.args section alone: the count is also an
-    # agent environment variable, so a check over the agent's whole block would
-    # pass with the build argument deleted.
+def test_only_agent_build_requires_the_count():
     text = build_compose.build_text(2)
-
     assert '        AURORA_HOSTS: "2"\n' in _build_args(text, "agent")
-    assert '        AURORA_HOSTS: "2"\n' in _build_args(text, "recorder")
+    assert "recorder" not in compose_text.services(text)
+    assert compose_text.services(text)["recorder_2"]["image"] == "aurora-recorder"
 
 
 def test_the_agent_service_is_never_given_a_network() -> None:
@@ -633,42 +544,12 @@ def test_two_hosts_resolve_to_a_configuration_compose_accepts(tmp_path) -> None:
     assert "target: /work" not in resolved  # /work is tmpfs, not a mount
 
 
-def test_every_generated_viewer_is_alone_on_its_own_network(tmp_path) -> None:
-    # CLAUDE.md: "the viewer is read-only, loopback-only, and on no shared
-    # network", and host 1's viewer "remains the sole occupant of the compose
-    # default network". A generated viewer left without a network would join
-    # the default one and falsify both.
-    override = tmp_path / "three.yml"
-    override.write_text(build_compose.build_text(3), encoding="utf-8")
-
-    try:
-        resolved = _compose_config("docker-compose.yml", str(override))
-    except ComposeUnavailable:
-        pytest.skip("docker compose config is not available in this environment")
-
-    on_default = [name for name, block in _service_blocks(resolved) if "      default:" in block]
-
-    assert on_default == ["viewer"], f"default network is shared with {on_default}"
-
-
-# ---------- containment, over the services the generator writes ----------
-#
-# Every other compose containment check in this suite reads docker-compose.yml,
-# which describes host 1 alone. The recorder, stage and viewer of each further
-# host are written by scripts/build_compose.py and are invisible to all of
-# them. These assert the same properties over the resolved configuration, so a
-# generated service inherits the guarantees its base service is held to.
-
 HOSTS = 3
 
 
 def _all_generated(services: dict) -> list[tuple[str, dict]]:
     """Every service the generator adds, in name order."""
-    found = [
-        (name, body)
-        for name, body in services.items()
-        if re.fullmatch(r"(?:recorder|stage|stage_console|viewer)_\d+", name)
-    ]
+    found = [(name, body) for name, body in services.items() if re.fullmatch(r"recorder_\d+", name)]
     assert found, "the resolved configuration has no generated services"
     return sorted(found, key=lambda item: item[0])
 
@@ -684,96 +565,24 @@ def test_no_generated_service_mounts_state_in_the_resolved_configuration() -> No
         assert "/state" not in _targets(body), f"{name} mounts /state"
 
 
-def test_no_generated_stage_mounts_the_video_or_pump_volume() -> None:
-    # Invariant 3: /video is mounted into the agent and the video service and
-    # nowhere else, in particular not the stage; the pump volume is the agent's
-    # alone. A generated stage is outward-facing, so either would publish a
-    # surface the invariants keep off an outward-facing page.
-    for name, body in _generated(_stack(HOSTS), "stage"):
-        mounted = _targets(body)
-        assert "/video" not in mounted, f"{name} mounts /video"
-        assert "/pump" not in mounted, f"{name} mounts /pump"
-
-
-def test_every_generated_stage_is_on_the_stream_network_alone() -> None:
-    # The stage is outward-facing and never holds the recorder's credential;
-    # joining egress would put it on the credentialed recorder's network.
-    for name, body in _generated(_stack(HOSTS), "stage"):
-        networks = sorted(body.get("networks") or {})
-        assert networks == ["stream"], f"{name} is on {networks}"
-
-
-def test_every_generated_console_is_the_sole_occupant_of_its_network() -> None:
-    # The console must share no network with cloudflared, which joins the
-    # stream network; each console's network is its own.
-    services = _stack(HOSTS)
-    consoles = _generated(services, "stage_console")
-    for name, body in consoles:
-        n = _host_number(name)
-        networks = sorted(body.get("networks") or {})
-        assert networks == [f"console_{n}"], f"{name} is on {networks}"
-        assert f"stage_{n}" in (body.get("depends_on") or {}), f"{name} does not wait on stage_{n}"
-
-    own = {f"console_{_host_number(name)}" for name, _ in consoles} | {"console"}
-    for name, body in services.items():
-        if re.fullmatch(r"stage_console(?:_\d+)?", name):
-            continue
-        shared = own & set(body.get("networks") or {})
-        assert not shared, f"{name} is on {sorted(shared)}"
-
-
-def test_nothing_on_the_stream_network_publishes_or_serves_the_console() -> None:
-    # cloudflared joins the stream network. It sits behind a profile, so the
-    # resolved configuration may omit it; the network's other occupants are
-    # what it could reach.
-    on_stream = [
-        (name, body)
-        for name, body in _stack(HOSTS).items()
-        if "stream" in (body.get("networks") or {})
-    ]
-    stages = sorted(name for name, _ in on_stream if re.fullmatch(r"stage(?:_\d+)?", name))
-    assert len(stages) == HOSTS, f"stream-page services on the stream network: {stages}"
-    for name, body in on_stream:
-        targets = {str(port.get("target")) for port in body.get("ports") or []}
-        assert "8092" not in targets, f"{name} publishes the console port"
-        environment = body.get("environment") or {}
-        assert "STAGE_CONSOLE_TOKEN" not in environment, f"{name} holds the console token"
-        if body.get("image") == "aurora-stage":
-            assert environment.get("STAGE_ROLE") == "stream", f"{name} serves the console"
-
-
 def test_every_generated_recorder_is_on_the_egress_network_alone() -> None:
     for name, body in _generated(_stack(HOSTS), "recorder"):
         networks = sorted(body.get("networks") or {})
         assert networks == ["egress"], f"{name} is on {networks}"
 
 
-def test_every_generated_viewer_is_the_sole_occupant_of_its_network() -> None:
+def test_resolved_private_stack_only_publishes_the_gateway():
     services = _stack(HOSTS)
-    viewers = _generated(services, "viewer")
-    for name, body in viewers:
-        networks = sorted(body.get("networks") or {})
-        assert networks == [name], f"{name} is on {networks}"
-
-    own = {name for name, _ in viewers}
-    for name, body in services.items():
-        if name in own:
-            continue
-        shared = own & set(body.get("networks") or {})
-        assert not shared, f"{name} is on {sorted(shared)}"
-
-
-def test_every_generated_service_publishes_only_on_loopback() -> None:
-    # The viewer is loopback-only and the stage console is never exposed
-    # through the tunnel; a published port with no host address binds every
-    # interface on the machine.
-    published = 0
-    for name, body in _all_generated(_stack(HOSTS)):
-        for port in body.get("ports") or []:
-            published += 1
-            address = port.get("host_ip")
-            assert address == "127.0.0.1", f"{name} publishes {port.get('published')} on {address}"
-    assert published == 3 * (HOSTS - 1), "a generated host stopped publishing its ports"
+    assert {name for name, body in services.items() if body.get("ports")} == {"gateway"}
+    assert {(p["host_ip"], p["target"]) for p in services["gateway"]["ports"]} == {
+        ("127.0.0.1", 8088),
+        ("127.0.0.1", 8089),
+    }
+    for n in range(1, HOSTS + 1):
+        suffix = "" if n == 1 else f"_{n}"
+        for evidence in ("telemetry", "transcripts"):
+            mount = _targets(services["observer"])[f"/evidence/agent-{n}/{evidence}"]
+            assert mount["read_only"] and mount["source"].endswith(f"/{evidence}{suffix}/data")
 
 
 def test_every_generated_service_keeps_a_read_only_root_and_drops_capabilities() -> None:
@@ -811,19 +620,6 @@ def test_every_generated_recorder_carries_the_base_recorders_whole_environment()
             assert ceiling in keys, f"{name} carries no {ceiling}"
 
 
-def test_every_generated_stage_and_viewer_carry_their_base_services_environment() -> None:
-    # The stage console requires STAGE_CONSOLE_TOKEN on every request; a
-    # generated console that lost the variable would refuse every request, and
-    # a generated stage that gained it would hold the token on the tunnel's
-    # network.
-    services = _stack(HOSTS)
-    for kind in ("stage", "stage_console", "viewer"):
-        base = set(services[kind].get("environment") or {})
-        for name, body in _generated(services, kind):
-            keys = set(body.get("environment") or {})
-            assert keys == base, f"{name} differs from {kind} by {sorted(keys ^ base)}"
-
-
 def test_each_recorder_is_pointed_at_its_own_console_in_the_resolved_configuration() -> None:
     # The recorder writes the console path into /llm/sock/README.md. Left at
     # the single-host default, host N's README would name host 1's console and
@@ -841,7 +637,7 @@ def test_every_generated_service_mounts_what_its_base_service_mounts() -> None:
     # Same paths, same writability. A generated service is a copy of one the
     # repository already guards, so it is held to that service's mounts.
     services = _stack(HOSTS)
-    for kind in ("recorder", "stage", "stage_console", "viewer"):
+    for kind in ("recorder",):
         base = _mount_flags(services[kind])
         for name, body in _generated(services, kind):
             grown = _mount_flags(body)
@@ -853,7 +649,7 @@ def test_every_generated_service_mounts_what_its_base_service_mounts() -> None:
 
 
 def test_the_override_adds_no_service_the_containment_checks_do_not_see() -> None:
-    # The checks above match recorder_N, stage_N and viewer_N. A further kind
+    # The generated service checks match recorder_N. A further kind
     # of generated service would be invisible to every one of them, which is
     # the gap this section exists to close rather than to recreate.
     services = _stack(HOSTS)
@@ -1063,32 +859,9 @@ def test_the_agent_waits_on_every_hosts_recorder() -> None:
     assert "    depends_on:\n      - recorder_2\n      - recorder_3\n" in text
 
 
-def test_each_generated_viewer_declares_a_network_of_its_own() -> None:
-    text = build_compose.build_text(3)
-
-    assert "networks: [viewer_2]" in text
-    assert "networks: [viewer_3]" in text
-    assert "  viewer_2: {}" in text
-    assert "  viewer_3: {}" in text
-
-
-def test_each_generated_console_declares_a_network_of_its_own() -> None:
-    text = build_compose.build_text(3)
-
-    assert "networks: [console_2]" in _override_block(text, "stage_console_2")
-    assert "networks: [console_3]" in _override_block(text, "stage_console_3")
-    assert compose_text.networks(text) == ["viewer_2", "console_2", "viewer_3", "console_3"]
-
-
 def test_a_single_host_declares_no_networks_of_its_own() -> None:
     assert "networks" not in build_compose.build_text(1)
 
-
-# ---------- the console split, at every host count, without Docker ----------
-#
-# The resolved-configuration checks above need `docker compose config`. These
-# hold the same topology over the generated text merged onto
-# docker-compose.yml, so they run wherever the suite does.
 
 COUNTS = range(1, build_compose.MAX_HOSTS + 1)
 
@@ -1098,75 +871,66 @@ def _merged(count: int) -> dict:
     return compose_text.merged(base, build_compose.build_text(count))
 
 
-def _consoles(services: dict) -> dict:
-    return {
-        name: body
+@pytest.mark.parametrize("count", COUNTS)
+def test_the_private_stack_grows_by_one_recorder_per_slot(count):
+    services = _merged(count)
+    base = {"agent", "diode", "sense", "video", "recorder", "reviewer", "gateway", "observer"}
+    assert set(services) == base | {f"recorder_{n}" for n in range(2, count + 1)}
+    assert {name for name, body in services.items() if body.get("ports")} == {"gateway"}
+    assert "networks:" not in build_compose.build_text(count).replace("    networks: [egress]", "")
+    for name, body in services.items():
+        assert body["cap_drop"] == ["ALL"] and body["read_only"] == "true"
+        assert body["security_opt"] == ["no-new-privileges:true"]
+        assert body["pids_limit"] and body["mem_limit"]
+        if name in {"agent", "sense", "video", "observer"}:
+            assert body["network_mode"] == "none"
+        else:
+            expected = {"reviewer": "review_egress", "diode": "diode_egress", "gateway": "edge"}
+            assert body["networks"] == [expected.get(name, "egress")]
+
+
+@pytest.mark.parametrize("count", COUNTS)
+def test_private_services_are_the_only_holders_of_their_mounts(count):
+    services = _merged(count)
+    permissions = {
+        name: {target: ro for _, target, ro in compose_text.mount_flags(body)}
         for name, body in services.items()
-        if re.fullmatch(r"stage_console(?:_\d+)?", name)
+    }
+    for name in ("observer", "reviewer", "gateway"):
+        assert not any(
+            t.startswith(("/llm", "/work", "/pump", "/state", "/video", "/var/run/docker"))
+            for t in permissions[name]
+        )
+    assert permissions["reviewer"] == {"/samples": True, "/editions": False}
+    assert permissions["gateway"] == {"/data": False, "/run/observer": True}
+    assert permissions["observer"] == {
+        "/index": False,
+        "/run/observer": False,
+        "/samples": False,
+        "/editions": True,
+        "/evidence/shared/diode": True,
+        "/evidence/shared/sense": True,
+        **{
+            f"/evidence/agent-{n}/{root}": True
+            for root in ("transcripts", "telemetry")
+            for n in range(1, count + 1)
+        },
     }
 
 
 @pytest.mark.parametrize("count", COUNTS)
-def test_no_service_on_the_tunnel_network_serves_the_console(count: int) -> None:
+def test_private_stack_isolates_each_operator_secret(count):
     services = _merged(count)
-    tunnel = set(services["cloudflared"]["networks"])
-    neighbours = [
-        (name, body) for name, body in services.items() if tunnel & set(body.get("networks") or [])
-    ]
-    stages = [name for name, _ in neighbours if re.fullmatch(r"stage(?:_\d+)?", name)]
-    assert len(stages) == count, f"stream-page services on the tunnel network: {stages}"
-    for name, body in neighbours:
-        published = [compose_text.container_port(port) for port in body.get("ports") or []]
-        assert "8092" not in published, f"{name} publishes the console port"
-        environment = body.get("environment") or {}
-        assert "STAGE_CONSOLE_TOKEN" not in environment, f"{name} holds the console token"
-        if body.get("image") == "aurora-stage":
-            assert environment.get("STAGE_ROLE") == "stream", f"{name} serves the console"
-
-
-@pytest.mark.parametrize("count", COUNTS)
-def test_every_console_is_the_sole_occupant_of_its_own_network(count: int) -> None:
-    services = _merged(count)
-    consoles = _consoles(services)
-    assert len(consoles) == count
-    for name, body in consoles.items():
-        networks = body.get("networks") or []
-        assert len(networks) == 1, f"{name} is on {networks}"
-        assert networks[0] not in ("stream", "default"), f"{name} is on {networks[0]}"
-        occupants = [
-            other for other, peer in services.items() if networks[0] in (peer.get("networks") or [])
-        ]
-        assert occupants == [name], f"{networks[0]} is shared by {occupants}"
-
-
-@pytest.mark.parametrize("count", COUNTS)
-def test_every_console_publishes_its_hosts_port_on_loopback_and_mounts_nothing_writable(
-    count: int,
-) -> None:
-    for name, body in _consoles(_merged(count)).items():
-        n = int(name.rsplit("_", 1)[1]) if name != "stage_console" else 1
-        _, _, port = build_compose.ports(n)
-        ports = body.get("ports") or []
-        assert len(ports) == 1 and ports[0].startswith("127.0.0.1:"), f"{name} publishes {ports}"
-        assert ports[0].endswith(f":-{port}}}:8092"), f"{name} publishes {ports[0]}"
-        writable = [mount for mount in compose_text.mount_flags(body) if not mount[2]]
-        assert not writable, f"{name} mounts {writable} writable"
-
-
-@pytest.mark.parametrize("count", COUNTS)
-def test_every_console_is_hardened_like_the_stage(count: int) -> None:
-    services = _merged(count)
-    for name, body in _consoles(services).items():
-        for key in (
-            "read_only",
-            "tmpfs",
-            "cap_drop",
-            "security_opt",
-            "pids_limit",
-            "mem_limit",
-            "restart",
-        ):
-            assert body.get(key) == services["stage"].get(key), f"{name} differs at {key}"
+    assert {n: s["secrets"] for n, s in services.items() if s.get("secrets")} == {
+        "observer": ["observer_password"],
+        "reviewer": ["review_key"],
+    }
+    for name in ("agent", "observer", "reviewer", "gateway"):
+        body = services[name]
+        assert not body.get("env_file")
+        assert not any(
+            "API_KEY" in value or "CONSOLE_TOKEN" in value for value in body["environment"].values()
+        )
 
 
 @pytest.mark.parametrize("count", COUNTS)
@@ -1177,7 +941,7 @@ def test_no_generated_service_lands_on_the_default_network(count: int) -> None:
         for name, body in services.items()
         if not body.get("networks") and not body.get("network_mode")
     ]
-    assert on_default == ["viewer"], f"default network is shared with {on_default}"
+    assert on_default == [], f"default network is shared with {on_default}"
 
 
 def test_each_generated_recorder_carries_its_own_stream_upstream() -> None:
@@ -1197,7 +961,7 @@ def test_each_generated_recorder_carries_its_own_stream_upstream() -> None:
 
 def test_no_stream_credential_reaches_the_agent_service() -> None:
     text = build_compose.build_text(4)
-    agent_block = text.split("  recorder:")[0]
+    agent_block = _override_block(text, "agent")
 
     assert "STREAM_API_KEY" not in agent_block
     assert "STREAM_BASE_URL" not in agent_block
@@ -1208,7 +972,7 @@ def test_every_generated_service_bounds_pids_and_memory(count: int) -> None:
     generated = compose_text.services(build_compose.build_text(count))
     assert len(generated) > 1
     for name, body in generated.items():
-        if name in ("agent", "recorder"):
+        if name in ("agent", "observer", "reviewer"):
             continue  # patches onto base services, which carry their own limits
         assert body.get("pids_limit"), f"{name}: no pids_limit"
         assert body.get("mem_limit"), f"{name}: no mem_limit"

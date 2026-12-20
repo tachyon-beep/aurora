@@ -3,9 +3,6 @@ import gzip
 import io
 import json
 import os
-import shlex
-import subprocess
-from pathlib import Path
 
 import pytest
 
@@ -14,39 +11,6 @@ from review import model, report
 from review.evidence import host_window
 
 BASE = datetime.datetime(2026, 11, 1, tzinfo=datetime.UTC).timestamp()
-
-
-@pytest.mark.parametrize(
-    "project, running, eligible",
-    [
-        ("retired", "agent recorder", False),
-        ("live", "", False),
-        ("live", "recorder", False),
-        ("live", "agent", False),
-        ("live", "agent recorder", True),
-        ("live", "agent recorder_3", True),
-    ],
-)
-def test_scheduled_review_requires_matching_live_project(tmp_path, project, running, eligible):
-    unit = Path(__file__).resolve().parents[1] / "review/deploy/aurora-fleet-review.service"
-    (tmp_path / ".env").write_text("COMPOSE_PROJECT_NAME=live\n")
-    docker = tmp_path / "docker"
-    docker.write_text(
-        '#!/bin/sh\n[ "$*" = "compose -p $PROJECT ps --status running --services" ] || exit 1\n'
-        "printf '%s\\n' $RUNNING\n"
-    )
-    docker.chmod(0o700)
-    conditions = []
-    for line in unit.read_text().splitlines():
-        if line.startswith("ExecCondition="):
-            command = line.removeprefix("ExecCondition=").replace("/usr/bin/docker", "./docker")
-            args = [
-                arg.replace("${AURORA_REVIEW_PROJECT}", project) for arg in shlex.split(command)
-            ]
-            env = {"PROJECT": project, "RUNNING": running}
-            conditions.append(subprocess.run(args, cwd=tmp_path, env=env, check=False).returncode)
-    assert all(code in (0, 1) for code in conditions)
-    assert all(code == 0 for code in conditions) is eligible
 
 
 def exchange(seconds, *, text="", tools=(), stream="core"):
@@ -236,7 +200,8 @@ def test_snapshot_report_uses_manifest_cutoff_and_keeps_unavailable_agents(tmp_p
         json.dumps({"captured_at": BASE + 2, "agents": [{"agent": 10}, {"agent": 1}]})
     )
     source(tmp_path / "agent-10", live=exchange(1) + exchange(2) + exchange(3))
-    monkeypatch.setattr(report.overview, "_env", lambda name: "fixture")
+    key_file = tmp_path / "review_key"
+    key_file.write_text("fixture")
 
     def respond(windows, key):
         assert [w["agent"] for w in windows] == [1, 10]
@@ -247,7 +212,7 @@ def test_snapshot_report_uses_manifest_cutoff_and_keeps_unavailable_agents(tmp_p
         return reply
 
     monkeypatch.setattr(report.model, "review", respond)
-    data = report.generate(tmp_path)
+    data = report.generate(tmp_path, key_file)
     assert [a["agent"] for a in data["agents"]] == [1, 10]
     assert data["agents"][0]["coverage_notes"]
     assert data["agents"][0]["evidence_at"] is None
@@ -270,3 +235,11 @@ def test_no_paid_request_when_no_evidence_is_available(tmp_path, monkeypatch):
     monkeypatch.setattr(report.model, "review", unexpected_call)
     with pytest.raises(ValueError, match="No recorded turns"):
         report.generate(tmp_path)
+
+
+def test_response_read_is_bounded(monkeypatch):
+    monkeypatch.setattr(model, "RESPONSE_LIMIT", 64)
+    requests = model_stub(monkeypatch, envelope(completed_response([1])))
+    with pytest.raises(ValueError, match="too large"):
+        model.review([{"agent": 1}], "test")
+    assert len(requests) == 1

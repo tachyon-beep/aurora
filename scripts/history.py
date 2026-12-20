@@ -1,24 +1,11 @@
-"""Serve the agent history page: any life of any host, read as a stream.
+"""Standalone loopback history browser for a specified evidence directory or demo.
 
-The stage and scripts/overview.py show the current life. This page reads every
-recorded life of every host - turns, tool calls and self-edits, with each
-recorded entry available as evidence on demand - and, when summaries are on,
-an AI summary of each ended life that cites the entries it rests on.
-
-This runs on the host rather than in a container. It reads each host's stage
-console with that host's console token, keeps its index and summaries under
-$XDG_STATE_HOME/aurora-history, and is shipped into no image. Summaries are
-written when a life ends, so the page is meant to run as a long-lived operator
-service rather than only while someone reads it.
-
-    python scripts/history.py                      # 127.0.0.1:8098
-    python scripts/history.py --enable-summaries
-    python scripts/history.py --summaries status   # retry, resume
-    python scripts/history.py --demo DIR           # fixture data written into DIR,
-                                                   # no console, no model
+The Compose observer already includes live history. This optional operator command
+reads files directly and maintains its own state outside the source directories.
 """
 
 import argparse
+import hashlib
 import signal
 import sys
 import threading
@@ -28,30 +15,27 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from aurora_history import config  # noqa: E402
-from aurora_history.fixtures import build_fixture  # noqa: E402
-from aurora_history.indexer import Indexer  # noqa: E402
-from aurora_history.server import (  # noqa: E402
+from aurora_history import config
+from aurora_history.fixtures import build_fixture
+from aurora_history.indexer import Indexer
+from aurora_history.server import (
     BIND,
     DEFAULT_PORT,
     HostRuntime,
     make_server,
     start_background,
 )
-from aurora_history.sources import (  # noqa: E402
-    ConsoleSource,
+from aurora_history.sources import (
     DirectorySource,
     Source,
-    SourceUnavailable,
 )
-from aurora_history.store import Store  # noqa: E402
-from aurora_history.summaries import DemoWriter, HttpWriter, Writer  # noqa: E402
-from aurora_history.worker import Worker, jobs_resume, jobs_retry, jobs_status  # noqa: E402
+from aurora_history.store import Store
+from aurora_history.summaries import DemoWriter, HttpWriter, Writer
+from aurora_history.worker import Worker, jobs_resume, jobs_retry, jobs_status
 
 INDEX_NAME = "index.sqlite"
 SEGMENTS_NAME = "segments"
 DEMO_STATE = "state"
-TOKEN_VARIABLES = "HOST{n}_STAGE_CONSOLE_TOKEN or STAGE_CONSOLE_TOKEN"
 ENDPOINT_VARIABLES = "STAGE_SUMMARY_BASE_URL or LLM_BASE_URL, and STAGE_SUMMARY_MODEL or LLM_MODEL"
 JOB_COMMANDS = {"status": None, "retry": jobs_retry, "resume": jobs_resume}
 
@@ -73,29 +57,23 @@ def _runtime(
 
 
 def host_runtimes(
-    root: Path, hosts: int, settings: config.Settings, writer: Writer | None
+    root: Path,
+    hosts: int,
+    settings: config.Settings,
+    writer: Writer | None,
+    *,
+    run_dir=None,
+    snapshot=None,
 ) -> dict[int, HostRuntime]:
-    """One runtime per host, reading that host's stage console.
-
-    A host without a usable console token keeps its index readable but gets no
-    indexer or worker, and its status names the variables to set, never a value.
-    """
+    """Index the specified evidence directly. No stage listener or token is involved."""
     overview = config.overview_module()
     runtimes = {}
     for n in range(1, hosts + 1):
-        store = _store(root, n)
-        token = overview.console_token(n)
-        try:
-            source = ConsoleSource(overview.console_port(n), token)
-        except SourceUnavailable:
-            problem = "is not a valid header value" if token else "is not set"
-            detail = f"{TOKEN_VARIABLES.format(n=n)} {problem}"
-            runtimes[n] = HostRuntime(
-                n, store, None, None, {"status": "no_token", "detail": detail}
-            )
-            continue
+        source = overview.source(n, run_dir=run_dir, snapshot=snapshot)
         status = {"status": "ok", "detail": None}
-        runtimes[n] = _runtime(n, store, source, writer, settings, status)
+        if not source.transcripts.is_dir() or not source.telemetry.is_dir():
+            status = {"status": "unreachable", "detail": "Missing evidence directory"}
+        runtimes[n] = _runtime(n, _store(root, n), source, writer, settings, status)
     return runtimes
 
 
@@ -172,6 +150,9 @@ def _positive(kind):
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="The agent history page for every Aurora host.")
+    origin = parser.add_mutually_exclusive_group()
+    origin.add_argument("--snapshot", type=Path, help="Read a saved observer snapshot")
+    origin.add_argument("--run-dir", type=Path, help="Read one prepared volume directory")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument(
         "--hosts", type=_positive(int), default=None, help="default: AURORA_HOSTS from .env"
@@ -187,7 +168,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--poll", type=_positive(float), default=None, help="seconds between index cycles"
     )
-    parser.add_argument(
+    origin.add_argument(
         "--demo",
         type=Path,
         default=None,
@@ -234,11 +215,8 @@ def main(argv=None) -> int:
     if args.demo is not None and (args.state_dir is not None or args.hosts is not None):
         parser.error("--demo serves host 1 with its state under DIR/state")
 
-    if args.summaries is not None:
-        if args.demo is not None:
-            return summaries_command(args.demo / DEMO_STATE, 1, args.summaries)
-        hosts = args.hosts or config.overview_module().host_count()
-        return summaries_command(config.state_root(args.state_dir), hosts, args.summaries)
+    if args.summaries is not None and args.demo is not None:
+        return summaries_command(args.demo / DEMO_STATE, 1, args.summaries)
 
     if args.demo is not None:
         try:
@@ -251,15 +229,33 @@ def main(argv=None) -> int:
         poll = args.poll or settings.poll_seconds
         return _serve(args.port, {1: runtime}, True, poll, f"demo data from {args.demo}", lines)
 
-    hosts = args.hosts or config.overview_module().host_count()
+    overview = config.overview_module()
+    if args.snapshot:
+        hosts = len(overview.saved_agents(args.snapshot))
+    else:
+        hosts = args.hosts or overview.host_count()
+    if not 1 <= hosts <= 20:
+        parser.error("Choose 1 to 20 agents")
     root = config.state_root(args.state_dir)
+    evidence = args.snapshot or args.run_dir
+    if evidence and args.state_dir is None:
+        identity = hashlib.sha256(str(evidence.resolve()).encode()).hexdigest()[:24]
+        root /= identity
+    if args.summaries is not None:
+        return summaries_command(root, hosts, args.summaries)
+    if not evidence:
+        parser.error(
+            "Use the Compose dashboard for live history or specify --run-dir, --snapshot or --demo"
+        )
     settings = config.load_settings(args.enable_summaries)
     writer = summary_writer(settings)
-    runtimes = host_runtimes(root, hosts, settings, writer)
+    runtimes = host_runtimes(
+        root, hosts, settings, writer, run_dir=args.run_dir, snapshot=args.snapshot
+    )
     lines = [summaries_line(settings, writer), f"state: {root}"]
     for n, runtime in sorted(runtimes.items()):
-        if runtime.indexer is None:
-            lines.append(f"host {n}: no console token ({runtime.status['detail']})")
+        if runtime.status["status"] != "ok":
+            lines.append(f"host {n} evidence unavailable")
     poll = args.poll or settings.poll_seconds
     enabled = settings.enabled and writer is not None
     return _serve(args.port, runtimes, enabled, poll, f"{hosts} host(s)", lines)

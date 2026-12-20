@@ -79,7 +79,7 @@ def test_container_verifier_builds_missing_vendor_assets_before_images() -> None
     script = _read("scripts/verify_container.sh")
     vendor = script.index("scripts/build_vendor.sh")
 
-    assert vendor < script.index("docker build")
+    assert "docker build " not in script
     assert vendor < script.index("docker compose build")
 
 

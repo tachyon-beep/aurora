@@ -167,33 +167,25 @@ def test_recorder_key_never_appears_in_an_outbound_request(tmp_path, monkeypatch
     assert request.full_url == "https://openrouter.ai/api/v1/chat/completions"
 
 
-def test_stage_service_carries_only_its_own_summary_key():
-    with open("docker-compose.yml", "r", encoding="utf-8") as f:
+def test_only_the_reviewer_receives_the_review_credential():
+    with open("docker-compose.yml", encoding="utf-8") as f:
         text = f.read()
-    stage_block = text.split("\n  stage:\n")[1].split("\n  cloudflared:\n")[0]
-    for name in (
-        "STAGE_SUMMARY_API_KEY: ${STAGE_SUMMARY_API_KEY:-}",
-        "STAGE_SUMMARY_BASE_URL: ${STAGE_SUMMARY_BASE_URL:-}",
-        "STAGE_SUMMARY_MODEL: ${STAGE_SUMMARY_MODEL:-}",
-        "STAGE_SUMMARY_INTERVAL_SECONDS: ${STAGE_SUMMARY_INTERVAL_SECONDS:-}",
-        "STAGE_COMMENTARY_MODEL: ${STAGE_COMMENTARY_MODEL:-}",
-        "STAGE_COMMENTARY_INTERVAL_SECONDS: ${STAGE_COMMENTARY_INTERVAL_SECONDS:-}",
-    ):
-        assert name in stage_block
-    assert "OPENROUTER_API_KEY" not in stage_block
-    assert "LLM_API_KEY" not in stage_block
-    assert "STAGE_COMMENTARY_API_KEY" not in stage_block
+    observer, downstream = text.split("\n  observer:\n")[1].split("\n  reviewer:\n")
+    reviewer, gateway = downstream.split("\n  gateway:\n")
+    assert "secrets: [review_key]" in reviewer
+    assert "secrets: [observer_password]" in observer
+    assert "review_key" not in observer and "observer_password" not in reviewer
+    assert "secrets:" not in gateway.split("\nsecrets:\n")[0]
+    for name in ("OPENROUTER_API_KEY", "LLM_API_KEY", "STAGE_SUMMARY", "STAGE_COMMENTARY"):
+        assert name not in observer and name not in reviewer
 
 
-def test_env_example_documents_the_summariser():
-    with open(".env.example", "r", encoding="utf-8") as f:
+def test_env_example_documents_separate_review_provisioning():
+    with open(".env.example", encoding="utf-8") as f:
         text = f.read()
-    assert "STAGE_SUMMARY_API_KEY=" in text
-    assert "#STAGE_SUMMARY_BASE_URL=https://openrouter.ai/api/v1" in text
-    assert "#STAGE_SUMMARY_MODEL=anthropic/claude-sonnet-5" in text
-    assert "#STAGE_SUMMARY_INTERVAL_SECONDS=300" in text
-    assert "#STAGE_COMMENTARY_MODEL=anthropic/claude-haiku-4-5-20251001" in text
-    assert "#STAGE_COMMENTARY_INTERVAL_SECONDS=60" in text
+    assert "#AURORA_SECRET_DIR=" in text
+    assert "empty review_key" in text and "--review-file" in text
+    assert "STAGE_SUMMARY_API_KEY=" not in text
 
 
 def test_module_source_never_names_the_recorder_credentials():

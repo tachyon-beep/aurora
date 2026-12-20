@@ -90,19 +90,24 @@ def test_flip_is_seen_within_the_snapshot_ttl(diode, monkeypatch):
     assert server.blog_response({})[0] == 200
 
 
-def test_stage_service_in_compose_file_carries_the_switch():
+def test_base_slot_publication_flag_goes_only_to_the_observer():
     text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    stage = compose_text.services(text)["stage"]["environment"]
-    assert stage["STAGE_PUBLISH_BLOG"] == "${STAGE_PUBLISH_BLOG:-1}"
-    console = compose_text.services(text)["stage_console"]["environment"]
-    assert "STAGE_PUBLISH_BLOG" not in console
+    services = compose_text.services(text)
+    key = "HOST1_STAGE_PUBLISH_BLOG"
+    assert (
+        services["observer"]["environment"][key]
+        == "${HOST1_STAGE_PUBLISH_BLOG:-${STAGE_PUBLISH_BLOG:-1}}"
+    )
+    assert not any(
+        key in row.get("environment", {}) for name, row in services.items() if name != "observer"
+    )
 
 
-def test_generated_stage_services_carry_the_switch():
+def test_generated_observer_receives_per_slot_publication_switches():
     services = compose_text.services(build_compose.build_text(3))
     for n in (2, 3):
-        env = services[f"stage_{n}"]["environment"]
-        assert env["STAGE_PUBLISH_BLOG"] == (
+        key = f"HOST{n}_STAGE_PUBLISH_BLOG"
+        assert services["observer"]["environment"][key] == (
             f"${{HOST{n}_STAGE_PUBLISH_BLOG:-${{STAGE_PUBLISH_BLOG:-1}}}}"
         )
-        assert "STAGE_PUBLISH_BLOG" not in services[f"stage_console_{n}"]["environment"]
+        assert key not in services[f"recorder_{n}"]["environment"]

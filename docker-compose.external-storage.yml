@@ -24,6 +24,3 @@ services:
         read_only: true
         bind:
           create_host_path: false
-  recorder:
-    build:
-      target: runtime

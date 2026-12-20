@@ -1,5 +1,7 @@
 # Aurora observer surface audit
 
+> Historical inventory. The private Compose stack replaced these listeners on 21 December 2026. See [private access](../README.md#private-access) for current endpoints and [the migration plan](superpowers/plans/2026-12-21-private-aurora.md) for the service boundaries.
+
 This inventory covers the operator-facing HTTP handlers and static pages in the checkout, audited on 21 November 2026. The ten-agent configuration assigns three listeners to each host. The first viewer, stage and private console use ports 8090, 8091 and 8092 respectively, and host numbers advance each port by ten. Additional host-side apps serve several agents at once. A port number and a stage's host label identify the **observer**, but do not identify which agent submitted a shared diode operation.
 
 | Existing surface | Evidence and operator actions | Destination in a single console |

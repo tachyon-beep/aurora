@@ -23,8 +23,10 @@ def test_state_volume_is_private_to_agent() -> None:
 def test_dockerfile_seeds_state_mountpoint_ownership() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text()
 
-    assert "mkdir -p /diode /transcripts /state" in dockerfile
-    assert "chown appuser:appuser /diode /transcripts /state" in dockerfile
+    assert "mkdir -p /diode /state" in dockerfile
+    assert "chown appuser:appuser /diode /state" in dockerfile
+    assert "/transcripts" not in dockerfile
+    assert "chown 65532:65532 /transcripts" in (ROOT / "Dockerfile.recorder").read_text()
 
 
 ENTRYPOINT_MOUNT_ROOT_LIST = (

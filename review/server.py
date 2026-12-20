@@ -9,7 +9,9 @@ import json
 import os
 import re
 import secrets
-import shutil
+import signal
+import socketserver
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
@@ -85,7 +87,7 @@ class SavedFleet:
         return self.data
 
 
-class ObserverServer(ThreadingHTTPServer):
+class _Observer:
     """Bound worker use even when a client or an upstream stalls."""
 
     def __init__(self, *args):
@@ -129,6 +131,56 @@ class ObserverServer(ThreadingHTTPServer):
             return 401
 
 
+class ObserverServer(_Observer, ThreadingHTTPServer):
+    """Loopback listener for offline snapshots."""
+
+
+class UnixObserverServer(_Observer, socketserver.ThreadingUnixStreamServer):
+    """Private, group-readable transport. Only the gateway shares this directory."""
+
+    daemon_threads = True
+    request_queue_size = 24
+
+    def serve_until_stopped(self):
+        """Return on Compose stop so the socket and the run heartbeat can be removed."""
+        stopping = False
+
+        def stop(*_):
+            nonlocal stopping
+            stopping = True
+
+        self.timeout = 0.5
+        previous = signal.signal(signal.SIGTERM, stop)
+        try:
+            while not stopping:
+                self.handle_request()
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+
+    def server_bind(self):
+        path = Path(self.server_address)
+        if path.is_socket() and not path.is_symlink():
+            path.unlink()
+        super().server_bind()
+        path.chmod(0o660)
+
+    def server_close(self):
+        super().server_close()
+        path = Path(self.server_address)
+        if path.is_socket() and not path.is_symlink():
+            path.unlink()
+
+
+def send_file(source, dest, length):
+    """An appending transcript must never exceed its advertised response length."""
+    while length:
+        chunk = source.read(min(length, 64 * 1024))
+        if not chunk:
+            break
+        dest.write(chunk)
+        length -= len(chunk)
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, result, *, head=False):
         body = result.body
@@ -150,7 +202,7 @@ class Handler(BaseHTTPRequestHandler):
                 if isinstance(body, bytes):
                     self.wfile.write(body)
                 else:
-                    shutil.copyfileobj(body, self.wfile, 64 * 1024)
+                    send_file(body, self.wfile, result.length)
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
@@ -160,9 +212,9 @@ class Handler(BaseHTTPRequestHandler):
     def read_route(self, *, head=False):
         if self.headers.get("Host") not in self.server.authorities:
             return self.reply(RecordResponse.json({"error": "unexpected_host"}, 403), head=head)
-        peer = self.client_address[0]
+        peer = self.client_address[0] if self.client_address else "gateway"
         if self.server.behind_proxy:
-            # The loopback-only deployment's edge overwrites this header.
+            # The gateway overwrites this header on the private socket.
             peer = self.headers.get("X-Aurora-Peer", peer)[:64]
         status = self.server.auth_status(
             peer, self.headers.get("Authorization", "").encode("latin-1")
@@ -205,7 +257,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = RecordResponse.json({"error": "not_found"}, 404)
         except (ValueError, UnicodeError):
             result = RecordResponse.json({"error": "invalid_request"}, 400)
-        except OSError:
+        except (OSError, sqlite3.Error):
             result = RecordResponse.json({"error": "unavailable"}, 503)
         return self.reply(result, head=head)
 
@@ -234,7 +286,11 @@ def main():
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8088)
     parser.add_argument("--report", type=Path)
-    parser.add_argument("--behind-proxy", action="store_true")
+    parser.add_argument("--socket", type=Path)
+    parser.add_argument("--password-file", type=Path)
+    parser.add_argument("--state", type=Path)
+    parser.add_argument("--evidence", type=Path, default=Path("/evidence"))
+    parser.add_argument("--samples", type=Path)
     parser.add_argument(
         "--camera-preview", type=Path, help="Independent camera-only preview while paused"
     )
@@ -244,7 +300,7 @@ def main():
     address = ipaddress.IPv4Address(args.bind)
     if address.is_unspecified:
         parser.error("Choose a LAN or loopback address")
-    state = (
+    state = args.state or (
         Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "aurora-observer"
     )
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -252,7 +308,14 @@ def main():
         parser.error(
             "Bind the observer to loopback and expose HTTPS through the observer Caddyfile"
         )
-    password = operator_password(state / "https-password")
+    if args.live and not (args.socket and args.password_file):
+        parser.error("Live observation requires a private socket and a password file")
+    if args.password_file:
+        password = args.password_file.read_text().strip()
+        if not password:
+            parser.error("Empty observer password")
+    else:
+        password = operator_password(state / "https-password")
     auth = b"Basic " + base64.b64encode(("observer:" + password).encode())
     if args.snapshot:
         root = args.snapshot.resolve(strict=True)
@@ -263,26 +326,39 @@ def main():
         threading.Thread(target=fleet.prepare, args=(records,), daemon=True).start()
     else:
         from review.live import LiveRecords
-        from scripts import overview
 
-        project = overview._env("COMPOSE_PROJECT_NAME", "aurora")
-        if not re.fullmatch("[a-z0-9][a-z0-9_-]*", project):
-            parser.error("Invalid Compose project name")
-        records = fleet = LiveRecords(state / "live" / project, overview.host_count())
+        samples = None
+        if args.samples:
+            from review.samples import SampleWriter
+
+            samples = SampleWriter(args.samples)
+        records = fleet = LiveRecords(args.evidence, state, samples=samples)
         records.prepare()
-        report = args.report or state / "live" / project / "review.json"
+        report = args.report or Path("/editions/review.json")
     try:
-        with ObserverServer((str(address), args.port), Handler) as server:
-            server.behind_proxy = args.behind_proxy
+        listener = (
+            UnixObserverServer(str(args.socket), Handler)
+            if args.socket
+            else ObserverServer((str(address), args.port), Handler)
+        )
+        with listener as server:
+            server.behind_proxy = bool(args.socket)
             server.camera_preview = args.camera_preview
             server.auth = auth
-            server.authorities = {f"{address}:{server.server_port}"}
-            if address.is_loopback:
-                server.authorities.add(f"localhost:{server.server_port}")
+            if args.socket:
+                server.authorities = {"observer.internal"}
+            else:
+                server.authorities = {
+                    f"{address}:{server.server_port}",
+                    f"localhost:{server.server_port}",
+                }
             server.records = records
             server.fleet = fleet
             server.report_path = report
-            server.serve_forever()
+            if args.socket:
+                server.serve_until_stopped()
+            else:
+                server.serve_forever()
     finally:
         if args.live:
             records.close()

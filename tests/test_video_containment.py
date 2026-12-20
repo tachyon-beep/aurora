@@ -73,8 +73,7 @@ def _discover_service_names(text):
     start_match = re.search(r"(?:^|\n)services:\n", text)
     assert start_match, "no top-level services: block"
     start = start_match.end()
-    end = text.index("\nnetworks:\n", start)
-    body = text[start:end]
+    body = re.split(r"\n\w[\w.-]*:", text[start:], maxsplit=1)[0]
     return tuple(re.findall(r"(?:^|\n)  ([A-Za-z0-9_.-]+):\n", body))
 
 
@@ -112,21 +111,22 @@ def service_block(name):
     assert f"\n  {name}:\n" in text, f"no {name} service"
     after = text.split(f"\n  {name}:\n", 1)[1]
     ends = [after.index(f"\n  {other}:\n") for other in SERVICE_NAMES if f"\n  {other}:\n" in after]
-    ends.append(after.index("\nnetworks:\n") if "\nnetworks:\n" in after else len(after))
+    ends.append(len(re.split(r"\n\w[\w.-]*:", after, maxsplit=1)[0]))
     return after[: min(ends)]
 
 
 def test_service_block_splitting_is_sound():
     # A block must contain its own image and not the next service's.
     assert "aurora-video" in service_block("video")
-    assert "aurora-viewer" not in service_block("video")
-    assert "aurora-stage" in service_block("stage")
+    assert "aurora-observer" not in service_block("video")
+    assert "aurora-observer" in service_block("observer")
+    assert "review_key" not in SERVICE_NAMES and "observer_password" not in SERVICE_NAMES
 
 
 # the mount fact
 #
 # The single property the whole stills-containment argument rests on: the
-# outward-facing stage cannot see the video volume. Checked two ways —
+# observer, gateway and reviewer cannot see the video volume. Checked two ways —
 # a JSON-based check against compose's own parser (authoritative wherever
 # `docker compose` is available: it normalises both mount syntaxes and any
 # container path to the same structure) and a text-based fallback so the
@@ -178,14 +178,9 @@ def _video_mounts(service_config):
     ]
 
 
-def test_the_stage_does_not_mount_the_video_volume_source(compose_config):
-    stage = compose_config["services"]["stage"]
-    assert not _video_mounts(stage)
-
-
-def test_the_viewer_does_not_mount_the_video_volume_source(compose_config):
-    viewer = compose_config["services"]["viewer"]
-    assert not _video_mounts(viewer)
+@pytest.mark.parametrize("name", ["observer", "reviewer", "gateway"])
+def test_private_services_do_not_mount_the_video_volume_source(compose_config, name):
+    assert not _video_mounts(compose_config["services"][name])
 
 
 def test_only_the_agent_and_the_video_service_mount_the_video_volume_source(compose_config):
@@ -242,12 +237,9 @@ def _video_is_read_only_text(block):
     return None
 
 
-def test_the_stage_does_not_mount_the_video_volume_text_fallback():
-    assert not _mounts_video_text(service_block("stage"))
-
-
-def test_the_viewer_does_not_mount_the_video_volume_text_fallback():
-    assert not _mounts_video_text(service_block("viewer"))
+@pytest.mark.parametrize("name", ["observer", "reviewer", "gateway"])
+def test_private_services_do_not_mount_the_video_volume_text_fallback(name):
+    assert not _mounts_video_text(service_block(name))
 
 
 def test_only_the_agent_and_the_video_service_mount_the_video_volume_text_fallback():
@@ -332,7 +324,7 @@ def test_helper_does_not_false_positive_on_a_similarly_named_volume():
 def test_the_video_service_holds_no_credential():
     block = service_block("video")
     for line in block.splitlines():
-        key = line.split(":")[0].strip()
+        key = line.partition("#")[0].split(":")[0].strip()
         assert not re.search(r"(KEY|TOKEN|SECRET|PASSWORD)", key.upper()), line
 
 
@@ -437,17 +429,12 @@ def test_verify_script_video_credential_check_is_a_shape_match_not_a_label():
     assert 'echo "FAIL: a credential is present in the video service environment"; exit 1' in block
 
 
-def test_verify_script_video_stage_mount_check_inspects_the_running_container():
-    block = _verify_script_video_block()
-    assert "stage_cid=$(docker compose ps -q stage)" in block
-    assert '[ -n "$stage_cid" ] || { echo "FAIL: stage container not running"; exit 1; }' in block
-    assert 'docker inspect "$stage_cid"' in block
-    assert '"Destination": "/video"' in block
-    assert 'echo "FAIL: stage mounts /video"; exit 1' in block
-    # The console runs from the same image as its own service.
-    assert "console_cid=$(docker compose ps -q stage_console)" in block
-    assert 'docker inspect "$console_cid"' in block
-    assert 'echo "FAIL: stage_console mounts /video"; exit 1' in block
+def test_private_verifier_inspects_live_video_mount_holders_by_source():
+    assert "scripts/verify_private.py" in read("scripts/verify_container.sh")
+    check = read("scripts/verify_private.py")
+    assert '["docker", "inspect", *ids]' in check
+    assert 'm["Source"] == video_source' in check
+    assert 'video_holders == {"agent", "video"}' in check
 
 
 def test_verify_script_checks_both_media_services_are_offline():

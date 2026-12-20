@@ -32,21 +32,20 @@ services:
     volumes: !override
       - video:/video
       - diode_video:/diode_video:ro
-  viewer:
+  observer:
     volumes: !override
-      - transcripts:/transcripts:ro
-  stage:
+      - diode:/evidence/shared/diode:ro
+      - telemetry:/evidence/agent-1/telemetry:ro
+      - transcripts:/evidence/agent-1/transcripts:ro
+      - observer_index:/index
+      - review_samples:/samples
+      - review_editions:/editions:ro
+      - sense:/evidence/shared/sense:ro
+      - observer_socket:/run/observer
+  reviewer:
     volumes: !override
-      - transcripts:/transcripts:ro
-      - diode:/diode:ro
-      - telemetry:/telemetry:ro
-      - sense:/sense:ro
-      - stage_state:/stage-state
-  stage_console:
-    volumes: !override
-      - transcripts:/transcripts:ro
-      - diode:/diode:ro
-      - telemetry:/telemetry:ro
+      - review_samples:/samples:ro
+      - review_editions:/editions
 volumes:
   build: {}
   diode: {}
@@ -54,9 +53,11 @@ volumes:
   diode_video: {}
   llm_console: {}
   llm_sock: {}
+  observer_index: {}
   pump: {}
+  review_editions: {}
+  review_samples: {}
   sense: {}
-  stage_state: {}
   state: {}
   telemetry: {}
   transcripts: {}

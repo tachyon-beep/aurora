@@ -2,41 +2,32 @@
 
 import argparse
 import json
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from aurora_history.sources import ConsoleSource, DirectorySource, SourceUnavailable
+from aurora_history.sources import DirectorySource, SourceUnavailable
 from review import editions, model
 from review.evidence import host_window
-from scripts import overview
+from scripts.prepare_observer import secret_directory, source_path
 
 
-def generate(snapshot=None):
-    if snapshot is None:
-        cutoff = time.time()
-        agents = range(1, overview.host_count() + 1)
-    else:
-        fleet = json.loads((snapshot / "fleet.json").read_bytes())
-        cutoff = fleet["captured_at"]
-        agents = sorted(row["agent"] for row in fleet["agents"])
-        if (
-            not agents
-            or len(set(agents)) != len(agents)
-            or not all(type(n) is int and n > 0 for n in agents)
-        ):
-            raise ValueError("Invalid agent roster in snapshot")
+def generate(snapshot, key_file=None):
+    fleet = json.loads((snapshot / "fleet.json").read_bytes())
+    cutoff = fleet["captured_at"]
+    agents = sorted(row["agent"] for row in fleet["agents"])
+    if (
+        not agents
+        or len(agents) > 20
+        or len(set(agents)) != len(agents)
+        or not all(type(n) is int and 1 <= n <= 20 for n in agents)
+    ):
+        raise ValueError("Invalid agent roster in snapshot")
 
     def collect(agent):
         for attempt in range(2):
             try:
-                if snapshot is None:
-                    source = ConsoleSource(
-                        overview.console_port(agent), overview.console_token(agent)
-                    )
-                else:
-                    root = snapshot / f"agent-{agent}"
-                    source = DirectorySource(root / "transcripts", root / "telemetry")
+                root = snapshot / f"agent-{agent}"
+                source = DirectorySource(root / "transcripts", root / "telemetry")
                 return host_window(source, agent, cutoff)
             except (RuntimeError, SourceUnavailable):
                 if attempt:
@@ -50,34 +41,18 @@ def generate(snapshot=None):
         windows = list(pool.map(collect, agents))
     if not any(life["turns"] for w in windows for life in w["lives"]):
         raise ValueError("No recorded turns")
-    key = overview._env("LLM_API_KEY")
+    if key_file is None:
+        key_file = secret_directory(source_path()) / "review_key"
+    key = key_file.read_text().strip()
     if not key:
-        raise ValueError("Missing operator API credential")
-    report = model.review(windows, key)
-    coverage = {
-        w["agent"]: [
-            {k: life[k] for k in ("number", "turns", "status")} | {"sampled": len(life["sample"])}
-            for life in w["lives"]
-        ]
-        for w in windows
-    }
-    notes = {w["agent"]: w["coverage_notes"] for w in windows}
-    samples = {
-        w["agent"]: {row["at"] for life in w["lives"] for row in life["sample"]} for w in windows
-    }
-    for agent in report["agents"]:
-        if agent["evidence_at"] not in samples[agent["agent"]]:
-            agent["evidence_at"] = None
-        agent["lives"] = coverage[agent["agent"]]
-        agent["coverage_notes"] = notes[agent["agent"]]
-        agent["stage_port"] = overview.stream_port(agent["agent"])
-    report["agents"].sort(key=lambda a: a["agent"])
-    return report | {"cutoff": cutoff, "model": model.MODEL, "effort": model.EFFORT}
+        raise ValueError("Missing review credential")
+    return model.compose_report(windows, key, cutoff)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--snapshot", type=Path)
+    parser.add_argument("--snapshot", type=Path, required=True)
+    parser.add_argument("--key-file", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.snapshot is not None:
@@ -85,7 +60,7 @@ def main():
         key = editions.edition_id({"cutoff": fleet["captured_at"]})
         if key in editions.read(args.output)["editions"]:
             parser.error("This snapshot already has an edition. Use a different --output to rerun.")
-    report = generate(args.snapshot)
+    report = generate(args.snapshot, args.key_file)
     editions.publish(args.output, report)
 
 

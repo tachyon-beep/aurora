@@ -257,6 +257,7 @@ function replyPreview(row, text, agent, query) {
 function overview(view, a) {
   const s = a.stage || {},
     stats = s.stats || {};
+  if (a.error) add(view, "p", a.error, "warn");
   if (!s.stats)
     empty(
       view,
@@ -270,11 +271,11 @@ function overview(view, a) {
       stats.count_source === "archived_transcript"
         ? "Indexed transcript"
         : stats.turns_this_life_exact
-          ? "At last stage census"
-          : "From stage window",
+          ? "At last count"
+          : "From recent records",
     ],
     ["Self-edits", number(stats.self_edits_this_life), "This life"],
-    ["Errors", number(stats.error_count), "Recorded by stage"],
+    ["Errors", number(stats.error_count), "Recent exchanges"],
   ]);
   const c = s.commentary || {},
     beat = c.play?.phrase,

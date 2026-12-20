@@ -25,7 +25,16 @@ COUNTS = (1, 2, 4, 8)
 
 # The mounts that are not bounded images: two operator-provisioned read-only
 # trees, the sense ring and the two private socket directories.
-UNBOUNDED_TARGETS = {"/vendor", "/corpus", "/sense", "/diode_camera", "/diode_video"}
+UNBOUNDED_TARGETS = {
+    "/vendor",
+    "/corpus",
+    "/sense",
+    "/diode_camera",
+    "/diode_video",
+    "/run/observer",
+    "/data",
+    "/evidence/shared/sense",
+}
 
 BASE_TOPOLOGY = {
     ("agent", "/build", False),
@@ -48,16 +57,19 @@ BASE_TOPOLOGY = {
     ("recorder", "/llm/sock", False),
     ("recorder", "/transcripts", False),
     ("sense", "/sense", False),
-    ("stage", "/diode", True),
-    ("stage", "/sense", True),
-    ("stage", "/stage-state", False),
-    ("stage", "/telemetry", True),
-    ("stage", "/transcripts", True),
-    ("stage_console", "/diode", True),
-    ("stage_console", "/telemetry", True),
-    ("stage_console", "/transcripts", True),
+    ("observer", "/evidence/agent-1/transcripts", True),
+    ("observer", "/evidence/agent-1/telemetry", True),
+    ("observer", "/evidence/shared/sense", True),
+    ("observer", "/evidence/shared/diode", True),
+    ("observer", "/index", False),
+    ("observer", "/run/observer", False),
+    ("observer", "/samples", False),
+    ("observer", "/editions", True),
+    ("reviewer", "/samples", True),
+    ("reviewer", "/editions", False),
+    ("gateway", "/run/observer", True),
+    ("gateway", "/data", False),
     ("video", "/video", False),
-    ("viewer", "/transcripts", True),
 }
 FURTHER_HOST_TOPOLOGY = (
     ("agent", "/llm/console{n}", False),
@@ -66,15 +78,8 @@ FURTHER_HOST_TOPOLOGY = (
     ("recorder_{n}", "/llm/console", True),
     ("recorder_{n}", "/llm/sock", False),
     ("recorder_{n}", "/transcripts", False),
-    ("stage_{n}", "/diode", True),
-    ("stage_{n}", "/sense", True),
-    ("stage_{n}", "/stage-state", False),
-    ("stage_{n}", "/telemetry", True),
-    ("stage_{n}", "/transcripts", True),
-    ("stage_console_{n}", "/diode", True),
-    ("stage_console_{n}", "/telemetry", True),
-    ("stage_console_{n}", "/transcripts", True),
-    ("viewer_{n}", "/transcripts", True),
+    ("observer", "/evidence/agent-{n}/transcripts", True),
+    ("observer", "/evidence/agent-{n}/telemetry", True),
 )
 
 
@@ -241,15 +246,17 @@ def test_the_bounded_sources_are_exactly_the_planned_images(tmp_path: Path, coun
 
 
 @pytest.mark.parametrize("count", COUNTS)
-def test_no_top_level_named_volume_remains(count: int) -> None:
-    for text in (_base(), build_compose.build_text(count)):
-        assert not re.search(r"^volumes:", text, re.MULTILINE)
-    # A short-syntax source that is not a path names a volume.
-    for name, body in _stack(count).items():
-        for source, target, _ in compose_text.mount_flags(body):
-            assert source.startswith(("${", "./", "/")), (
-                f"{name} mounts volume {source} at {target}"
-            )
+def test_only_the_dashboard_socket_uses_a_named_volume(count: int) -> None:
+    shared = [
+        (name, source, target, ro)
+        for name, body in _stack(count).items()
+        for source, target, ro in compose_text.mount_flags(body)
+        if not source.startswith(("${", "./", "/"))
+    ]
+    assert sorted(shared) == [
+        ("gateway", "observer_socket", "/run/observer", True),
+        ("observer", "observer_socket", "/run/observer", False),
+    ]
 
 
 def test_the_base_file_no_longer_reads_the_old_build_directory_setting() -> None:
@@ -266,7 +273,11 @@ def test_the_base_file_no_longer_reads_the_old_build_directory_setting() -> None
         ("/state", r"agent"),
         ("/pump", r"agent"),
         ("/video", r"agent|video"),
-        ("/stage-state", r"stage(?:_\d+)?"),
+        ("/index", r"observer"),
+        ("/samples", r"observer|reviewer"),
+        ("/editions", r"observer|reviewer"),
+        ("/run/observer", r"observer|gateway"),
+        ("/data", r"gateway"),
     ],
 )
 def test_a_private_target_is_mounted_only_by_its_services(
@@ -305,7 +316,7 @@ def test_each_base_service_binds_what_the_manifest_gives_its_role() -> None:
         if bounded:
             binding.add(name)
 
-    assert binding == {"agent", "recorder", "diode", "video", "viewer", "stage", "stage_console"}
+    assert binding == {"agent", "recorder", "diode", "video", "observer", "reviewer"}
 
 
 # ---------- (g) a kind docker-compose.yml does not declare ----------
@@ -317,7 +328,7 @@ POLL = volume_images.Kind(
     volume_images.PER_HOST,
     True,
     False,
-    (("agent", "/poll{n}", False), ("recorder", "/poll", True), ("stage", "/poll", True)),
+    (("agent", "/poll{n}", False), ("recorder", "/poll", True), ("observer", "/poll{slot}", True)),
 )
 TALLY = volume_images.Kind(
     "tally",
@@ -347,9 +358,8 @@ def test_a_kind_the_base_file_lacks_reaches_its_roles_at_every_host(
         agent_target = "/poll" if n == 1 else f"/poll{n}"
         source = f"{SOURCE_ROOT}/{image}/data"
         assert (source, agent_target, False) in compose_text.mount_flags(services["agent"])
-        for role in ("recorder", "stage"):
-            mounts = compose_text.mount_flags(services[f"{role}{suffix}"])
-            assert (source, "/poll", True) in mounts, f"{role}{suffix} lacks {image}"
+        assert (source, "/poll", True) in compose_text.mount_flags(services["recorder" + suffix])
+        assert (source, f"/poll{n}", True) in compose_text.mount_flags(services["observer"])
 
     tally = (f"{SOURCE_ROOT}/tally/data", "/tally", False)
     assert compose_text.mount_flags(services["agent"]).count(tally) == 1
@@ -373,7 +383,7 @@ def test_a_kind_the_base_file_lacks_patches_only_volumes_at_one_host(
     monkeypatch.setattr(volume_images, "KINDS", volume_images.KINDS + (POLL, TALLY))
     patched = compose_text.services(build_compose.build_text(1))
 
-    assert sorted(patched) == ["agent", "recorder", "stage", "video"]
+    assert sorted(patched) == ["agent", "observer", "recorder", "video"]
     for name, body in patched.items():
         assert list(body) == ["volumes"], f"{name} patches {sorted(body)}"
 
@@ -382,7 +392,7 @@ def test_a_kind_the_base_file_lacks_patches_only_volumes_at_one_host(
 
 
 @pytest.mark.parametrize("count", COUNTS)
-def test_only_the_read_only_vendor_and_corpus_trees_sit_outside_the_volumes_root(
+def test_only_static_assets_gateway_and_socket_sit_outside_the_run_root(
     count: int,
 ) -> None:
     elsewhere = {
@@ -395,6 +405,9 @@ def test_only_the_read_only_vendor_and_corpus_trees_sit_outside_the_volumes_root
     assert elsewhere == {
         ("agent", "./volumes/vendor", "/vendor", True),
         ("agent", "./volumes/corpus", "/corpus", True),
+        ("observer", "observer_socket", "/run/observer", False),
+        ("gateway", "observer_socket", "/run/observer", True),
+        ("gateway", "${AURORA_EDGE_DATA:-./volumes/edge}", "/data", False),
     }
 
 
@@ -404,13 +417,12 @@ def test_the_sense_directory_is_a_bind_under_the_volumes_root(count: int) -> Non
         (name, source, read_only)
         for name, body in _stack(count).items()
         for source, target, read_only in compose_text.mount_flags(body)
-        if target == "/sense"
+        if target in {"/sense", "/evidence/shared/sense"}
     ]
-    stages = [("stage" if n == 1 else f"stage_{n}") for n in range(1, count + 1)]
 
     assert sorted(sense) == sorted(
         [("sense", f"{SOURCE_ROOT}/sense", False), ("agent", f"{SOURCE_ROOT}/sense", True)]
-        + [(name, f"{SOURCE_ROOT}/sense", True) for name in stages]
+        + [("observer", f"{SOURCE_ROOT}/sense", True)]
     )
 
 
@@ -418,5 +430,5 @@ def test_the_sense_directory_is_a_bind_under_the_volumes_root(count: int) -> Non
 def test_missing_sense_directory_cannot_be_created_on_the_wrong_disk(count):
     for body in _stack(count).values():
         for entry, (_, target, _) in zip(body.get("volumes") or [], compose_text.mount_flags(body)):
-            if target == "/sense":
+            if target in {"/sense", "/evidence/shared/sense"}:
                 assert entry["bind"] == {"create_host_path": "false"}

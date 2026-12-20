@@ -1,133 +1,129 @@
-import io
 import json
 import time
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from aurora_history.fixtures import build_fixture
-from aurora_history.sources import DirectorySource, NoRedirect
 from review import live
+from stage import data, diag, sensecam
 
 
-class Response(io.BytesIO):
-    def __init__(self, data):
-        self.payload = data if isinstance(data, bytes) else json.dumps(data).encode()
-        super().__init__(self.payload)
-
-    def getheader(self, name, default):
-        assert name == "Content-Length"
-        return str(len(self.payload))
-
-
-def test_live_reads_only_known_gets_and_keeps_private_token_off_public_stage(tmp_path, monkeypatch):
-    calls = []
-    agent = 10
-
-    class Opener:
-        def open(self, req, timeout):
-            dest = urlsplit(req.full_url)
-            assert dest.hostname == "127.0.0.1"
-            assert req.get_method() == "GET"
-            assert timeout == 10
-            expected = {
-                live.overview.stream_port(agent): None,
-                live.overview.console_port(agent): "fixture-token",
+def settings(count):
+    env = {"AURORA_RUN_ID": "test-run", "AURORA_HOSTS": str(count)}
+    for n in range(1, count + 1):
+        env.update(
+            {
+                f"HOST{n}_LLM_MODEL": f"model-{n}",
+                f"HOST{n}_REASONING_EFFORT": "medium" if n == 2 else "high",
+                f"HOST{n}_STAGE_PUBLISH_BLOG": "no" if n == 2 else "yes",
             }
-            assert req.get_header("X-console-token") == expected[dest.port]
-            assert "fixture-token" not in dest.query
-            query = parse_qs(dest.query)
-            calls.append((dest.path, query))
-            if dest.path == "/api/roots":
-                return Response(["diode", "telemetry", "transcripts", "unknown_root"])
-            if dest.path == "/api/browse":
-                return Response({"entries": [{"name": "example.md", "is_dir": False}]})
-            if dest.path == "/api/file":
-                return Response({"content": "# A note\nOne post.", "truncated": False})
-            if dest.path == "/api/sense":
-                return Response({"feeds": [{"feed": "07", "url": "/frame/07/1.jpg"}]})
-            if dest.path == "/frame/07/1.jpg":
-                return Response(b"jpeg fixture bytes")
-            if dest.path == "/api/diag/stream":
-                return Response({"requests": []})
-            if dest.path == "/download":
-                return Response(b"example bytes")
-            raise AssertionError(dest.path)
+        )
+    return env
 
-    def opener(proxy, redirects):
-        assert proxy.proxies == {}
-        assert redirects is NoRedirect
-        return Opener()
 
-    monkeypatch.setattr(live, "build_opener", opener)
-    monkeypatch.setattr(live.overview, "console_token", lambda n: "fixture-token")
-    monkeypatch.setattr(live.overview, "_env", lambda k, default: default)
-    mode = live.LiveRecords(tmp_path, agent)
-    assert set(json.loads(mode.get(agent, "roots", {}).body)["roots"]) >= {"telemetry", "diode"}
-    assert "unknown_root" not in json.loads(mode.get(agent, "roots", {}).body)["roots"]
-    posts = json.loads(mode.get(agent, "blog", {}).body)
-    assert (posts["total"], posts["posts"][0]["title"]) == (1, "A note")
-    assert mode.get(agent, "blog", {"page": "2"}).status == 404
-    feed = json.loads(mode.get(agent, "sense", {}).body)["feeds"][0]
-    assert feed["url"].startswith("/api/agent/10/media?")
-    preview = mode.get(agent, "media", {"root": "sense", "path": feed["file"]})
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("AURORA_RUN_ID", "../example"),
+        ("AURORA_HOSTS", "21"),
+        ("AURORA_HOSTS", "0"),
+        ("HOST1_LLM_MODEL", "bogus\nmodel"),
+        ("HOST1_STAGE_PUBLISH_BLOG", "maybe"),
+    ],
+)
+def test_live_roster_rejects_invalid_values(key, value):
+    with pytest.raises(ValueError):
+        live.roster(settings(1) | {key: value})
+
+
+def test_live_reads_only_mounted_evidence_and_honours_publication_flags(tmp_path):
+    root = tmp_path / "evidence"
+    build_fixture(root / "agent-1")
+    posts = root / "shared/diode/blog"
+    posts.mkdir(parents=True)
+    name = "20260817_120000_000000.md"
+    (posts / name).write_text("# A note\nOne post.")
+    (posts / "out").symlink_to(tmp_path)
+    (root / "shared/video").mkdir()
+    (root / "agent-1/stage_state").mkdir()
+    photo = root / "shared/sense/07/1800000000.jpg"
+    photo.parent.mkdir(parents=True)
+    photo.write_bytes(b"jpeg fixture bytes")
+    store = live.LiveRecords(root, tmp_path / "index", env=settings(2))
+    assert set(json.loads(store.get(1, "roots", {}).body)["roots"]) == {
+        "work",
+        "transcripts",
+        "telemetry",
+        "diode",
+        "sense",
+    }
+    published = json.loads(store.get(1, "blog", {}).body)
+    assert (published["total"], published["posts"][0]["title"]) == (1, "A note")
+    assert store.get(2, "blog", {}).status == 404
+    assert store.get(1, "blog", {"page": "2"}).status == 404
+    feed = json.loads(store.get(1, "sense", {}).body)["feeds"][0]
+    assert feed["url"].startswith("/api/agent/1/media?")
+    preview = store.get(1, "media", {"root": "sense", "path": feed["file"]})
     assert preview.mime == "image/jpeg"
     with preview.body as handle:
         assert handle.read() == b"jpeg fixture bytes"
-    req = mode.get(agent, "diag/stream", {"name": "vision", "token": "bad"})
-    assert req.status == 200 and calls[-1] == ("/api/diag/stream", {"name": ["vision"]})
-    downloaded = mode.get(agent, "download", {"root": "diode", "path": "blog/example.md"})
+    with photo.open("wb") as handle:
+        handle.truncate(sensecam.FRAME_MAX_BYTES + 1)
+    assert store.get(1, "media", {"root": "sense", "path": feed["file"]}).status == 413
+    assert store.get(1, "diag/stream", {"name": "core"}).status == 200
+    assert json.loads(store.get(1, "diag/volumes", {}).body)["basis"] == "live filesystem"
+    downloaded = store.get(1, "download", {"root": "diode", "path": "blog/" + name})
     with downloaded.body as handle:
-        assert handle.read() == b"example bytes"
+        assert handle.read() == b"# A note\nOne post."
     assert "attachment" in downloaded.headers["Content-Disposition"]
-    count = len(calls)
     for route, params in [
         ("file", {"root": "diode", "path": "../secrets"}),
         ("browse", {"root": "host", "path": "etc"}),
-        ("media", {"root": "diode", "path": "blog/example.md"}),
+        ("browse", {"root": "diode", "path": "blog/out"}),
+        ("media", {"root": "diode", "path": "blog/" + name}),
         ("http://elsewhere/", {}),
         ("commentary/refresh", {}),
     ]:
-        assert mode.get(agent, route, params).status >= 400
-    assert mode.get(0, "roots", {}).status == 404
-    assert len(calls) == count
+        assert store.get(1, route, params).status >= 400
+    assert store.get(0, "roots", {}).status == 404
 
 
-def test_live_fleet_preserves_unavailable_hosts_and_caches_burst_reads(tmp_path, monkeypatch):
-    calls = []
-
-    def read(agent, path, *, private):
-        assert path == "/api/stream" and not private
-        calls.append(agent)
-        if agent == 2:
-            raise OSError()
-        return {"stats": {"incarnation": agent}}
-
-    monkeypatch.setattr(live, "_read", read)
-    monkeypatch.setattr(live.overview, "configured_model", lambda n: "fixture model")
-    settings = {
-        "REASONING_EFFORT": "high",
-        "HOST2_REASONING_EFFORT": "medium",
-        "HOST4_REASONING_EFFORT": "xhigh",
-    }
-    monkeypatch.setattr(live.overview, "_env", lambda key: settings.get(key, ""))
-    monkeypatch.setattr(live.overview, "console_token", lambda n: "")
-    store = live.LiveRecords(tmp_path, 10)
+def test_live_fleet_preserves_unavailable_slots_and_separates_edits(tmp_path, monkeypatch):
+    root = tmp_path / "mounts"
+    for n in (1, 3):
+        fixture = build_fixture(root / f"agent-{n}", archive_lines=18)
+        (fixture.telemetry / "work/agent.py").write_text(f"x = {n}\n")
+    store = live.LiveRecords(root, tmp_path / "index", env=settings(3))
+    monkeypatch.setattr(live.server.commentary, "publish_beat", lambda b: pytest.fail("broadcast"))
+    store.refresh()
     fleet = store.fleet()
-    assert fleet["run_id"] == tmp_path.name
-    assert fleet["mode"] == "live" and len(fleet["agents"]) == 10
-    assert [a["effort"] for a in fleet["agents"][:4]] == ["high", "medium", "high", "xhigh"]
+    assert fleet["run_id"] == "test-run" and fleet["mode"] == "live"
+    assert [a["effort"] for a in fleet["agents"]] == ["high", "medium", "high"]
     assert fleet["agents"][1]["stage"] is None and fleet["agents"][1]["error"]
-    assert fleet["agents"][9]["stage"]["stats"]["incarnation"] == 10
-    assert store.fleet() == fleet and len(calls) == 10
+    for n in (1, 3):
+        row = fleet["agents"][n - 1]
+        assert row["model"] == f"model-{n}" and row["index_complete"]
+        assert row["stage"]["code"]["latest_edit"] is None
+        assert row["stage"]["stats"]["incarnation"] == 5
+        lineage = json.loads(store.get(n, "lineage", {}).body)
+        assert [life["ordinal"] for life in lineage["lives"]] == [5, 4, 3, 2, 1]
+        assert lineage["lives"][0]["current"]
+        assert json.loads(store.get(n, "snapshot", {}).body) == row["stage"]
+    assert store.get(2, "snapshot", {}).status == 503
+    (fixture.telemetry / "work/agent.py").write_text("x = 400\n")
+    assert store.fleet() == fleet
+    store.refresh()
+    rows = store.fleet()["agents"]
+    assert rows[0]["stage"]["code"]["latest_edit"] is None
+    assert rows[2]["stage"]["code"]["latest_edit"]
+    now = time.time()
+    monkeypatch.setattr(live.time, "time", lambda: now + 60)
+    assert "stale" in store.fleet()["agents"][0]["error"]
 
 
-def test_live_indexes_rotated_records_and_supplies_history_views(tmp_path, monkeypatch):
-    fixture = build_fixture(tmp_path / "source", archive_lines=18)
-    monkeypatch.setattr(
-        live, "_source", lambda agent: DirectorySource(fixture.transcripts, fixture.telemetry)
-    )
-    store = live.LiveRecords(tmp_path / "index", 1)
+def test_live_indexes_rotated_records_and_supplies_history_views(tmp_path):
+    build_fixture(tmp_path / "agent-1", archive_lines=18)
+    store = live.LiveRecords(tmp_path, tmp_path / "index", env=settings(1))
     store.prepare()
     store.prepare()
     try:
@@ -142,15 +138,26 @@ def test_live_indexes_rotated_records_and_supplies_history_views(tmp_path, monke
         assert evidence.status == 200 and json.loads(evidence.body)["timestamp"]
     finally:
         store.close()
-        store._poller.join(5)
     assert not store._poller.is_alive()
 
 
-def test_live_blog_respects_per_slot_publication_setting(monkeypatch):
-    settings = {"HOST2_STAGE_PUBLISH_BLOG": "off", "STAGE_PUBLISH_BLOG": "yes"}
-    monkeypatch.setattr(live.overview, "_env", lambda k, default: settings.get(k, default))
-    monkeypatch.setattr(live, "_read", lambda *args, **kwargs: {"entries": []})
-    assert live._posts(1, {})["total"] == 0
-    with pytest.raises(live.StageError) as exc:
-        live._posts(2, {})
-    assert exc.value.status == 404
+def test_rotation_that_regrows_between_polls_resets_counters_and_diagnostics(tmp_path):
+    path = tmp_path / "transcript"
+    path.write_bytes(b"{}\n{}\n")
+    assert data._count_lines(path) == len(diag._index(path)) == 2
+    path.write_bytes(b'{"stream":"new"}\n')
+    assert data._count_lines(path) == len(diag._index(path)) == 1
+    assert diag._index(path)[0][3] == "new"
+
+
+def test_live_snapshot_ignores_a_symlinked_shared_diode(tmp_path):
+    root = tmp_path / "evidence"
+    build_fixture(root / "agent-1")
+    outside = tmp_path / "outside"
+    (outside / "published").mkdir(parents=True)
+    (outside / "published" / "test.txt").write_text("unrelated file")
+    (root / "shared").mkdir()
+    (root / "shared" / "diode").symlink_to(outside)
+    store = live.LiveRecords(root, tmp_path / "index", env=settings(1))
+    store.refresh()
+    assert store.fleet()["agents"][0]["stage"]["diode"]["published_total"] == 0

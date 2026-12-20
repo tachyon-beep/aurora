@@ -1,5 +1,8 @@
 import difflib
 import os
+import stat
+
+from stage import data
 
 PREVIEW_CAP = 262_144
 
@@ -17,23 +20,30 @@ def resolve_within(root, rel_path):
     return None
 
 
-def list_directory(path):
-    """List a directory as dicts with name, is_dir, size, and mtime."""
+def list_directory(path, *, root=None):
+    """List a bounded number of entries using one checked directory descriptor."""
     entries = []
-    for name in os.listdir(path):
-        full = os.path.join(path, name)
-        try:
-            stat = os.stat(full, follow_symlinks=False)
-        except OSError:
-            continue
-        entries.append(
-            {
-                "name": name,
-                "is_dir": os.path.isdir(full) and not os.path.islink(full),
-                "size": stat.st_size,
-                "mtime": stat.st_mtime,
-            }
-        )
+    root_real = os.path.realpath(root if root is not None else path)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK)
+    try:
+        opened = os.readlink(f"/proc/self/fd/{fd}")
+        if opened != root_real and not opened.startswith(root_real + os.sep):
+            raise OSError("directory is outside the requested root")
+        for name in data.directory_names(fd):
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except OSError:
+                continue
+            entries.append(
+                {
+                    "name": name,
+                    "is_dir": stat.S_ISDIR(info.st_mode),
+                    "size": info.st_size,
+                    "mtime": info.st_mtime,
+                }
+            )
+    finally:
+        os.close(fd)
     entries.sort(key=lambda e: (not e["is_dir"], e["name"]))
     return entries
 

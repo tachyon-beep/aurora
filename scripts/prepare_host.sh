@@ -120,6 +120,8 @@ AURORA_BUILD_IMG=$BUILD_IMG AURORA_BUILD_SIZE=$BUILD_SIZE \
 "$PYTHON" "$REPO_DIR/scripts/build_console_seed.py" || fatal "the console seed step failed"
 "$PYTHON" "$REPO_DIR/scripts/build_compose.py" || fatal "the compose override step failed"
 
+"$PYTHON" "$REPO_DIR/scripts/prepare_observer.py" || fatal "the observer step failed"
+
 FSTAB=$("$PYTHON" "$VOLUMES" fstab) || fatal "the fstab lines could not be listed"
 print_block
 echo

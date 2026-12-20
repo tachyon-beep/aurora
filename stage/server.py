@@ -1198,10 +1198,9 @@ def publishing_enabled():
     return os.environ.get("STAGE_PUBLISH_BLOG", "").strip().lower() not in _PUBLISH_OFF_VALUES
 
 
-def _assemble_snapshot(now):
-    """Read every source and project it into the public snapshot shape."""
-    work = os.path.join(TELEMETRY_DIR, "work")
-    turns, total = data.load_tail_turns(transcript_path())
+def project_snapshot(now, *, work, transcript, events, diode_dir, publish, edit, life_counts):
+    """Build one slot's stream view without publishing beats or accessing a model worker."""
+    turns, total = data.load_tail_turns(transcript)
     incarnation = len(data.tombstone_paths(work)) + 1
     deaths = data.tombstone_deaths(work, now=now)
     data.annotate_lives(turns, deaths, incarnation)
@@ -1214,40 +1213,41 @@ def _assemble_snapshot(now):
         display_turns=data.loop_turns(display),
         lineage_entries=lineage,
         deaths=deaths,
-        transcript_path=transcript_path(),
+        transcript_path=transcript,
         now=now,
     )
     stats["model"] = _clip(str(stats.get("model") or ""), MODEL_CAP) or None
-    _overlay_census(stats, census.cached_life(stats["incarnation"]))
+    _overlay_census(stats, life_counts(stats))
     life = stats["incarnation"] if any(t.get("life") is not None for t in turns) else None
-    lanes = data.stream_lanes(events_path(), now=now)
-    diode = data.diode_activity(DIODE_DIR, deaths=deaths, incarnation=incarnation)
-    if publishing_enabled():
-        published, published_total = data.diode_published(DIODE_DIR, limit=DISPLAY_PUBLISHED)
+    lanes = data.stream_lanes(events, now=now)
+    if diode_dir is None:
+        diode = {"outputs": [], "operations_total": 0, "operations_life": 0}
+        spoken, spoken_total = [], 0
+    else:
+        diode = data.diode_activity(diode_dir, deaths=deaths, incarnation=incarnation)
+        spoken, spoken_total = data.diode_spoken(diode_dir, limit=DISPLAY_SPOKEN)
+    if publish and diode_dir is not None:
+        published, published_total = data.diode_published(diode_dir, limit=DISPLAY_PUBLISHED)
     else:
         published, published_total = [], 0
-    spoken, spoken_total = data.diode_spoken(DIODE_DIR, limit=DISPLAY_SPOKEN)
     beat = commentary.detect_beat(
         data.loop_turns(turns), stats, diode, published, now, spoken=spoken
     )
-    commentary.publish_beat(beat)
-    return {
+    snapshot = {
         "now": now,
         "stats": stats,
         "code": dict(
             data.code_stats(work),
-            latest_edit=_public_edit(codewatch.cached_edit()),
+            latest_edit=_public_edit(edit),
         ),
         "turns": [_public_turn(t) for t in display],
         "events": data.self_modification_events(turns, limit=6, life=life),
         "lanes": _public_lanes(lanes),
         "lanes_omitted": _lanes_omitted(lanes),
-        "pulse": _public_pulse(data.request_pulse(events_path(), now=now)),
-        "records": _public_records(
-            records.record_book(work, transcript_path=transcript_path(), now=now)
-        ),
-        "desk": _public_desk(desk.cached_verdicts()),
-        "achievements": _public_achievements(moments.achievements(ACHIEVEMENTS_CAP)),
+        "pulse": _public_pulse(data.request_pulse(events, now=now)),
+        "records": _public_records(records.record_book(work, transcript_path=transcript, now=now)),
+        "desk": None,
+        "achievements": [],
         "diode": {
             "outputs": diode["outputs"][:DISPLAY_OUTPUTS],
             "operations_total": diode["operations_total"],
@@ -1258,12 +1258,40 @@ def _assemble_snapshot(now):
             "spoken_total": spoken_total,
         },
         "lineage": lineage,
-        "story": _public_story(),
+        "story": None,
         "commentary": {
             "play": commentary.play_by_play(data.loop_turns(turns), diode, stats),
-            "colour": dict(commentary.colour_line(beat), evidence=commentary.beat_evidence(beat)),
+            "colour": {
+                "text": commentary.template_line(beat),
+                "generated": False,
+                "beat": beat.get("id") or "",
+                "evidence": commentary.beat_evidence(beat),
+            },
         },
     }
+    return snapshot, beat
+
+
+def _assemble_snapshot(now):
+    """The standalone broadcast augments the same projection with its own workers."""
+    snapshot, beat = project_snapshot(
+        now,
+        work=os.path.join(TELEMETRY_DIR, "work"),
+        transcript=transcript_path(),
+        events=events_path(),
+        diode_dir=DIODE_DIR,
+        publish=publishing_enabled(),
+        edit=codewatch.cached_edit(),
+        life_counts=lambda stats: census.cached_life(stats["incarnation"]),
+    )
+    commentary.publish_beat(beat)
+    snapshot["commentary"]["colour"].update(commentary.colour_line(beat))
+    snapshot.update(
+        desk=_public_desk(desk.cached_verdicts()),
+        achievements=_public_achievements(moments.achievements(ACHIEVEMENTS_CAP)),
+        story=_public_story(),
+    )
+    return snapshot
 
 
 def stream_snapshot():

@@ -3,9 +3,8 @@
 docker-compose.yml describes host 1 and is never modified. At AURORA_HOSTS=1
 this writes an override with no services in it, so `docker compose config` is
 the single-host configuration the repository has always produced. Every further
-host is additive: its own recorder, stage, stage console, viewer and bounded
-volume images, plus the mounts and variables its agent needs inside the one
-agent container.
+host adds one recorder, scoped evidence mounts in the observer and the mounts
+and variables its agent needs inside the shared environment.
 
 Every bounded mount is a bind of an image's data/ directory, taken from the
 manifest in scripts/volume_images.py, that refuses to start its service when
@@ -36,9 +35,7 @@ DEFAULT_DEST = REPO_ROOT / "docker-compose.override.yml"
 
 HOSTS_KEY = "AURORA_HOSTS"
 
-# Resource hygiene rather than a boundary: each further host costs four
-# containers and a share of one agent container's cpu and memory, and the port
-# offsets below would reach the next block of host ports beyond this.
+# Each additional slot needs a recorder, a workspace and space for its evidence.
 MAX_HOSTS = 20
 
 # The agent container's memory limit at one host (it must equal mem_limit on the
@@ -69,14 +66,7 @@ HEADER = (
     "# Edits are lost. Regenerate with python3 scripts/build_compose.py.\n"
 )
 
-# The sense ring's host directory: a directory that must already exist.
-SENSE_SOURCE = f"{volume_images.SOURCE_ROOT}/sense"
-
-# The two base services whose patch carries more than mounts: the agent takes
-# each further host's mounts, variables and tree, and the recorder the build
-# argument the agent's image is built with.
 AGENT_ROLE = volume_images.AGENT_ROLE
-RECORDER_ROLE = "recorder"
 
 
 class AgentResources(NamedTuple):
@@ -133,19 +123,6 @@ def agent_resources(count: int, compose: Path | None = None) -> AgentResources:
     )
 
 
-def ports(n: int) -> tuple[int, int, int]:
-    """The viewer, stage stream and stage console host ports for host n.
-
-    The stream port is published by stage_n and the console port by
-    stage_console_n.
-
-    Host 1 keeps the ports it has today; each further host is offset by ten, so
-    a host's three ports stay adjacent and no two hosts collide.
-    """
-    offset = 10 * (n - 1)
-    return 8090 + offset, 8091 + offset, 8092 + offset
-
-
 def fallback(n: int, name: str, default: str = "") -> str:
     """A HOSTn_ override falling back to the global of the same name.
 
@@ -153,15 +130,6 @@ def fallback(n: int, name: str, default: str = "") -> str:
     the first. The generated file holds this placeholder, never a value.
     """
     return f"${{HOST{n}_{name}:-${{{name}:-{default}}}}}"
-
-
-def port_var(n: int, name: str, default: int) -> str:
-    """A HOSTn_ port override, with no fallback to the global of that name.
-
-    The unsuffixed port variables belong to host 1, so falling back to one
-    would bind two hosts to the same port.
-    """
-    return f"${{HOST{n}_{name}:-{default}}}"
 
 
 def _bind(source: str, target: str, read_only: bool) -> str:
@@ -232,8 +200,8 @@ def _volumes_patch(role: str, count: int, named: bool) -> str:
 
 def _recorder(n: int, count: int, named: bool) -> str:
     return f"""  recorder_{n}:
-    image: aurora-harness
-    entrypoint: ["python", "/usr/local/lib/aurora/proxy.py"]
+    image: aurora-recorder
+    stop_grace_period: 330s
     environment:
       OPENROUTER_API_KEY: {fallback(n, "OPENROUTER_API_KEY")}
       LLM_BASE_URL: ${{LLM_BASE_URL:-}}
@@ -270,121 +238,6 @@ def _recorder(n: int, count: int, named: bool) -> str:
     mem_limit: 512m
     restart: unless-stopped
 {LOGGING_TEXT}"""
-
-
-def _viewer(n: int, count: int, named: bool) -> str:
-    """One further host's viewer, alone on a network of its own.
-
-    A published port needs a network, so a viewer cannot go without one. Left
-    to the default network it would share one with host 1's viewer, which
-    falsifies both "the viewer is on no shared network" and "the viewer remains
-    the sole occupant of the compose default network". A network per viewer
-    keeps each one alone and leaves the default network to host 1.
-    """
-    viewer_port, _, _ = ports(n)
-    return f"""  viewer_{n}:
-    image: aurora-viewer
-    environment:
-      TRANSCRIPT_DIR: /transcripts
-      VIEWER_PORT: "8090"
-    volumes:
-{_mounts(volume_images.mounts_for("viewer", n, count), named)}    ports:
-      - "127.0.0.1:{port_var(n, "VIEWER_HOST_PORT", viewer_port)}:8090"
-    networks: [viewer_{n}]
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    pids_limit: 128
-    mem_limit: 256m
-    restart: "no"
-{LOGGING_TEXT}"""
-
-
-def _stage(n: int, count: int, named: bool) -> str:
-    """One further host's stream page, on the stream network with cloudflared.
-
-    It serves the stream port alone and holds no console token: the console is
-    stage_console_n, which shares no network with the tunnel.
-    """
-    _, stream_port, _ = ports(n)
-    sense = "      - sense:/sense:ro\n" if named else _bind(SENSE_SOURCE, "/sense", True)
-    return f"""  stage_{n}:
-    image: aurora-stage
-    environment:
-      STAGE_ROLE: stream
-      TRANSCRIPT_DIR: /transcripts
-      DIODE_DIR: /diode
-      TELEMETRY_DIR: /telemetry
-      SENSE_DIR: /sense
-      STAGE_SUMMARY_API_KEY: {fallback(n, "STAGE_SUMMARY_API_KEY")}
-      STAGE_SUMMARY_BASE_URL: {fallback(n, "STAGE_SUMMARY_BASE_URL")}
-      STAGE_SUMMARY_MODEL: {fallback(n, "STAGE_SUMMARY_MODEL")}
-      STAGE_SUMMARY_INTERVAL_SECONDS: {fallback(n, "STAGE_SUMMARY_INTERVAL_SECONDS")}
-      STAGE_COMMENTARY_MODEL: {fallback(n, "STAGE_COMMENTARY_MODEL")}
-      STAGE_COMMENTARY_INTERVAL_SECONDS: {fallback(n, "STAGE_COMMENTARY_INTERVAL_SECONDS")}
-      STAGE_ANALYSIS_MODEL: {fallback(n, "STAGE_ANALYSIS_MODEL")}
-      STAGE_ANALYSIS_DURATION_SECONDS: {fallback(n, "STAGE_ANALYSIS_DURATION_SECONDS")}
-      STAGE_PUBLISH_BLOG: {fallback(n, "STAGE_PUBLISH_BLOG", "1")}
-    volumes:
-{_mounts(volume_images.mounts_for("stage", n, count), named)}{sense}    ports:
-      - "127.0.0.1:{port_var(n, "STAGE_STREAM_PORT", stream_port)}:8091"
-    networks: [stream]
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    pids_limit: 128
-    mem_limit: 256m
-    restart: unless-stopped
-{LOGGING_TEXT}"""
-
-
-def _stage_console(n: int, count: int, named: bool) -> str:
-    """One further host's operator console, alone on a network of its own.
-
-    The base stage_console's shape for this host: its own transcripts and
-    telemetry, the shared diode, all read-only, and its host's console port.
-    On the stream network it would be reachable by cloudflared, and on one
-    shared console network every host's console would reach the others, so
-    each gets a network it occupies alone, as each viewer does. It waits on
-    stage_n so that a recreated stage releases the console port first.
-    """
-    _, _, console_port = ports(n)
-    return f"""  stage_console_{n}:
-    image: aurora-stage
-    depends_on: [stage_{n}]
-    environment:
-      STAGE_ROLE: console
-      TRANSCRIPT_DIR: /transcripts
-      DIODE_DIR: /diode
-      TELEMETRY_DIR: /telemetry
-      STAGE_CONSOLE_TOKEN: {fallback(n, "STAGE_CONSOLE_TOKEN")}
-      AURORA_VOLUME_WARN_PERCENT: {fallback(n, "AURORA_VOLUME_WARN_PERCENT")}
-    volumes:
-{_mounts(volume_images.mounts_for("stage_console", n, count), named)}    ports:
-      - "127.0.0.1:{port_var(n, "STAGE_CONSOLE_PORT", console_port)}:8092"
-    networks: [console_{n}]
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    pids_limit: 128
-    mem_limit: 256m
-    restart: unless-stopped
-{LOGGING_TEXT}"""
-
-
-def _networks(count: int) -> str:
-    """One network per further host's viewer and one per its console.
-
-    Each of those services is the sole occupant of its own network.
-    """
-    body = "".join(f"  viewer_{n}: {{}}\n  console_{n}: {{}}\n" for n in range(2, count + 1))
-    return f"networks:\n{body}"
 
 
 def _depends(count: int) -> str:
@@ -452,54 +305,52 @@ def _agent(count: int, named: bool) -> str:
     )
 
 
-def _recorder_patch(count: int, named: bool) -> str:
-    """The patch giving the base recorder the same image build argument.
-
-    The recorder and the agent share the aurora-harness image. Both declare
-    build:, so both must pass the same argument or the image would be rebuilt
-    with a different set of mountpoints depending on which service built it.
-    It also carries host 1's recorder mounts of the kinds the base file lacks.
-    """
-    if count <= 1:
-        return _volumes_patch(RECORDER_ROLE, count, named)
-    mounts = _host1_mounts(RECORDER_ROLE, count)
-    text = f"""  recorder:
-    build:
-      args:
-        {HOSTS_KEY}: "{count}"
-"""
-    if mounts:
-        text += "    volumes:\n" + _mounts(mounts, named)
-    return text
+def _observer(count: int, named: bool) -> str:
+    if count == 1:
+        return _volumes_patch("observer", count, named)
+    mounts = _host1_mounts("observer", count) + [
+        mount
+        for n in range(2, count + 1)
+        for mount in volume_images.mounts_for("observer", n, count)
+    ]
+    labels = "".join(
+        f"      HOST{n}_LLM_MODEL: {fallback(n, 'LLM_MODEL')}\n"
+        f"      HOST{n}_REASONING_EFFORT: {fallback(n, 'REASONING_EFFORT')}\n"
+        f"      HOST{n}_STAGE_PUBLISH_BLOG: {fallback(n, 'STAGE_PUBLISH_BLOG', '1')}\n"
+        for n in range(2, count + 1)
+    )
+    return (
+        f'  observer:\n    environment:\n      AURORA_HOSTS: "{count}"\n'
+        + labels
+        + "    volumes:\n"
+        + _mounts(mounts, named)
+        + f'  reviewer:\n    environment:\n      AURORA_HOSTS: "{count}"\n'
+    )
 
 
 def build_text(count: int, *, named_volumes: bool = False) -> str:
-    """The override file's contents for a stack of count hosts."""
-    services = _agent(count, named_volumes) + _recorder_patch(count, named_volumes)
+    """Add each recorder and scope the read-only evidence paths to these same slots."""
+    if type(count) is not int or not 1 <= count <= MAX_HOSTS:
+        raise ValueError("Invalid agent count")
+    services = _agent(count, named_volumes) + _observer(count, named_volumes)
     services += "".join(
         _volumes_patch(role, count, named_volumes)
         for role in _base_roles()
-        if role not in (AGENT_ROLE, RECORDER_ROLE)
+        if role not in (AGENT_ROLE, "observer")
     )
-    services += "".join(
-        render(n, count, named_volumes)
-        for n in range(2, count + 1)
-        for render in (_recorder, _viewer, _stage, _stage_console)
-    )
+    services += "".join(_recorder(n, count, named_volumes) for n in range(2, count + 1))
     if not services:
         return HEADER + "services: {}\n"
-    networks = _networks(count) if count > 1 else ""
     if named_volumes:
         volumes = "".join(f"  {name}: {{}}\n" for name in volume_images.names(count))
         return (
             "# Generated by scripts/build_compose.py --named-volumes\n"
             + "services:\n"
             + services
-            + networks
             + "volumes:\n"
             + volumes
         )
-    return HEADER + "services:\n" + services + networks
+    return HEADER + "services:\n" + services
 
 
 def host_count(source: Path | None = None) -> int:

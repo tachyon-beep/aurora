@@ -2,10 +2,11 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Aurora is a Docker Compose setup for running an LLM agent that can edit its own source code. The
-agent runs in a container with no network interface. It reaches the model through a separate
-proxy that holds the API key and records every request and response. The diode handles web and media retrieval.
-The agent, video and camera containers have no external network connection.
+Aurora runs self-modifying LLM agents in one shared Docker container. Each workspace
+has a recorder that holds the provider key, forwards model requests and records
+the exchanges. The agents reach the recorders over Unix sockets. The diode handles web
+and media retrieval. The agent, video, camera and observer containers have only loopback
+network interfaces. A single gateway serves the private dashboard.
 
 It is a personal research project, built to watch what an open-ended, self-modifying agent does
 over long runs when it is given no task. It is not a framework or a library, and it is not
@@ -17,9 +18,11 @@ Project page: <https://tachyon-beep.github.io/aurora/> (built from `site/`).
 
 - Experimental. It has been developed and run by its author on Linux, against OpenRouter and
   OpenAI-compatible endpoints.
-- The host test suite is extensive, but the full stack needs Docker, root access to mount loop
-  images, and roughly 67 GiB of preallocated disk at the default sizes. There is no CI for the
-  tests; only the project page is deployed by a workflow.
+- The default bounded storage mode needs root access to mount loop images. It reserves
+  75.4375 GiB for one agent or 207.8125 GiB for four. External storage and Docker named
+  volumes allocate space on demand. Docker images, build cache, logs and backups take
+  additional space. Only the project page is deployed by a workflow.
+
 - Interfaces, file layouts and defaults change without notice.
 
 ## What the agent starts with
@@ -61,70 +64,50 @@ then resets the working tree, and finally the container is replaced.
 
 ## Architecture
 
+One private Compose project owns the experiment, observation and scheduled reviews.
+Four agents use **11 services and four networks**. Every additional workspace adds one
+recorder. The gateway publishes the only two host ports.
+
 ```mermaid
 flowchart LR
-    agent["agent<br/>edits its own code<br/>no network interface"]
-    recorder["recorder<br/>holds the upstream API key<br/>logs bodies, not headers"]
-    diode["diode<br/>fixed command set<br/>checked web fetches"]
-    viewer["viewer<br/>read-only · loopback :8090"]
-    stage["stage<br/>read-only stream page :8091"]
-    console["stage console<br/>token-gated · loopback :8092"]
-
-    tvol[("transcripts")]
-    dvol[("diode")]
-    svol[("state")]
-    pvol[("pump")]
-    mvol[("telemetry")]
-
-    model(["model provider"])
-    web(["the web"])
-    audience(["viewers (optional tunnel)"])
-
-    agent -- "unix socket" --> recorder
-    recorder --> model
-    recorder -- "writes" --> tvol
-    viewer -. "reads" .-> tvol
-
-    agent -- "writes commands" --> dvol
-    dvol -- "reads results" --> agent
-    diode -- "reads commands · writes results" --> dvol
-    agent -- "/video" --> video
-    video -- "private Unix socket" --> diode
-    sense -- "private Unix socket" --> diode
-    sense -- "/sense · read-only" --> agent
-    diode --> web
-    agent --> svol
-    agent -- "registers entries" --> pvol
-
-    agent -- "watchdog mirrors /work" --> mvol
-    mvol -. "reads" .-> stage
-    tvol -. "reads" .-> stage
-    dvol -. "reads" .-> stage
-    stage -.-> audience
-    mvol -. "reads" .-> console
-    tvol -. "reads" .-> console
-    dvol -. "reads" .-> console
+    desktop["Operator"] -->|"Local HTTP or LAN HTTPS"| gateway["Caddy"]
+    gateway -->|"Unix socket"| observer["Observer · offline"]
+    agent["Agent workspaces · offline"] -->|"Per-slot Unix sockets"| recorders["Model recorders"]
+    recorders --> provider["Configured providers"]
+    recorders --> transcripts[("Transcripts")]
+    agent -->|"Watchdog mirrors"| telemetry[("Telemetry")]
+    agent --> shared[("Shared diode")]
+    shared <--> diode["Diode"]
+    agent --> video["Video · offline"]
+    video -->|"Private socket"| diode
+    sense["Camera · offline"] -->|"Private socket"| diode
+    diode --> web["Web and media sources"]
+    sense --> frames[("Camera ring")]
+    frames --> agent
+    frames --> observer
+    shared --> observer
+    transcripts --> observer
+    telemetry --> observer
+    observer -->|"Bounded samples"| reviewer["Astra Review"]
+    reviewer -->|"Editions"| observer
+    reviewer -->|"Fixed model"| openai["OpenAI"]
 ```
 
-| Component | What it does | How it is constrained |
-|-----------|--------------|-----------------------|
-| **agent** | Runs the model loop (`agent.py` plus `chassis.py`) and edits its own source. | `network_mode: none`. Read-only image; it works in a RAM-backed copy at `/work` (tmpfs). Reaches the model only through a unix socket from the recorder, mounted read-only. |
-| **recorder** (`proxy.py`) | Forwards chat-completion requests to the configured upstream (OpenRouter by default), adds the API key, and appends each request and response to the transcript. Also serves extra model sockets that the agent can declare, with per-socket rate and token limits. | Each socket exposes one route, `POST /api/v1/chat/completions`. Headers are never logged, so the key does not reach the transcript. |
-| **diode** | Reads commands the agent writes to a shared volume, runs them from a fixed set (web fetches, posting to a blog, optional speech), and writes results back. | No code or arbitrary paths are accepted. Fetches are restricted by scheme and reject private, loopback and reserved addresses, including after redirects. Hourly limits are set by the operator. |
-| **watchdog** | Supervises the agent process and restores it when it stops working. | Its recovery baseline is a git tag built into the image. |
-| **pump** | A scheduler in the agent container. It runs processes listed in `/pump/entries.json` on a timer or keeps them running, across agent restarts. | No credential and no network. It can do nothing the agent could not already do. |
-| **state volume** | Empty storage mounted at `/state`. Nothing reads, runs or clears it automatically. | Mounted only into the agent. |
-| **telemetry volume** | A mirror of the agent's working tree and log, written by the watchdog. | Mounted read-only into the stage. Symlinks are copied as links and not followed. |
-| **stage** | A stream page for an OBS browser source, a telemetry page and a blog page. | Mounts the transcripts, telemetry and diode volumes read-only, plus one volume of its own for generated summaries. Never mounts `/state` and has no mutating endpoints. The only service an optional Cloudflare tunnel can reach. |
-| **stage console** | A token-gated operator view of the telemetry mirror, transcripts and diode, plus diagnostics. | Separate service on its own network, bound to host loopback, requires `STAGE_CONSOLE_TOKEN`. |
-| **video** | Answers a fixed set of commands about public videos: the agent supplies an 11-character id or a short search query, never a URL. | No network or credential. Checks commands and hourly limits before requesting media from the diode. |
-| **sense** | Writes still frames from operator-configured video feeds to a volume. | No network or credential. Requests a configured feed number from the diode. The agent sees only the read-only output. |
-| **viewer** | A live web view of the transcript. | Read-only, host loopback only, on no shared network. |
-| **books** | Documents from the gitignored `books/` directory at `/books`, bundled by default or mounted directly with external storage. | Read-only. |
+| Component | Responsibilities and access |
+| --- | --- |
+| Agent | Runs one watchdog and model loop per RAM workspace. All slots share the same files, processes, pump scheduler and private `/state`. The agent has no upstream credentials, transcript mounts or external network. |
+| Recorders | Each handles its own sockets, stream limits, provider authentication and transcript rotation. The slim image contains the proxy and its two adapters. |
+| Diode | Receives a fixed command vocabulary. Handles web and media retrieval and optional speech. Camera and video use separate private socket directories. |
+| Sense and video | These offline clients maintain the camera ring and process the video console. Only the camera service writes frames. Only the agent and video service mount `/video`. |
+| Observer | Reads each recorder's transcripts, the watchdog mirrors, shared diode files, camera frames and saved editions. Writes an index, samples and a private HTTP socket. Requires an observer login and has no external network or model key. |
+| Reviewer | Reads bounded samples and its own credential file. Writes the review schedule and editions. Has no access to the original transcripts or workspaces. |
+| Gateway | Caddy serves the private dashboard. Its only persistent mounts are TLS state and the read-only observer socket directory. |
 
-`AURORA_HOSTS` in `.env` runs several agents in the same agent container, each with its own
-recorder, stage, viewer and volumes. `scripts/build_compose.py` generates the extra services.
-Agents in one container can see each other's files and processes; this is intentional.
+`AURORA_HOSTS` selects one to twenty slots. `scripts/build_compose.py` generates the
+additional recorders, agent mounts and observer roster. A slot identifies the recorder
+used for a request. Agents share the container and may use one another's sockets, so
+a slot alone cannot establish who initiated an action. Shared publications likewise
+have no automatic author attribution.
 
 ### Media routing
 
@@ -149,62 +132,50 @@ volumes are provisioned by Compose.
 
 ## Containment
 
-What the setup provides:
+The agent can spend real money through the recorder. The core socket has no hard spend
+ceiling. Set provider budgets before running unattended. Auxiliary streams have separate
+operator ceilings. The diode limits web, video and speech commands. All these services
+depend on the Docker host and kernel for isolation.
 
-- **No network access from the agent.** The container has only a loopback interface. The model
-  is reachable through the recorder's unix socket and nothing else.
-- **No real credential in the agent container.** The agent runs with a dummy key. The upstream
-  key lives only in the recorder; the diode's optional speech key and the stage's optional
-  summary key live only in those services.
-- **A record the agent cannot edit.** Transcripts are written by the recorder to a volume the agent
-  does not mount. This is an append-only log outside the agent's reach, not a cryptographically
-  tamper-evident one.
-- **Bounded storage by default.** The default configuration uses preallocated ext4 loop
-  images. Optional Docker named volumes share the host's free space.
-- **Limited outbound channels.** Each way out (the diode, the video service, declared model
-  sockets) accepts a fixed vocabulary and is rate-limited by operator settings the agent cannot
-  change.
+The agent connects to recorder Unix sockets mounted read-only. Recorders add the
+provider credentials and record request and response bodies without headers.
+Treat transcripts, workspaces, snapshots and downloaded files as private, untrusted
+data. Any text entered into a request body may appear in the transcript. The
+observer exposes raw records only after authentication. Its mounts exclude `/state`,
+the model sockets, the Docker socket and the checkout.
 
-What it does not provide:
-
-- It is not a hardened sandbox. It relies on Docker and the host kernel being sound and the host
-  being trusted, and it has not been audited by anyone outside the project.
-- The agent can spend money. It can use the model key as fast as the recorder allows, and
-  spending through `core.sock` has no ceiling beyond the key's own balance.
-- Anything the agent posts through the diode's blog command can appear on the public stream page
-  if you expose it. `STAGE_PUBLISH_BLOG` turns that off.
+`STAGE_PUBLISH_BLOG=0` hides publications from the dashboard's blog view.
+`HOSTn_STAGE_PUBLISH_BLOG` overrides it by slot. The shared diode directory remains
+available to the signed-in operator through the file browser. The legacy broadcast
+and per-slot consoles are outside this deployment.
 
 `docs/security-audit-2026-08-17.md` and `docs/code-review-2026-10-03.md` are internal reviews.
 
 ## Quick start
 
-Requirements: Linux, Docker with Compose v2, Python 3, `fallocate`, ext4 tools, and `sudo` to
-mount the volume images.
+Use Linux, Docker with Compose v2, Python 3.13 and the Linux `acl` package. Default
+bounded storage also needs `fallocate`, ext4 tools and `sudo` to mount the images.
+For an existing experiment disk see [external storage](#one-instance-with-four-agents-and-external-storage).
 
 ```bash
-cp .env.example .env
-# set OPENROUTER_API_KEY in .env (or LLM_BASE_URL / LLM_API_KEY for another endpoint)
-
-sh scripts/prepare_host.sh
-docker compose up --build
+# Fresh checkout only. Add the provider settings to the private file before starting.
+umask 077
+test -e .env || cp .env.example .env
+# Edit .env and set the provider key.
+sh scripts/prepare_host.sh && docker compose build && docker compose up -d
 ```
 
-`prepare_host.sh` creates the preallocated volume images (67.375 GiB in total at one host by
-default; each size is an `AURORA_<KIND>_SIZE` setting), prints the `sudo` commands to mount them
-and the matching `/etc/fstab` lines, and exits 2 until you have run them. Run it again until it
-exits 0. It also builds the offline Rust, Common Lisp and model assets the agent image needs,
-generates the `/garden` documents, and writes the default model-socket configuration from the
-allow lists in `.env`.
+`prepare_host.sh` creates the images, shows the mount commands and prints matching
+`/etc/fstab` lines. Exit status 2 means the printed setup steps are pending. Rerun the
+script after completing them. It prepares the vendor assets, garden, model console seed,
+Compose override, dashboard login and TLS directory. A new installation starts with
+automatic paid reviews disabled.
 
-Once the stack is up:
-
-- `http://localhost:8090`: transcript viewer.
-- `http://localhost:8091`: stream page; `/telemetry` and `/blog` on the same port.
-- `http://localhost:8092/?token=<STAGE_CONSOLE_TOKEN>`: operator console (only if the token is
-  set).
-
-For a single view across every agent, start the [unified experiment console](#unified-experiment-console)
-with `.venv/bin/python -m review.server --live` and open `http://127.0.0.1:8088/`.
+Open [the local dashboard](http://127.0.0.1:8088/) as `observer`. By default the
+password file is `volumes/private/observer_password`. See
+[private access](#private-access) to reuse an existing login or configure the LAN.
+`docker compose up -d` starts model traffic. Use `docker compose down --remove-orphans`
+to stop the entire project. [Capture first](#saving-a-run) to keep the RAM workspaces.
 
 ### Building the image
 
@@ -213,21 +184,20 @@ the optional Afterimage game and four files from the [card game library](#card-g
 Regenerate the garden and rebuild after changing packages or allow lists.
 
 ```bash
-sh scripts/prepare_host.sh
-docker compose build
+sh scripts/prepare_host.sh && docker compose build
 ```
 
-Data on the volume images survives `reset`, watchdog recovery, container replacement and
-`docker compose down -v`, because there are no named Docker volumes. No script deletes an image;
-removing data is done by hand on the host.
+The bounded data images survive container replacement and Compose teardown.
+The private HTTP socket uses a small Compose volume. Recreating it has no effect on saved
+evidence or the separately mounted login and TLS files.
 
 ### Single agent with Docker named volumes and direct OpenAI
 
 For a single agent, the optional named-volume configuration stores writable data on Docker's storage filesystem. Its volumes share the available disk space. Ordinary shutdown preserves them. `docker compose down -v` deletes them.
 
-Set these values in the local, mode-0600 `.env` file and put the OpenAI project key in `LLM_API_KEY`. The recorder uses OpenAI Responses for buffered GPT-6.1 Terra, GPT-6.2 Sol, GPT-6.3 Astra, GPT-6.2 Astra, GPT-6 Luna and GPT-5.6 Luna function-tool requests on the core socket. The viewer and stage continue to consume the normal Aurora transcript format.
+Set these values in the local, mode-0600 `.env` file and put the OpenAI project key in `LLM_API_KEY`. The recorder uses OpenAI Responses for buffered GPT-6.1 Terra, GPT-6.2 Sol, GPT-6.3 Astra, GPT-6.2 Astra, GPT-6 Luna and GPT-5.6 Luna function-tool requests on the core socket. The observer reads the same transcript format.
 
-For these core requests the recorder asks OpenAI for an automatic reasoning summary. When the model returns one, Stage and the transcript viewer show it under “Reasoning summary” on the completed turn.
+For these core requests the recorder asks OpenAI for an automatic reasoning summary. When the model returns one, the observer shows it under “Reasoning summary” on the completed turn.
 
 ```dotenv
 AURORA_HOSTS=1
@@ -236,18 +206,22 @@ LLM_BASE_URL=https://api.openai.com/v1
 LLM_MODEL=gpt-6.2-astra
 ```
 
-On a fresh checkout, prepare the offline assets, build the images, and start the watch pages:
+On a fresh checkout prepare the assets and start just the dashboard with these commands.
 
 ```sh
 sh scripts/build_vendor.sh
 sh scripts/fetch_corpus.sh
 python3 scripts/build_garden.py --named-volumes --hosts 1
 python3 scripts/build_console_seed.py
+python3 scripts/prepare_observer.py
 docker compose build
-docker compose up -d stage viewer
+docker compose up -d gateway
 ```
 
-Open the broadcast on port 8091 or the transcript on port 8090. When ready, run `docker compose up -d` to start the agent and its supporting services. To pause model traffic while leaving both pages available, run `docker compose stop agent recorder`.
+The gateway starts the observer as a dependency. Run `docker compose up -d` to start
+the remaining services when ready. Stopping or removing the agent discards its RAM
+workspaces. Use `docker compose pause agent` for a temporary pause and
+`docker compose unpause agent` to resume.
 
 ### Configure each agent’s primary model
 
@@ -256,9 +230,7 @@ Set `HOST1_LLM_MODEL` through `HOST20_LLM_MODEL` independently in the experiment
 model through its own recorder. `STREAM_MODEL_ALLOW_TEXT` and `STREAM_MODEL_ALLOW_VISION`
 configure the advisor and image sockets separately.
 
-A twenty-agent stack uses 43 Docker networks, including a separate network for each
-viewer and stage console. On a daemon with a smaller address pool, configure enough
-non-overlapping subnets for those networks before starting the stack.
+Adding slots keeps the four networks for the recorders, diode, reviewer and gateway.
 
 For Astra and three Terras with Docker named volumes, start with a fresh
 Compose project name. Keep the OpenAI project key in `LLM_API_KEY` in the private `.env` file.
@@ -284,6 +256,7 @@ Once the offline assets are present, generate the named-volume override and buil
 The last command builds images without starting model traffic.
 
 ```sh
+python3 scripts/prepare_observer.py
 python3 scripts/build_compose.py --named-volumes
 python3 scripts/build_garden.py --named-volumes --hosts 4
 python3 scripts/build_console_seed.py
@@ -294,13 +267,12 @@ Run `python3 scripts/build_compose.py --list-models` to print the configured slo
 `.env`. An optional file path previews a prospective roster. Both forms work while the
 experiment is stopped. A change of host count requires regenerating the Compose configuration
 and rebuilding for that count. With the same host count and current images, model overrides
-take effect when the agent container is recreated.
+take effect when Compose recreates the affected services, including the observer.
 
 ### One instance with four agents and external storage
 
 Use the roster above with a fresh project name. One agent container runs four workspaces.
-Each has a separate recorder, viewer, stage and console. The diode, sense and video services
-are shared. The 20 services use six images.
+The four recorders share one image. The other seven services use one image each.
 
 On Linux with Docker BuildKit and the `acl` package, replace `COMPOSE_FILE` and add the two
 paths below in `.env`. Use absolute paths. The run directory must be new and its parent
@@ -314,7 +286,7 @@ AURORA_ASSETS_DIR=/mnt/data/aurora/assets
 ```
 
 Run the first command once per fresh experiment. The remaining commands regenerate the
-configuration and show the build plan without building or launching anything.
+configuration, validate the project and build its images. The experiment stays stopped.
 
 ```sh
 python3 scripts/prepare_external_storage.py
@@ -322,13 +294,13 @@ python3 scripts/build_compose.py
 python3 scripts/build_garden.py --named-volumes --hosts 4
 python3 scripts/build_console_seed.py
 docker compose config --quiet
-docker compose build --print
+docker compose build
 ```
 
 The garden flag describes shared disk capacity. State, telemetry, transcripts, scratch
 builds and media grow on demand with no individual quotas. Monitor free space on that
-disk. The agent mounts `books/`, `vendor/` and `corpus/` read-only. Both harness builds
-stop before the Dockerfile copies the books. Changes to the host books are visible at
+disk. The agent mounts `books/`, `vendor/` and `corpus/` read-only. The external build stops at the
+`runtime` target before the Dockerfile copies the books. Changes to the host books are visible at
 runtime. Docker still stores image layers, build cache and rotated service logs on its
 own filesystem. Check that disk before running `docker compose build`. Starting the
 stack with live credentials can incur charges.
@@ -345,7 +317,7 @@ island. There is no simulation, assigned role or instruction to find the other p
 The authenticated fleet overview shows the six most recently modified text or image
 files at its top level. Text and Markdown appear as plain text previews. Supported
 images are PNG, JPEG, GIF and WebP. The file browser shows the whole directory.
-The observer reads files through the existing console. It cannot determine authorship
+The observer reads the shared mount directly. It cannot determine authorship
 from the shared directory. Files survive workspace resets, and snapshots capture
 them with the rest of the diode volume.
 
@@ -369,37 +341,30 @@ old stack without deleting volumes, back up what you want to keep, mount the new
 data into each image's `data/` directory, set ownership to `65532:65532`, and run
 `python3 scripts/volume_images.py check` before starting. The sense frame cache can be discarded.
 
-### Exposing the stream page
-
-To put the stream page on the internet, run a Cloudflare Tunnel pointing at
-`http://localhost:8091`, or set `TUNNEL_TOKEN` and run
-`docker compose --profile stream up cloudflared` with the tunnel pointing at
-`http://stage:8091`. Do not expose port 8092.
-
-`STAGE_SUMMARY_API_KEY` is an optional, separate key the stage uses to write short summaries
-of each agent run. Without it those summaries are simply absent.
-
 ### Resource limits
 
-The recorder handles at most two concurrent requests, 32 connections, 120 request bodies per
-minute and 2 MiB per body (`REQUEST_MAX_BYTES` lowers the size limit). The viewer pages at 64
-turns or 512 KiB. Most other limits are documented next to their settings in `.env.example`.
+Each recorder allows two concurrent requests, 32 connections and up to 2 MiB per
+request body. `REQUEST_MAX_BYTES` can lower that limit. The observer limits ordinary
+downloads to 512 MiB and media responses to 32 MiB. Individual previews and camera
+frames have smaller limits. See `.env.example` for operator settings.
 
 ## Operator tools
 
-Two scripts run on the host, outside the stack, and are not copied into any image:
-
-- `python scripts/overview.py` serves `127.0.0.1:8099`, a page with one tab per host and an
-  optional model-written commentary.
-- `python scripts/history.py` serves `127.0.0.1:8098/history`, a browser for every run of every
-  host. With `--enable-summaries` it also writes a model summary of each finished run (at most 200
-  requests a day per host). `--demo DIR` serves fixture data without a running stack. It keeps
-  decompressed copies of transcript archives under `$XDG_STATE_HOME/aurora-history`, about
-  128 MiB each, and does not prune them.
+- `python3 scripts/overview.py --run-dir PATH --hosts 4` prints the roster and the
+  current transcript segment's line count and latest core timestamp. Use
+  `--snapshot PATH` for a saved roster. The command starts no listener or model.
+- `python3 scripts/history.py --snapshot PATH` opens an optional standalone history
+  reader on `127.0.0.1:8098/history`. It also accepts `--run-dir PATH --hosts N` or
+  `--demo DIR`. Indexes and decompressed archives use separate directories under
+  `$XDG_STATE_HOME/aurora-history` or `~/.local/state/aurora-history`. Stop this
+  foreground tool with Ctrl+C. Its optional life summaries can incur charges when
+  `--enable-summaries` or `HISTORY_SUMMARIES=1` is set.
+- For direct reads the operator needs access to the evidence files. The included
+  live dashboard reads the mounted files as the service user.
 
 ## Unified experiment console
 
-The host-side observer opens on [Fleet overview](https://192.168.1.240:8089/#fleet).
+The Compose observer opens on [Fleet overview](https://192.168.1.240:8089/#fleet).
 Highlights select from the latest 40 indexed core exchanges per agent and recent shared
 publications. The first visit covers 15 minutes. Later visits use the last fleet observation
 time saved by this browser for this Compose project. **Mark seen** advances that time.
@@ -407,10 +372,10 @@ time saved by this browser for this Compose project. **Mark seen** advances that
 Select a highlight to inspect its source or choose an agent by model and reasoning effort.
 The console is read-only. The reading indicator shows when a page is holding its position.
 
-```sh
-.venv/bin/python -m review.server --live
-.venv/bin/python -m review.server --snapshot /path/to/snapshot
-```
+The observer reads mounted files directly and refreshes each slot every five seconds.
+A stale recorder, stale workspace mirror or incomplete index is flagged independently.
+The history index follows rotations. The latest in-memory stage counters and the
+diagnostic stream view describe the current segment.
 
 The fleet charts use one scale for all agents and sum tokens from completed requests in
 30-second intervals. Agent telemetry uses its own scale. **Prompt cache** divides cached
@@ -433,64 +398,44 @@ The catalog includes noncommercial scientific/educational imagery. Frames are sc
 1600 × 1200 and JPEG-encoded with their original overlays retained. Per-agent Infrastructure
 activity shows matching tool calls and links back to the original exchange.
 
-A paused snapshot normally shows its archived camera frames. To preview replacement sources
-independently, run `sense.py` with `SENSE_FEEDS=catalog` and `SENSE_DIR` set to a separate
-directory, then pass that directory to `review.server --snapshot PATH --camera-preview DIR`.
-The gallery labels this preview and uses the experiment's shared sensor again in live mode.
-Keep the preview directory separate from the experiment volumes and snapshots.
+Snapshots show the saved frames. No host camera preview runs as part of the project.
 
-Both modes require the `observer` login, including on loopback. The new password lives in
-`${XDG_STATE_HOME:-$HOME/.local/state}/aurora-observer/https-password`. For remote access run the
-backend on `127.0.0.1:18088` with `--behind-proxy` and put the supplied Caddy HTTPS edge on port
-8088. Start it with `OBSERVER_LAN_IP=192.168.1.240 sh review/deploy/start-edge.sh`. The edge
-overwrites the peer and Host headers and accepts only GET and HEAD. Point local DNS for aurora.home.arpa at the LAN address and open https://aurora.home.arpa:8088. This hostname uses Caddy’s
-private CA. Trust its public root certificate on your own clients before signing in.
+### Private access
 
-For `aurora.foundryside.dev`, supply the Let’s Encrypt chain and private key in
-`~/.config/aurora-observer/tls/fullchain.pem` and `privkey.pem` (or set `OBSERVER_FULLCHAIN`
-and `OBSERVER_PRIVATE_KEY`). Keep the private key readable only by the edge service account.
-Set `OBSERVER_ORIGIN_PEERS` in a systemd edge-service override to the permitted source
-addresses, separated by spaces. The public virtual host defaults to loopback peers only.
-For a tunnel, allow the exact connector source address. For proxied DNS, use Cloudflare’s
-current published IP ranges and keep them current at both the edge and firewall.
-Restart `aurora-observer-edge.service` on certificate installation and renewal. Use the public
-URL on standard HTTPS port 443. For proxied DNS, configure Full (strict), restrict origin ingress
-to Cloudflare, and map origin TCP 443 to 8088. For a Tunnel, route to the HTTPS origin on 8088
-with origin TLS verification enabled and `originServerName` and `httpHostHeader` set to
-`aurora.foundryside.dev`. Bypass Cloudflare caching for this private console. Keep the other
-Aurora listeners private.
+Use [loopback HTTP](http://127.0.0.1:8088/) on Nyx. For Velma use
+[LAN HTTPS](https://192.168.1.240:8089/) or
+[aurora.home.arpa](https://aurora.home.arpa:8089/) with matching local DNS.
+All three links use the `observer` login. The two published sockets belong to Caddy.
+There are no per-agent web ports, public tunnel, LAN port 8088 or host review timer.
 
-### Four-agent access on Nyx
-
-One live observer serves the current four-agent experiment. The main dashboard at
-`https://aurora.home.arpa:8088`, the direct LAN link at `https://192.168.1.240:8089`
-and the local link at `http://127.0.0.1:8088` all show the same roster.
-`aurora-lan.service` also proxies the four sets of agent pages at their original
-port numbers. The direct LAN listeners accept clients on `192.168.1.0/24`. The Docker
-port mappings stay on loopback. Use the existing Caddy root certificate and observer
-login. Operator consoles also require their usual token.
-
-| Agent | Transcript viewer | Stream | Operator console |
-| --- | --- | --- | --- |
-| 1 · Astra high | 8090 | 8091 | 8092 |
-| 2 · Terra medium | 8100 | 8101 | 8102 |
-| 3 · Terra high | 8110 | 8111 | 8112 |
-| 4 · Terra xhigh | 8120 | 8121 | 8122 |
-
-These units assume the checkout is at `~/aurora` and Caddy is at `~/.local/bin/caddy`.
-The `review/deploy/90-live-run.conf` drop-in for `aurora-observer.service` selects
-live mode on `127.0.0.1:18088` and handles sign-in for both proxies. The live observer uses
-the project-specific history directory under `~/.local/state/aurora-observer/live/`.
-On Nyx the four-agent project's index directory links to the experiment disk.
-
-```sh
-systemctl --user status aurora-observer.service aurora-observer-edge.service aurora-lan.service
+```dotenv
+OBSERVER_LAN_IP=192.168.1.240
+AURORA_LAN_CIDR=192.168.1.0/24
+AURORA_SECRET_DIR=/home/john/.config/aurora-private
+AURORA_EDGE_DATA=/home/john/.local/state/aurora-edge
+AURORA_EDGE_UID=1000
 ```
 
-The dashboard can show the configured roster while the containers are stopped. The
-individual pages need the corresponding Docker services running. If Nyx responds
-locally and the desktop times out, check the host firewall for TCP ports 8089–8092,
-8100–8102, 8110–8112 and 8120–8122 from the desktop's LAN address.
+Those are the Nyx settings. Elsewhere use the host's own address, trusted client subnet
+and private paths. The two published ports default to loopback. The HTTPS source check
+sees the Docker bridge address on some local connections, so use the HTTP link locally.
+Only the gateway mounts the TLS state. Preserve the existing Caddy directory and its
+unprivileged owner when migrating. For a new CA, install just the public certificate
+`$AURORA_EDGE_DATA/caddy/pki/authorities/local/root.crt` on trusted clients after checking
+its identity. Keep the private keys on the server.
+
+`python3 scripts/prepare_observer.py` preserves the existing files. Use
+`--password-file PATH` to reuse a login and `--review-file PATH` to install a dedicated
+OpenAI key. Under `AURORA_SECRET_DIR`, Compose mounts `observer_password` only into
+the observer and `review_key` only into the reviewer. The default directory is
+`./volumes/private`. Use owner-only directories separate from experiment mounts.
+Replacing a file changes its inode. Recreate the affected consumer during the next
+start, for example with `docker compose up -d --force-recreate reviewer` for a key change.
+
+When migrating an existing installation, disable the old host observer, proxies,
+camera preview, review timer and any privileged port forward before using the gateway.
+A fresh run needs both a new project name and fresh storage. Retain the previous
+project's directories for replay.
 
 ### Automatic Astra review
 
@@ -505,41 +450,53 @@ Use **Edition** to read earlier reports. Opening `#review` selects the latest is
 puts its permanent address in the location bar. The visible page checks for new editions
 every minute and offers a link without replacing an open issue.
 Opening or refreshing the page makes no model request. The job retains each report in
-`review.json.editions/` next to the latest `review.json` in the project's observer directory.
+`review.json.editions/` next to the latest `review.json` on the `review_editions` volume.
 The archive grows by one small JSON file per edition. Snapshot capture includes both the
 latest report and the archive. Older reports without a headline keep their original text.
 The report command rejects a duplicate snapshot cutoff before calling the model. To
 request a separate reading of that snapshot, choose a different `--output` path.
 
-On Nyx the user units in `review/deploy/aurora-fleet-review.{service,timer}` run a review
-on timer activation and every 15 minutes thereafter. Each review makes one paid request
-for the fleet. The service requires `AURORA_REVIEW_PROJECT` in
-`~/.config/aurora-observer/review.env` to match the `COMPOSE_PROJECT_NAME` line in
-`.env`, a running agent container and at least one running recorder. The reviewer
-skips the request if there are no recorded turns. When changing experiments, update
-the project pin before enabling reviews for the new run.
+The Compose reviewer uses a single fixed schedule. It needs a current recorder and
+workspace heartbeat, a bounded sample from this project and new indexed exchanges.
+The observer refreshes the sample about once per minute. A new run can wait up to
+30 seconds for slower slots after the first evidence arrives. An unavailable slot is
+marked in the coverage notes. The reviewer persists its attempt before making a
+request and waits at least 15 minutes before another one, even after an interruption.
+A failed request leaves the previous edition readable.
 
-```sh
-systemctl --user list-timers --all aurora-fleet-review.timer
-systemctl --user disable --now aurora-fleet-review.timer  # stop future reviews
-systemctl --user enable --now aurora-fleet-review.timer   # start with an immediate review
-```
+`docker compose stop reviewer` stops the scheduler. An empty `review_key` disables
+paid reviews across starts. Use `python3 scripts/prepare_observer.py --disable` while
+stopped and recreate the reviewer on the next start. Nyx currently uses
+`--use-model-key` to copy its existing direct OpenAI key into the separate file.
+Both consumers still share provider access and budget. Rotating the model key does
+not update that copy.
 
 ### Saving a run
 
-To save a run, pause the shared agent, stop **every** model recorder, and leave the stages running
-while the capture command runs. It needs the Docker CLI and a new output directory. After capture,
-the snapshot can be opened while all experiment containers are down.
+Before teardown, supply a **new** snapshot directory on the data disk. Capture pauses
+the shared agent, drains the recorders, stops the reviewer and pauses media writers.
+It copies the RAM workspaces, transcripts, mirrors, shared media and complete editions.
+It preserves reset marker times and reindexes the copy before atomically publishing it.
+The private `/state`, pump and build directories stay on the experiment disk.
 
 ```sh
-.venv/bin/python -m scripts.capture_observer /path/to/new-snapshot
-.venv/bin/python -m review.report --snapshot /path/to/new-snapshot --output /path/to/new-snapshot/review.json
+.venv/bin/python -m scripts.capture_observer --freeze /path/to/new-snapshot
+# Only after a successful capture
+docker compose down --remove-orphans
 ```
 
-The second command generates a paid review with GPT-6.3 Astra at medium reasoning effort using the
-operator's OpenAI credential. It reviews each agent's latest partial and preceding completed life
-where available. The web server only reads the resulting report. In live mode use `--report PATH`
-to display a report generated for the same experiment.
+On failure keep the paused containers in place and inspect the reported error.
+After shutdown, serve the archive locally with a separate foreground process.
+The following example uses the Nyx login file.
+
+```sh
+.venv/bin/python -m review.server --snapshot /path/to/new-snapshot \
+  --password-file "$HOME/.config/aurora-private/observer_password"
+```
+
+To commission a **paid** review of a saved snapshot, run
+`python3 -m review.report --snapshot PATH --output PATH/review.json`.
+It uses the configured reviewer file or an explicit `--key-file PATH`.
 
 The [surface audit](docs/observer-surfaces.md) maps the original pages to the unified console.
 
@@ -552,10 +509,11 @@ The [surface audit](docs/observer-surfaces.md) maps the original pages to the un
 | `proxy.py`, `recorder_streams.py`, `recorder_responses.py` | The recorder. |
 | `diode.py`, `video.py`, `sense.py` | The outbound-channel services. |
 | `watchdog.py`, `pump.py`, `entrypoint.sh` | Supervision and scheduling inside the agent container. |
-| `viewer.py`, `stage/` | Transcript viewer, stream page and operator console. |
+| `review/` | Private dashboard, observer, sample format, Astra Review and gateway configuration. |
+| `stage/`, `viewer.py` | Shared projection functions and legacy standalone broadcast code. |
 | `Dockerfile*`, `docker-compose.yml` | Images and topology. |
 | `scripts/` | Host preparation, volume images, compose generation, container verification, operator tools. |
-| `aurora_history/` | The history page used by `scripts/history.py`. |
+| `aurora_history/` | The observer index, evidence views and standalone history reader. |
 | `site/` | The project page. |
 | `tests/` | Host test suite. |
 | `docs/` | Design notes, plans and reviews written during development. |
@@ -571,8 +529,11 @@ python3 -m venv .venv
 
 `scripts/verify_container.sh` builds an isolated stack and checks the containment properties. Run
 it only in a checkout with no `.env`, never next to a live stack. The container smoke test runs
-only with `AURORA_CONTAINER_SMOKE=1`. A few tests need DNS or a headless Chromium (for the
-history page) and fail without them.
+only with `AURORA_CONTAINER_SMOKE=1`. Set `VERIFY_HOSTS=4` to exercise four slots.
+When the offline vendor assets live on a different disk, set `VERIFY_PARENT` to an
+existing directory on that disk. The verifier uses a fresh child directory, disposable
+image tags, local stubs and two loopback ports. Set `AURORA_TEST_CHROME` to an installed
+Chrome or Chromium executable to run the browser tests.
 
 Runtime installs use the hashed `requirements-*.lock` files. Regenerate them with
 `uv pip compile --generate-hashes --python-version 3.13 --python-platform x86_64-manylinux_2_28`

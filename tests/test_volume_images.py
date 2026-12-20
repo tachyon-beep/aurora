@@ -37,7 +37,9 @@ LITERAL_VARIABLES = (
     "AURORA_TRANSCRIPTS_SIZE",
     "AURORA_LLM_CONSOLE_SIZE",
     "AURORA_LLM_SOCK_SIZE",
-    "AURORA_STAGE_STATE_SIZE",
+    "AURORA_OBSERVER_INDEX_SIZE",
+    "AURORA_REVIEW_SAMPLES_SIZE",
+    "AURORA_REVIEW_EDITIONS_SIZE",
     "AURORA_VOLUME_WARN_PERCENT",
 )
 
@@ -156,9 +158,9 @@ def _failures(result) -> list[str]:
 # names and the table
 
 
-def test_ten_images_at_one_host_and_twenty_five_at_four() -> None:
-    assert len(volume_images.names(1)) == 10
-    assert len(volume_images.names(4)) == 25
+def test_eight_shared_images_plus_four_per_host() -> None:
+    assert len(volume_images.names(1)) == 12
+    assert len(volume_images.names(4)) == 24
 
 
 def test_names_are_listed_kind_by_kind_with_host_suffixes() -> None:
@@ -176,8 +178,9 @@ def test_names_are_listed_kind_by_kind_with_host_suffixes() -> None:
         "llm_console_2",
         "llm_sock",
         "llm_sock_2",
-        "stage_state",
-        "stage_state_2",
+        "observer_index",
+        "review_samples",
+        "review_editions",
     ]
 
 
@@ -197,7 +200,9 @@ def test_the_table_holds_the_bounded_volume_figures() -> None:
         "transcripts": ("32G", "AURORA_TRANSCRIPTS_SIZE", "per_host", False),
         "llm_console": ("64M", "AURORA_LLM_CONSOLE_SIZE", "per_host", True),
         "llm_sock": ("64M", "AURORA_LLM_SOCK_SIZE", "per_host", False),
-        "stage_state": ("256M", "AURORA_STAGE_STATE_SIZE", "per_host", False),
+        "observer_index": ("8G", "AURORA_OBSERVER_INDEX_SIZE", "shared", False),
+        "review_samples": ("64M", "AURORA_REVIEW_SAMPLES_SIZE", "shared", False),
+        "review_editions": ("256M", "AURORA_REVIEW_EDITIONS_SIZE", "shared", False),
     }
     assert all(kind.in_base for kind in volume_images.KINDS)
     assert volume_images.kind("build").default_size == "10G"
@@ -262,19 +267,17 @@ def test_host_one_mounts_match_the_base_services() -> None:
     ]
     assert volume_images.mounts_for("diode", 1, 1) == [(source("diode"), "/diode", False)]
     assert volume_images.mounts_for("video", 1, 1) == [(source("video"), "/video", False)]
-    assert volume_images.mounts_for("viewer", 1, 1) == [
-        (source("transcripts"), "/transcripts", True)
+    assert volume_images.mounts_for("observer", 1, 1) == [
+        (source("diode"), "/evidence/shared/diode", True),
+        (source("telemetry"), "/evidence/agent-1/telemetry", True),
+        (source("transcripts"), "/evidence/agent-1/transcripts", True),
+        (source("observer_index"), "/index", False),
+        (source("review_samples"), "/samples", False),
+        (source("review_editions"), "/editions", True),
     ]
-    assert volume_images.mounts_for("stage", 1, 1) == [
-        (source("diode"), "/diode", True),
-        (source("telemetry"), "/telemetry", True),
-        (source("transcripts"), "/transcripts", True),
-        (source("stage_state"), "/stage-state", False),
-    ]
-    assert volume_images.mounts_for("stage_console", 1, 1) == [
-        (source("diode"), "/diode", True),
-        (source("telemetry"), "/telemetry", True),
-        (source("transcripts"), "/transcripts", True),
+    assert volume_images.mounts_for("reviewer", 1) == [
+        (source("review_samples"), "/samples", True),
+        (source("review_editions"), "/editions", False),
     ]
     assert volume_images.mounts_for("agent", 1) == volume_images.mounts_for("agent", 1, 1)
 
@@ -288,11 +291,9 @@ def test_further_hosts_mount_their_own_images_and_the_shared_ones() -> None:
         (source("llm_console_2"), "/llm/console2", False),
         (source("llm_sock_2"), "/llm/sock2", True),
     ]
-    assert volume_images.mounts_for("stage", 3, 4) == [
-        (source("diode"), "/diode", True),
-        (source("telemetry_3"), "/telemetry", True),
-        (source("transcripts_3"), "/transcripts", True),
-        (source("stage_state_3"), "/stage-state", False),
+    assert volume_images.mounts_for("observer", 3, 4) == [
+        (source("telemetry_3"), "/evidence/agent-3/telemetry", True),
+        (source("transcripts_3"), "/evidence/agent-3/transcripts", True),
     ]
     assert volume_images.mounts_for("recorder", 4, 4) == [
         (source("transcripts_4"), "/transcripts", False),
@@ -303,7 +304,7 @@ def test_further_hosts_mount_their_own_images_and_the_shared_ones() -> None:
 
 def test_mounts_for_emits_placeholders_not_resolved_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AURORA_VOLUMES_DIR", "/elsewhere/volumes")
-    roles = ("agent", "recorder", "diode", "video", "viewer", "stage", "stage_console")
+    roles = ("agent", "recorder", "diode", "video", "observer", "reviewer")
     entries = [
         entry for role in roles for n in (1, 2, 4) for entry in volume_images.mounts_for(role, n, 4)
     ]
@@ -572,7 +573,7 @@ def test_list_prints_name_size_image_and_mount_point(tmp_path: Path, capsys) -> 
     assert volume_images.main(["list", "--hosts", "1"], source=source, environ={}) == 0
 
     lines = capsys.readouterr().out.splitlines()
-    assert len(lines) == 10
+    assert len(lines) == 12
     assert lines[0] == "state 4G /srv/i/state.img /srv/v/state"
     assert "build 10G /srv/i/build.img /srv/v/build" in lines
 
@@ -582,7 +583,7 @@ def test_list_reads_the_host_count_from_the_env_file_by_default(tmp_path: Path, 
 
     assert volume_images.main(["list"], source=source, environ={}) == 0
 
-    assert len(capsys.readouterr().out.splitlines()) == 15
+    assert len(capsys.readouterr().out.splitlines()) == 16
 
 
 def test_root_prints_the_resolved_volumes_directory(tmp_path: Path, capsys) -> None:
@@ -599,7 +600,7 @@ def test_fstab_lines_carry_absolute_paths_and_the_mount_options(tmp_path: Path, 
     assert volume_images.main(["fstab", "--hosts", "2"], source=source, environ={}) == 0
 
     lines = capsys.readouterr().out.splitlines()
-    assert len(lines) == 15
+    assert len(lines) == 16
     assert (
         lines[0]
         == f"/srv/i/state.img {ROOT}/v/state ext4 loop,nofail,nosuid,nodev,X-fstrim.notrim 0 2"
@@ -1046,7 +1047,7 @@ def test_a_kind_added_to_the_table_reaches_every_subcommand(tmp_path, monkeypatc
     )
     assert f"poll_2 16M new, 16.0 MiB to allocate: {poll_2}.img" in outputs["plan"]
     assert "poll_2: not ready" in outputs["check"]
-    assert len(volume_images.plan(2, source, environ)) == 17
+    assert len(volume_images.plan(2, source, environ)) == 18
 
 
 # ignore files and image allow-list

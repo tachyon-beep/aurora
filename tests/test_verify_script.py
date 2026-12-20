@@ -51,7 +51,7 @@ def test_verifier_starts_and_tears_down_a_local_stub_upstream():
     # The stub must be detached before the network it sits on is torn down,
     # so its removal has to precede "compose down" in the cleanup trap.
     stub_rm_pos = text.index('docker rm -f "$STUB_CONTAINER"')
-    compose_down_pos = text.index("docker compose down --remove-orphans")
+    compose_down_pos = text.index("docker compose down --volumes --remove-orphans")
     assert stub_rm_pos < compose_down_pos
     # No stub port is published to the host; the stub is reachable only from
     # containers on the run's own egress network.
@@ -125,41 +125,40 @@ def test_verifier_checks_the_socket_rather_than_a_recorder_port():
     assert "socket is not unlinkable from the agent" in text
 
 
-def test_verifier_checks_the_console_as_its_own_service():
-    text = _script()
-    assert "console_cid=$(docker compose ps -q stage_console)" in text
-    assert (
-        '[ -n "$console_cid" ] || { echo "FAIL: stage_console container not running"; exit 1; }'
-        in text
-    )
-    for path in ("/video", "/state"):
-        assert f'echo "FAIL: stage mounts {path}"; exit 1' in text
-        assert f'echo "FAIL: stage_console mounts {path}"; exit 1' in text
-    assert "for svc in recorder diode sense video viewer stage stage_console; do" in text
+def test_verifier_checks_the_three_private_services_and_teardown():
+    script = _script()
+    checks = Path("scripts/verify_private.py").read_text()
+    assert "observer reviewer gateway" in script
+    assert "scripts/verify_private.py" in script
+    assert "scripts/capture_observer.py --freeze" in script
+    assert "docker compose stop recorder" in script and "docker compose start recorder" in script
+    assert "proxy.rotate_if_needed" in script and "docker compose restart reviewer" in script
+    assert "after-rotation" in script and "after-rotation" in checks
+    assert "model.compose_report" in checks and "InterruptedError" in checks
+    assert "docker compose stop observer" in script and "docker compose start observer" in script
+    assert "test ! -e /run/observer/http.sock" in script
+    assert 'test ! -e "$AURORA_VOLUMES_DIR/review_samples/data/heartbeat.json"' in script
+    assert "docker compose ps -aq" in script
+    for path in (
+        "/run/observer",
+        "/samples",
+        "/editions",
+        "/run/secrets/review_key",
+        "/run/secrets/observer_password",
+        "/evidence/shared/diode",
+    ):
+        assert path in checks
+    assert "HostIp" in checks and "PortBindings" in checks
+    assert "stage_console" not in script
 
 
-def test_verifier_checks_the_console_is_off_the_stream_network():
-    text = _script()
-    block = text.split('echo "==> the console runs as stage_console, alone on its own network"')[1]
-    block = block.split('echo "==> pump volume is mounted into the agent and nowhere else"')[0]
-    # The block fetches its own container ids rather than relying on an
-    # earlier check's variables.
-    assert block.index("console_cid=$(docker compose ps -q stage_console)") < block.index(
-        'docker inspect "$console_cid"'
-    )
-    assert block.index("stage_cid=$(docker compose ps -q stage)") < block.index(
-        'docker port "$stage_cid"'
-    )
-    assert '[ "$console_nets" = "${COMPOSE_PROJECT_NAME}_console " ]' in block
-    assert 'if docker port "$stage_cid" 8092 >/dev/null 2>&1; then' in block
-    assert 'echo "FAIL: stage publishes the console port"; exit 1' in block
-    assert "grep -q '^STAGE_CONSOLE_TOKEN='" in block
-    assert 'echo "FAIL: stage holds the console token"; exit 1' in block
-    assert "grep -qx 'STAGE_ROLE=stream'" in block
-    # The token check targets the console port, which only stage_console
-    # publishes once the checks above have passed.
-    assert block.index("STAGE_ROLE=stream") < block.index("console fails closed without a token")
-    assert "http://127.0.0.1:${STAGE_CONSOLE_PORT}/api/roots" in block
+def test_verifier_exercises_authentication_and_trusted_tls_on_both_listeners():
+    checks = Path("scripts/verify_private.py").read_text()
+    assert "ssl.create_default_context(cadata=ca)" in checks
+    assert "HTTPSConnection" in checks
+    for status in ("401", "403", "405"):
+        assert "expected=" + status in checks or "expected = " + status in checks
+    assert "AURORA_VERIFY_SANITIZED" in checks and "aurora_verify_" in checks
 
 
 def test_verifier_exercises_the_stream_console():
@@ -175,7 +174,7 @@ def test_verifier_exercises_the_stream_console():
 
 
 def test_the_image_ships_the_stream_module():
-    dockerfile = Path("Dockerfile").read_text(encoding="utf-8")
+    dockerfile = Path("Dockerfile.recorder").read_text(encoding="utf-8")
     assert "recorder_streams.py" in dockerfile
 
 
@@ -216,8 +215,8 @@ def test_verifier_checks_the_event_log_and_lanes():
     for phrase in (
         "events.jsonl",
         "recorder emits open and close events",
-        "stage snapshot carries stream lanes",
-        "/api/stream",
+        "observer carries stream lanes",
+        "scripts/verify_private.py",
     ):
         assert phrase in text
 
@@ -266,18 +265,22 @@ SCRIPT_EXPORTS = {
     "COMPOSE_PROFILES",
     "COMPOSE_ENV_FILES",
     "AURORA_VOLUMES_DIR",
-    "STAGE_STREAM_PORT",
-    "STAGE_CONSOLE_PORT",
-    "VIEWER_HOST_PORT",
-    "HOST2_VIEWER_HOST_PORT",
-    "HOST2_STAGE_STREAM_PORT",
-    "HOST2_STAGE_CONSOLE_PORT",
+    "AURORA_SECRET_DIR",
+    "AURORA_EDGE_DATA",
+    "OBSERVER_LAN_IP",
+    "AURORA_LAN_CIDR",
+    "OBSERVER_LOCAL_PORT",
+    "OBSERVER_HTTPS_PORT",
 }
 
 # The names the sanitized re-execution passes on, and those a shell sets itself.
 PASSED_ON = {"HOME", "PATH", "VERIFY_PARENT", MARKER, "PWD", "OLDPWD", "SHLVL", "_"}
 
 HOSTILE = {
+    "AURORA_SECRET_DIR": f"/{LEAK}/keys",
+    "AURORA_EDGE_DATA": f"/{LEAK}/tls",
+    "OBSERVER_LAN_IP": "192.168.1.240",
+    "AURORA_LAN_CIDR": "192.168.1.0/24",
     "ELEVENLABS_API_KEY": LEAK,
     "ENABLE_SPEECH": "1",
     "SENSE_FEEDS": f'["{LEAK}"]',
@@ -299,12 +302,8 @@ HOSTILE = {
 DISABLED_INPUTS = (
     "ELEVENLABS_API_KEY",
     "ENABLE_SPEECH",
-    "STAGE_SUMMARY_API_KEY",
-    "STAGE_SUMMARY_BASE_URL",
     "STREAM_BASE_URL",
     "STREAM_API_KEY",
-    "TUNNEL_TOKEN",
-    "STAGE_CONSOLE_TOKEN",
 )
 
 
@@ -400,14 +399,14 @@ def test_config_only_hands_compose_only_the_verifier_environment(harness):
     for name in DISABLED_INPUTS:
         assert f"{name}=" in lines, name
 
-    assert env["HOST2_VIEWER_HOST_PORT"] == "8293"
-    assert env["HOST2_STAGE_STREAM_PORT"] == "8294"
-    assert env["HOST2_STAGE_CONSOLE_PORT"] == "8295"
+    assert env["OBSERVER_LAN_IP"] == "127.0.0.1"
+    assert env["AURORA_SECRET_DIR"] == f"{root}/volumes/private"
+    assert env["AURORA_EDGE_DATA"] == f"{root}/volumes/edge"
     assert not list(tree.glob(".verify-*")), "the scratch root outlived the run"
 
 
 @pytest.mark.parametrize("hosts", [1, 3, 20])
-def test_the_host_count_sets_the_override_and_each_further_hosts_ports(harness, hosts):
+def test_only_two_gateway_ports_are_published_regardless_of_host_count(harness, hosts):
     tree, run, calls = harness
 
     result = run({"VERIFY_HOSTS": str(hosts)})
@@ -417,12 +416,9 @@ def test_the_host_count_sets_the_override_and_each_further_hosts_ports(harness, 
     env = call["env"]
     override = env["COMPOSE_FILE"].split(":", 1)[1]
     assert call["files"][override] == build_compose.build_text(hosts)
-    for n in range(2, hosts + 1):
-        base = 8293 + 3 * (n - 2)
-        assert env[f"HOST{n}_VIEWER_HOST_PORT"] == str(base)
-        assert env[f"HOST{n}_STAGE_STREAM_PORT"] == str(base + 1)
-        assert env[f"HOST{n}_STAGE_CONSOLE_PORT"] == str(base + 2)
-    assert f"HOST{hosts + 1}_VIEWER_HOST_PORT" not in env
+    assert env["OBSERVER_LOCAL_PORT"] == "8298" and env["OBSERVER_HTTPS_PORT"] == "8299"
+    assert "ports:" not in call["files"][override]
+    assert not any(key.startswith("HOST") and key.endswith("_PORT") for key in env)
     assert not list(tree.glob(".verify-*"))
 
 
@@ -483,9 +479,9 @@ def _load_stub(monkeypatch):
     return stub
 
 
-def _finish_reason(stub, client):
+def _stub_reply(stub, client, streaming=False):
     """One completion request through the stub's handler, from one client address."""
-    body = json.dumps({"model": "m", "messages": []}).encode("utf-8")
+    body = json.dumps({"model": "m", "messages": [], "stream": streaming}).encode("utf-8")
     handler = stub.Handler.__new__(stub.Handler)
     handler.client_address = (client, 40000)
     handler.command = "POST"
@@ -497,7 +493,22 @@ def _finish_reason(stub, client):
     handler.wfile = io.BytesIO()
     handler.do_POST()
     _, _, payload = handler.wfile.getvalue().partition(b"\r\n\r\n")
-    return json.loads(payload)["choices"][0]["finish_reason"]
+    return payload
+
+
+def _finish_reason(stub, client):
+    return json.loads(_stub_reply(stub, client))["choices"][0]["finish_reason"]
+
+
+def test_streaming_check_requires_an_actual_relay_and_usage_event(monkeypatch):
+    stub = _load_stub(monkeypatch)
+    payload = _stub_reply(stub, "172.18.0.2", streaming=True)
+    events = [line[6:] for line in payload.splitlines() if line.startswith(b"data: ")]
+    assert events[-1] == b"[DONE]"
+    assert json.loads(events[-2])["usage"]["total_tokens"] == 2
+    script = _script().split("==> a streamed completion", 1)[1].split("==> an empty volumes", 1)[0]
+    assert "skipped" not in script and "|| true" not in script
+    assert "/llm/sock/relay.sock" in script and "total_tokens" in script
 
 
 def test_the_stub_ends_each_clients_incarnations_on_its_own_turns(monkeypatch):
@@ -547,10 +558,20 @@ def test_the_helpers_get_explicit_inputs_before_the_first_image_build():
     assert "host_count()" not in text
 
 
+def test_verification_tags_are_scoped_to_the_unique_scratch_directory():
+    text = _script()
+    assert 'VERIFY_TAG="verify-${VERIFY_ROOT##*.verify-}"' in text
+    assert "image: aurora-$component:$VERIFY_TAG" in text
+    assert "image: aurora-recorder:$VERIFY_TAG" in text
+    assert text.index('export COMPOSE_FILE="$COMPOSE_FILE:$VERIFY_ROOT/images.yml"') < text.index(
+        "docker compose build"
+    )
+    assert 'docker image rm "$image"' in _cleanup_body(text)
+    assert "aurora-harness " not in text
+
+
 def test_every_image_build_site_carries_the_verify_host_count():
-    """Both build sites write "aurora-harness", whose per-host mountpoints exist
-    only for the hosts its AURORA_HOSTS build argument names. A build site added
-    without the argument fails here."""
+    """The build argument controls the per-host mountpoints in the image."""
     text = _script()
     builds = re.findall(r"^\s*docker (?:compose )?build\b.*$", text, re.M)
     assert builds, "the image build sites moved or were renamed"
@@ -597,14 +618,17 @@ def test_cleanup_reaches_nothing_outside_the_scratch_root():
     text = _script()
     body = _cleanup_body(text)
     assert 'docker rm -f "$STUB_CONTAINER"' in body
-    assert "docker compose down --remove-orphans" in body
-    assert "closed_compose down --remove-orphans" in body
+    assert "docker compose down --volumes --remove-orphans" in body
+    assert "closed_compose down --volumes --remove-orphans" in body
     lines = _commands(body)
     (remover,) = [line for line in lines if "--entrypoint rm" in line]
     assert remover.strip().startswith("docker run --rm --network none --user 0 ")
     assert remover.count(" -v ") == 1
     assert '-v "$VERIFY_ROOT:/scratch"' in remover
-    assert "--entrypoint rm aurora-harness -rf /scratch/volumes /scratch/closed >" in remover
+    assert (
+        '--entrypoint rm "aurora-harness:$VERIFY_TAG" -rf /scratch/volumes /scratch/closed >'
+        in remover
+    )
     removals = [
         line
         for line in lines
@@ -626,7 +650,7 @@ def test_every_running_service_is_checked_for_its_uid_and_gid():
     assert 'docker compose exec -T "$svc" id -u' in text
     assert 'docker compose exec -T "$svc" id -g' in text
     assert '[ "$uid:$gid" = 65532:65532 ]' in text
-    assert "recorder_$n viewer_$n stage_$n stage_console_$n" in text
+    assert "$expected_services recorder_$n" in text
     assert 'docker compose exec -T agent stat -c %u:%g "$path"' in text
 
 
@@ -636,12 +660,12 @@ def test_the_write_probes_cover_every_writing_service():
     assert 'volume_images.mounts_for("agent", n, count)' in text
     assert "for path in $work_trees $agent_writable; do" in text
     for probe in (
-        "/stage-state/.verify-probe",
+        "/editions/.verify-probe",
         "/sense/.verify-probe",
         "/transcripts/.verify-probe",
     ):
         assert probe in text, probe
-    assert "for svc in stage $further_stages; do" in text
+    assert "for path in /index /samples /run/observer; do" in text
     assert "for svc in recorder $further_recorders; do" in text
     assert "uds='/llm/sock$n/core.sock'" in text
     assert 'docker compose exec -T "recorder_$n"' in text

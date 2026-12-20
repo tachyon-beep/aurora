@@ -1,6 +1,7 @@
 import gzip
 import http.server
 import shutil
+import signal
 import socket
 import socketserver
 import threading
@@ -1246,6 +1247,34 @@ def poll_safely(registry, servers, sock_dir, console_path, state_path):
         print(f"poll fault: {type(e).__name__}: {e!r}", file=sys.stderr, flush=True)
 
 
+def recorder_heartbeat():
+    """Signal a running recorder without touching either transcript's timestamps."""
+    path = os.path.join(TRANSCRIPT_DIR, ".recorder-alive")
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            os.utime(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def drain_connections(timeout=310):
+    """After listeners close, let admitted calls finish and flush their complete records."""
+    deadline = time.monotonic() + timeout
+    acquired = 0
+    try:
+        for _ in range(MAX_CONNECTIONS):
+            if not _connection_permits.acquire(timeout=max(0, deadline - time.monotonic())):
+                return False
+            acquired += 1
+        return flush_transcripts()
+    finally:
+        for _ in range(acquired):
+            _connection_permits.release()
+
+
 def main():
     if (
         not os.environ.get("HOST_LLM_BASE_URL", "").strip()
@@ -1308,21 +1337,32 @@ def main():
 
     servers = {}
     state_path = os.path.join(sock_dir, "streams.json")
+    stopping = threading.Event()
+    previous_handler = signal.signal(signal.SIGTERM, lambda *_: stopping.set())
     try:
-        while True:
-            flush_transcripts()
+        while not stopping.is_set():
+            if flush_transcripts():
+                recorder_heartbeat()
             poll_safely(registry, servers, sock_dir, recorder_streams.CONSOLE_FILE, state_path)
-            time.sleep(recorder_streams.POLL_SECONDS)
+            stopping.wait(recorder_streams.POLL_SECONDS)
     except KeyboardInterrupt:
         print("\nShutting down proxy server...")
     finally:
-        core.server_close()
-        for server in servers.values():
+        signal.signal(signal.SIGTERM, previous_handler)
+        for server in (core, *servers.values()):
+            server.shutdown()
             server.server_close()
+        drained = drain_connections()
+        try:
+            os.unlink(os.path.join(TRANSCRIPT_DIR, ".recorder-alive"))
+        except OSError:
+            pass
         try:
             os.unlink(socket_path)
         except OSError:
             pass
+        if not drained:
+            raise SystemExit("Recorder could not finish all outstanding writes")
 
 
 if __name__ == "__main__":

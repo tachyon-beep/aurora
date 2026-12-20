@@ -1,0 +1,8 @@
+FROM python:3.13-slim
+WORKDIR /opt/reviewer
+RUN python -c 'import ssl; assert ssl.create_default_context().get_ca_certs()' \
+    && mkdir -p /samples /editions \
+    && chown 65532:65532 /samples /editions
+COPY review/__init__.py review/protocol.py review/editions.py review/model.py review/reviewer.py ./review/
+USER 65532:65532
+ENTRYPOINT ["python", "-B", "-u", "-m", "review.reviewer"]

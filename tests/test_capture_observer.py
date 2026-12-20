@@ -29,18 +29,48 @@ def test_capture_requires_frozen_agent_and_stopped_recorders(tmp_path, monkeypat
 
 
 def test_capture_publishes_all_three_hosts_and_shared_media_atomically(tmp_path, monkeypatch):
+    agents = [
+        {
+            "agent": n,
+            "model": "test",
+            "effort": "medium",
+            "blog_enabled": n != 3,
+            "tombstone_mtimes_ns": {"incarnation-1.txt": 1793491200789123456},
+        }
+        for n in (1, 2, 3)
+    ]
+
     def docker(*args):
         if args[0] == "inspect":
+            if "ExitCode" in args[2]:
+                return "exited 0"
             return "run true sha256:image"
+        if "review.export" in args:
+            return json.dumps({"run_id": "run", "agents": agents})
         if "--services" in args:
-            return "stage\nvideo"
+            return "observer\ngateway"
         return "id-" + args[-1]
 
     def run(args, **kwargs):
         if args[1] == "cp":
-            (Path(args[-1]) / "sentinel").write_text(args[-2])
+            folder = Path(args[-1])
+            (folder / "sentinel").write_text(args[-2])
+            if folder.name == "telemetry":
+                tombs = folder / "work/tombstones"
+                tombs.mkdir(parents=True)
+                (tombs / "incarnation-1.txt").write_text("handoff")
+            if folder.name == "transcripts":
+                (folder / "agent_life_transcript.jsonl").write_text(
+                    '{"timestamp":"2026-11-01T00:00:00.400000Z","stream":"core",'
+                    '"request":{"messages":[]},"response":{}}\n'
+                )
+            if folder.name == "editions":
+                capture.editions.publish(folder / "review.json", {"cutoff": 100})
+                capture.editions.publish(folder / "review.json", {"cutoff": 200})
+                (folder / "attempt.json").write_text("private")
         else:
             assert "--read-only" in args and "none" in args and "ALL" in args
+            assert "--format=pax" in args
             with tarfile.open(fileobj=kwargs["stdout"], mode="w") as tar:
                 for name in ("agent.py", "chassis.py", "watchdog.py"):
                     item = tarfile.TarInfo(name)
@@ -48,19 +78,6 @@ def test_capture_publishes_all_three_hosts_and_shared_media_atomically(tmp_path,
 
     monkeypatch.setattr(capture, "docker", docker)
     monkeypatch.setattr(capture.subprocess, "run", run)
-    monkeypatch.setattr(capture.overview, "host_count", lambda: 3)
-    monkeypatch.setattr(capture.overview, "configured_model", lambda n: "test")
-    monkeypatch.setattr(
-        capture.overview,
-        "_env",
-        lambda key, default="": "off" if key == "HOST3_STAGE_PUBLISH_BLOG" else default,
-    )
-    monkeypatch.setattr(capture.overview, "fetch", lambda n: {"up": True, "data": {"host": n}})
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    cache = tmp_path / "state/aurora-observer/live/run/review.json"
-    capture.editions.publish(cache, {"cutoff": 100})
-    capture.editions.publish(cache, {"cutoff": 200})
-    monkeypatch.setattr(capture.overview, "configured_effort", lambda n: "medium")
     destination = tmp_path / "snapshot"
     capture.capture(destination)
     fleet = json.loads((destination / "fleet.json").read_text())
@@ -68,12 +85,74 @@ def test_capture_publishes_all_three_hosts_and_shared_media_atomically(tmp_path,
         "100000000",
         "200000000",
     ]
+    assert not list(destination.rglob("attempt.json"))
     assert fleet["agents"][0]["effort"] == "medium"
-    assert [r["stage"]["host"] for r in fleet["agents"]] == [1, 2, 3]
+    assert [r["indexed_entries"] for r in fleet["agents"]] == [1, 1, 1]
     assert [r["blog_enabled"] for r in fleet["agents"]] == [True, True, False]
-    assert (destination / "agent-3/transcripts/sentinel").read_text() == "id-stage_3:/transcripts/."
+    assert (
+        destination / "agent-3/transcripts/sentinel"
+    ).read_text() == "id-observer:/evidence/agent-3/transcripts/."
     assert (destination / "workspaces/work3.tar").is_file()
     assert (destination / "shared/sense/sentinel").is_file()
+    assert (
+        destination / "agent-3/telemetry/work/tombstones/incarnation-1.txt"
+    ).stat().st_mtime_ns == 1793491200789123456
     assert not list(tmp_path.glob("*.partial-*"))
     with pytest.raises(FileExistsError):
-        capture.capture(destination)
+        capture.capture(destination, freeze=True)
+
+
+def test_capture_refuses_crashed_or_forced_recorder(monkeypatch):
+    def docker(*args):
+        if "review.export" in args:
+            return '{"run_id":"test","agents":[{"agent":1}]}'
+        if args[0] == "inspect":
+            return "exited 137"
+        return "container"
+
+    monkeypatch.setattr(capture, "docker", docker)
+    with pytest.raises(ValueError, match="clean drain"):
+        capture._manifest("test")
+
+
+def test_freeze_pauses_before_stopping_the_recorders_and_reviewer(monkeypatch):
+    calls = []
+
+    def docker(*args):
+        if "ps" in args:
+            return "diode\nobserver\nvideo\nagent\nrecorder\nreviewer\nrecorder_2\nsense"
+        calls.append(args)
+
+    monkeypatch.setattr(capture, "docker", docker)
+    capture._freeze()
+    assert calls == [
+        ("compose", "pause", "agent"),
+        ("compose", "stop", "recorder", "reviewer", "recorder_2"),
+        ("compose", "pause", "diode", "video", "sense"),
+    ]
+
+
+def test_export_keeps_subsecond_times_and_rejects_linked_notes(tmp_path):
+    from review.export import describe
+
+    env = {
+        "AURORA_RUN_ID": "run",
+        "AURORA_HOSTS": "1",
+        "HOST1_LLM_MODEL": "example",
+        "HOST1_REASONING_EFFORT": "medium",
+        "HOST1_STAGE_PUBLISH_BLOG": "1",
+        "SECRET": "private",
+    }
+    root = tmp_path / "agent-1"
+    tombs = root / "telemetry/work/tombstones"
+    tombs.mkdir(parents=True)
+    note = tombs / "incarnation-1.txt"
+    note.write_text("one")
+    (tombs / "incarnation-2.txt").symlink_to(note)
+    output = describe(tmp_path, env)
+    assert "private" not in json.dumps(output)
+    assert output["agents"][0]["tombstone_mtimes_ns"] == {note.name: note.stat().st_mtime_ns}
+    with pytest.raises(ValueError):
+        capture.restore_times(root, {"incarnation-2.txt": 1})
+    with pytest.raises(ValueError):
+        capture.restore_times(root, {"incarnation-path/../incarnation-1.txt": 1})

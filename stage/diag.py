@@ -67,52 +67,38 @@ def _record(offset, raw):
     return (offset, length, epoch, stream, kind, has_error, _edit_count(response))
 
 
-def _scan(path, scanned, records):
-    """Extend the index with lines appended since the last scan.
-
-    Only complete lines are indexed; a partial trailing line is left for the
-    next scan, so the scanned position always sits on a line boundary.
-    """
-    with open(path, "rb") as f:
-        f.seek(scanned)
-        pending = b""
-        position = scanned
-        while True:
-            chunk = f.read(1_048_576)
-            if not chunk:
-                break
-            parts = (pending + chunk).split(b"\n")
-            pending = parts.pop()
-            for line in parts:
-                records.append(_record(position, line))
-                position += len(line) + 1
+def _scan(f, scanned, records):
+    f.seek(scanned)
+    pending = b""
+    position = scanned
+    while True:
+        chunk = f.read(1_048_576)
+        if not chunk:
+            break
+        parts = (pending + chunk).split(b"\n")
+        pending = parts.pop()
+        for line in parts:
+            records.append(_record(position, line))
+            position += len(line) + 1
     return position, records
 
 
 def _index(path):
-    """The per-line index of a transcript, refreshed incrementally under a lock.
-
-    The index resets when the file shrinks, so a rotated transcript is
-    re-indexed from its new content rather than read through stale offsets.
-    """
+    """Extend complete lines while the file and the first recorded bytes still match."""
     with _index_lock:
         try:
-            size = os.path.getsize(path)
+            with open(path, "rb") as f:
+                scanned, records, identity = _index_state.get(path, (0, [], None))
+                size = os.fstat(f.fileno()).st_size
+                if size < scanned or data.transcript_identity(f, scanned) != identity:
+                    scanned, records = 0, []
+                if size > scanned:
+                    scanned, records = _scan(f, scanned, list(records))
+                _index_state[path] = (scanned, records, data.transcript_identity(f, scanned))
+                return records
         except OSError:
             _index_state.pop(path, None)
             return []
-        scanned, records = _index_state.get(path, (0, []))
-        if size < scanned:
-            scanned, records = 0, []
-        if size > scanned:
-            records = list(records)
-            try:
-                scanned, records = _scan(path, scanned, records)
-            except OSError:
-                _index_state.pop(path, None)
-                return []
-            _index_state[path] = (scanned, records)
-        return records
 
 
 def _life_of(epoch, deaths, incarnation):

@@ -2,8 +2,9 @@
 	admin off
 	auto_https disable_redirects
 	skip_install_trust
+	default_sni {$OBSERVER_LAN_IP}
 	servers {
-		strict_sni_host on
+		protocols h1 h2
 		max_header_size 16KB
 		timeouts {
 			read_header 5s
@@ -13,26 +14,38 @@
 		}
 	}
 }
+
 (observer) {
-	bind {$OBSERVER_LAN_IP}
 	header {
 		-Server
-		Strict-Transport-Security "max-age=31536000"
+		Referrer-Policy no-referrer
+		Cache-Control no-store
 	}
 	@unsupported not method GET HEAD
 	respond @unsupported 405
-	reverse_proxy 127.0.0.1:18088 {
-		header_up Host 127.0.0.1:18088
+	reverse_proxy unix//run/observer/http.sock {
+		header_up Host observer.internal
 		header_up X-Aurora-Peer {remote_host}
 		transport http {
 			response_header_timeout 30s
 		}
 	}
 }
-https://aurora.home.arpa:8088 {
+
+http://:8088 {
+	@wrong not host localhost 127.0.0.1
+	respond @wrong 403
+	import observer
+}
+
+https://{$OBSERVER_LAN_IP}:8089, https://aurora.home.arpa:8089 {
 	tls internal
-	@outside not remote_ip private_ranges
+	@outside not remote_ip {$AURORA_LAN_CIDR}
 	respond @outside 403
 	import observer
 }
-import {$OBSERVER_PUBLIC_CONFIG}
+
+https://:8089 {
+	tls internal
+	respond 403
+}

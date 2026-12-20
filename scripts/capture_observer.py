@@ -15,8 +15,9 @@ from pathlib import Path
 if __package__ in (None, ""):  # Invoked as python scripts/capture_observer.py.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from aurora_history.sources import TOMBSTONE_PATTERN
 from review import editions
-from scripts import overview
+from review.live import LiveRecords
 
 
 def docker(*args):
@@ -32,42 +33,115 @@ def write_json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=True), encoding="utf-8")
 
 
-def capture(destination):
+def restore_times(root, times):
+    """docker cp can round boundaries down to whole seconds. Restore the exact source times."""
+    folder = root / "telemetry/work/tombstones"
+    if times and (folder.is_symlink() or folder.parent.is_symlink()):
+        raise ValueError("Invalid handoff directory")
+    for name, stamp in times.items():
+        path = folder / name
+        if (
+            not TOMBSTONE_PATTERN.fullmatch(name)
+            or Path(name).name != name
+            or type(stamp) is not int
+            or not path.is_file(follow_symlinks=False)
+        ):
+            raise ValueError("Invalid handoff metadata")
+        os.utime(path, ns=(stamp, stamp), follow_symlinks=False)
+        if path.stat().st_mtime_ns != stamp:
+            raise ValueError("Snapshot storage cannot preserve boundary timestamps")
+
+
+def _freeze():
+    services = docker("compose", "ps", "--services", "--status", "running").splitlines()
+    if "agent" in services:
+        docker("compose", "pause", "agent")
+    jobs = [name for name in services if name.startswith("recorder") or name == "reviewer"]
+    if jobs:
+        docker("compose", "stop", *jobs)
+    media = [name for name in services if name in ("diode", "sense", "video")]
+    if media:
+        docker("compose", "pause", *media)
+
+
+def _manifest(project):
+    exported = json.loads(
+        docker("compose", "exec", "-T", "observer", "python", "-B", "-m", "review.export")
+    )
+    agents = exported["agents"]
+    if (
+        exported["run_id"] != project
+        or not 1 <= len(agents) <= 20
+        or [agent["agent"] for agent in agents] != list(range(1, len(agents) + 1))
+    ):
+        raise ValueError("Unexpected observer run or agents")
+    for n in range(1, len(agents) + 1):
+        service = "recorder" if n == 1 else f"recorder_{n}"
+        cid = docker("compose", "ps", "-aq", service)
+        if (
+            not cid
+            or docker("inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", cid)
+            != "exited 0"
+        ):
+            raise ValueError(f"{service} did not finish a clean drain")
+    return agents
+
+
+def _projection(temp, project, agents):
+    env = {"AURORA_RUN_ID": project, "AURORA_HOSTS": str(len(agents))}
+    for row in agents:
+        prefix = f"HOST{row['agent']}_"
+        env[prefix + "LLM_MODEL"] = row["model"] or ""
+        env[prefix + "REASONING_EFFORT"] = row["effort"]
+        env[prefix + "STAGE_PUBLISH_BLOG"] = str(int(row["blog_enabled"]))
+    # Reindex the exact copy after the writers stop, independently of the poller's last cycle.
+    with tempfile.TemporaryDirectory(dir=temp) as state:
+        records = LiveRecords(temp, state, env=env)
+        records.refresh()
+        for row, observed in zip(agents, records.fleet()["agents"], strict=True):
+            n = row["agent"]
+            if not observed.get("index_complete"):
+                raise RuntimeError(f"Agent {n} history could not be fully indexed")
+            row.update(
+                stage=observed["stage"],
+                indexed_entries=records.history.runtimes[n].status["cache_cursor"],
+            )
+            write_json(temp / f"agent-{n}/stage.json", row["stage"])
+
+
+def capture(destination, *, freeze=False):
+    if destination.exists():
+        raise FileExistsError(destination)
     work = docker("compose", "ps", "-aq", "agent")
     if not work:
         raise ValueError("The Compose experiment has no agent container")
+    if freeze:
+        _freeze()
     fmt = '{{index .Config.Labels "com.docker.compose.project"}} {{.State.Paused}} {{.Image}}'
     project, paused, image = docker("inspect", "--format", fmt, work).split()
     if paused != "true":
-        raise ValueError("The agent must be frozen with docker compose pause agent before capture")
+        raise ValueError("The agent must be frozen before capture. Use --freeze")
     if not re.fullmatch("[a-z0-9][a-z0-9_-]*", project):
         raise ValueError("Invalid Compose project name")
     running = set(docker("compose", "ps", "--services", "--status", "running").splitlines())
-    if any(name.startswith("recorder") for name in running):
-        raise ValueError("Stop all model recorders before capturing their transcripts")
-    count = overview.host_count()
-    if destination.exists():
-        raise FileExistsError(destination)
+    if any(name.startswith("recorder") or name == "reviewer" for name in running):
+        raise ValueError("Stop all model recorders and the reviewer before capture")
+    observer = docker("compose", "ps", "-q", "observer")
+    if not observer:
+        raise ValueError("Leave the observer running during capture")
+    agents = _manifest(project)
+    count = len(agents)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temp = Path(tempfile.mkdtemp(prefix=destination.name + ".partial-", dir=destination.parent))
     workspaces = temp / "workspaces"
     workspaces.mkdir()
 
-    def save_agent(n):
-        suffix = "" if n == 1 else f"_{n}"
-        stage = docker("compose", "ps", "-q", "stage" + suffix)
-        observation = overview.fetch(n)
-        if not observation["up"]:
-            raise RuntimeError(f"Agent {n} stage unavailable")
+    def save_agent(row):
+        n = row["agent"]
         here = temp / f"agent-{n}"
-        here.mkdir()
-        write_json(here / "stage.json", observation["data"])
-        for mount, folder in (
-            ("telemetry", "telemetry"),
-            ("transcripts", "transcripts"),
-            ("stage-state", "stage_state"),
-        ):
-            copy_tree(stage, mount, here / folder)
+        for folder in ("telemetry", "transcripts"):
+            copy_tree(observer, f"evidence/agent-{n}/{folder}", here / folder)
+        restore_times(here, row["tombstone_mtimes_ns"])
         mount = "work" if n == 1 else f"work{n}"
         # The work trees are tmpfs. A stopped container has already lost them and docker cp
         # on a frozen container can read the empty underlying directory. Read the mounted tree
@@ -92,6 +166,7 @@ def capture(destination):
                     "--entrypoint",
                     "/bin/tar",
                     image,
+                    "--format=pax",
                     "--one-file-system",
                     "-C",
                     f"/proc/1/root/{mount}",
@@ -106,29 +181,29 @@ def capture(destination):
             names = {p.name.removeprefix("./") for p in tar}
             if not {"agent.py", "watchdog.py", "chassis.py"} <= names:
                 raise ValueError(f"Agent {n} workspace was incomplete")
-        publish = overview._env(f"HOST{n}_STAGE_PUBLISH_BLOG") or overview._env(
-            "STAGE_PUBLISH_BLOG", "1"
-        )
-        return {
-            "agent": n,
-            "model": overview.configured_model(n),
-            "effort": overview.configured_effort(n),
-            "stage": observation["data"],
-            "blog_enabled": publish.lower() not in {"0", "no", "off", "false"},
-        }
 
     started = time.time()
     with ThreadPoolExecutor(max_workers=min(3, count)) as pool:
-        rows = list(pool.map(save_agent, range(1, count + 1)))
-    for service, mount in (("stage", "diode"), ("stage", "sense"), ("video", "video")):
-        copy_tree(docker("compose", "ps", "-q", service), mount, temp / "shared" / mount)
-    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    cache = state / "aurora-observer" / "live" / project / "review.json"
-    if cache.is_file():
-        editions.copy_to(cache, temp / "review.json")
+        list(pool.map(save_agent, agents))
+    for mount in ("diode", "sense"):
+        copy_tree(observer, "evidence/shared/" + mount, temp / "shared" / mount)
+    copy_tree(docker("compose", "ps", "-aq", "video"), "video", temp / "shared/video")
+    with tempfile.TemporaryDirectory(dir=temp) as staging:
+        folder = Path(staging) / "editions"
+        copy_tree(observer, "editions", folder)
+        latest = folder / "review.json"
+        if latest.is_file(follow_symlinks=False):
+            editions.copy_to(latest, temp / "review.json")
+    _projection(temp, project, agents)
     write_json(
         temp / "fleet.json",
-        {"mode": "paused", "captured_at": started, "project": project, "agents": rows},
+        {
+            "mode": "paused",
+            "captured_at": started,
+            "project": project,
+            "run_id": project,
+            "agents": agents,
+        },
     )
     temp.rename(destination)
     return destination
@@ -137,9 +212,14 @@ def capture(destination):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path, help="New snapshot directory on the data drive")
+    parser.add_argument(
+        "--freeze",
+        action="store_true",
+        help="Pause the agents and media, drain recorders and stop the reviewer",
+    )
     args = parser.parse_args()
     os.umask(0o077)
-    print(capture(args.destination.resolve()))
+    print(capture(args.destination.resolve(), freeze=args.freeze))
 
 
 if __name__ == "__main__":

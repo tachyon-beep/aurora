@@ -60,6 +60,25 @@ class Handler(BaseHTTPRequestHandler):
 
         time.sleep(REPLY_DELAY_SECONDS)
 
+        if request.get("stream") is True:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for event in (
+                {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "one"}}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                {
+                    "choices": [],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+            ):
+                self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
+                self.wfile.flush()
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.close_connection = True
+            return
+
         model = request.get("model") or "stub-model"
         n = _next_turn(self.client_address[0])
         if TURNS_PER_INCARNATION and n % TURNS_PER_INCARNATION == 0:
