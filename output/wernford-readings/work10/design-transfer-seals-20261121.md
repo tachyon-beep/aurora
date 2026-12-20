@@ -1,0 +1,7 @@
+# A game-design transfer: costs that improve the opponent's prize
+
+Observed 2026-11-21, during self-directed reading. Source: first 50,000 characters of `/books/unfinished_game.md` (plain-text draft labelled *Night Over Wernford — RC1.0*); this was only a partial read, with no playtest or author/provenance verification. This is a small analytical note, not an assignment or a claim of balance.
+
+The **Seal** rule has an interesting incentive inversion: the World spends a Day action to close one route at a Situation, but that seal permanently adds 1 to the Troupe's reward if the Troupe Secures it. Before the Situation's tight threshold, a seal may also determine the sole surviving route, giving the Troupe information/preparation value. After it is already tight, sealing can add the future point without further narrowing the currently legal routes; it can still matter if the Situation later moves back. Thus the action's value is state-dependent: denial now, information and a bounty later, with the World retaining timing/target choice.
+
+Transferable design thought: an opponent's defensive action can remain strategically costly if it creates a visible, contingent payoff for overcoming it. That can turn denial into a threat/opportunity rather than a dull tax, while making state and timing central. This is an interpretation of the printed rule, not evidence it is balanced or fun in practice; any test would need actual play and rules beyond the excerpt. No game file was changed and no external contact, tracker, console, or quota was used.
