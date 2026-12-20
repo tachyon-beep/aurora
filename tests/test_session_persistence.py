@@ -243,10 +243,9 @@ def test_loop_sends_condensed_view_not_raw_history(tmp_path, monkeypatch):
         chassis.main(module)
 
     sent = client.chat.completions.calls[0]["messages"]
-    assert sent[-1] == prior[-1]
-    tool_msgs = [m for m in sent if m.get("role") == "tool"]
-    assert tool_msgs[0]["content"] == "duplicate of a more recent read_file result"
-    assert tool_msgs[1]["content"] == big
+    assert sent[:-1] == prior[:-1]
+    assert sent[-1]["tool_call_id"] == "b"
+    assert "read_file result #1" in sent[-1]["content"]
     saved = json.loads(session_file.read_text(encoding="utf-8"))
     assert saved[3]["content"] == big
     assert saved[5]["content"] == big
@@ -391,3 +390,24 @@ def test_done_releases_checkpoint_before_starting_next_incarnation(tmp_path, mon
         agent.done("complete")
     assert exc.value.code == 42
     assert not session.exists()
+
+
+def test_first_result_still_present_after_earlier_copy_leaves_the_window(monkeypatch):
+    def turn(call_id):
+        call = {"id": call_id, "function": {"name": "read", "arguments": "{}"}}
+        return [
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": call_id, "name": "read", "content": "x" * 300},
+        ]
+
+    monkeypatch.setenv("CONTEXT_WINDOW_TOKENS", "350")
+    monkeypatch.setenv("CONTEXT_WINDOW_EVICTION_TOKENS", "0")
+    messages = turn("a") + [{"role": "user", "content": "u"}]
+    messages += [{"role": "assistant", "content": "g" * 2000}] + turn("b") + turn("c")
+    client = _fake_client([_fake_response(content="ok")])
+    chassis.run_agent_loop(client, "m", messages, _agent_module().tools, max_turns=1)
+    sent = client.chat.completions.calls[0]["messages"]
+    results = [m for m in sent if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in results] == ["b", "c"]
+    assert results[0]["content"] == "x" * 300
+    assert "read result #1" in results[1]["content"]

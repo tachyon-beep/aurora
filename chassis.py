@@ -40,28 +40,31 @@ def reasoning_effort():
 
 
 def _estimate_tokens(messages):
-    return len(json.dumps(messages, ensure_ascii=False)) // 4
+    """Estimate the conversation as rendered before any window eviction."""
+    return sum(_message_length(m) for m in condense_duplicate_tool_results(messages)) // 4
 
 
 def _message_length(message):
-    """The serialised length of one message, in the units _estimate_tokens counts."""
-    return len(json.dumps(message, ensure_ascii=False))
+    """Character-equivalent length including the list separator or brackets."""
+    count = message.get("aurora_reasoning_tokens")
+    if (
+        message.get("role") == "assistant"
+        and message.get("aurora_reasoning")
+        and type(count) is int
+        and count >= 0
+    ):
+        visible = {
+            k: v
+            for k, v in message.items()
+            if k not in ("aurora_reasoning", "aurora_reasoning_tokens")
+        }
+        return len(json.dumps(visible, ensure_ascii=False)) + 2 + 4 * count
+    return len(json.dumps(message, ensure_ascii=False)) + 2
 
 
-def _window_total(count, length_sum):
-    """The estimate for a message list of count members whose lengths sum to length_sum.
-
-    json.dumps writes a list as its members joined by ", " inside brackets, so
-    the whole document's length follows from the members' lengths. The window
-    below grows one message at a time; deriving the total this way keeps each
-    step from re-serialising every message already in it.
-    """
-    if count <= 0:
-        return 0
-    return (2 + length_sum + 2 * (count - 1)) // 4
-
-
-def clip_to_window(messages, budget_tokens=None, eviction_chunk_tokens=None):
+def clip_to_window(
+    messages, budget_tokens=None, eviction_chunk_tokens=None, *, discount_repeats=False
+):
     """Return the pinned messages plus the most recent messages that fit the token budget.
 
     The conversation history is kept whole in memory; this windows only what each request
@@ -75,7 +78,7 @@ def clip_to_window(messages, budget_tokens=None, eviction_chunk_tokens=None):
     extended to the next multiple of eviction_chunk_tokens, counted from the start of the
     history, so the window start holds one position while the history grows and
     consecutive requests share a stable prefix. The chunk defaults to
-    CONTEXT_WINDOW_EVICTION_TOKENS, or to an eighth of the budget when that is unset; a
+    CONTEXT_WINDOW_EVICTION_TOKENS, or to a quarter of the budget when that is unset; a
     chunk of zero or less evicts per message.
     """
     if budget_tokens is None:
@@ -84,49 +87,63 @@ def clip_to_window(messages, budget_tokens=None, eviction_chunk_tokens=None):
         return messages
     if eviction_chunk_tokens is None:
         configured = os.getenv("CONTEXT_WINDOW_EVICTION_TOKENS", "").strip()
-        eviction_chunk_tokens = int(configured) if configured else budget_tokens // 8
+        eviction_chunk_tokens = int(configured) if configured else budget_tokens // 4
+    return _clip(
+        messages,
+        4 * budget_tokens + 3,
+        4 * eviction_chunk_tokens,
+        _message_length,
+        discount_repeats,
+    )
+
+
+def compact_history(messages, target_tokens):
+    """Keep original messages for voluntary discard, including any active tool batch."""
+    return _clip(
+        messages,
+        4 * target_tokens + 3,
+        0,
+        _message_length,
+        discount_repeats=True,
+        truncate_results=False,
+    )
+
+
+def _clip(messages, budget, chunk, cost, discount_repeats, *, truncate_results=True):
+    """Keep an intact recent suffix within a token or serialized-byte budget."""
     system = [m for m in messages if m.get("role") == "system"]
     rest = [m for m in messages if m.get("role") != "system"]
     first_user = next((m for m in rest if m.get("role") == "user"), None)
     pinned = system + ([first_user] if first_user is not None else [])
-    system_lengths = [_message_length(m) for m in system]
-    system_total = (len(system_lengths), sum(system_lengths))
-    pinned_total = system_total
-    if first_user is not None:
-        pinned_total = (system_total[0] + 1, system_total[1] + _message_length(first_user))
-    newest_first = []
-    kept_count = 0
-    kept_sum = 0
-    holds_first_user = False
+    used = sum(map(cost, pinned))
+    start = len(rest)
+    seen = {}
     for m in reversed(rest):
-        length = _message_length(m)
-        holds = holds_first_user or m is first_user
-        prefix_count, prefix_sum = system_total if holds else pinned_total
-        count = prefix_count + 1 + kept_count
-        total = prefix_sum + length + kept_sum
-        if newest_first and _window_total(count, total) > budget_tokens:
+        # Charge one full copy per repeated result. A reverse scan can use
+        # the newest copy and an upper bound on the marker's ordinal. Render
+        # references forward only after both clipping passes are complete.
+        charged = _result_view(m, seen, len(rest)) if discount_repeats else m
+        total = used + (0 if m is first_user else cost(charged))
+        if start < len(rest) and total > budget:
             break
-        newest_first.append(m)
-        kept_count += 1
-        kept_sum += length
-        holds_first_user = holds
-    kept = newest_first[::-1]
-    start = len(rest) - len(kept)
-    chunk_chars = 4 * eviction_chunk_tokens
-    if start > 0 and chunk_chars > 0:
-        dropped = sum(_message_length(m) for m in rest[:start])
-        boundary = -(-dropped // chunk_chars) * chunk_chars
+        start -= 1
+        used = total
+    if start > 0 and chunk > 0:
+        dropped = sum(map(cost, rest[:start]))
+        boundary = -(-dropped // chunk) * chunk
         while start < len(rest) - 1 and dropped < boundary:
-            dropped += _message_length(rest[start])
+            dropped += cost(rest[start])
             start += 1
-        kept = rest[start:]
+    kept = rest[start:]
     if kept and all(m.get("role") == "tool" for m in kept):
         # Keep the most recent action and its observations together.
         head = start
         while head > 0 and rest[head].get("role") == "tool":
             head -= 1
         if rest[head].get("role") == "assistant" and rest[head].get("tool_calls"):
-            return _fit_tool_results(pinned, rest[head:], budget_tokens)
+            if not truncate_results:
+                return pinned + rest[head:]
+            return _fit_tool_results(pinned, rest[head:], budget, cost)
     while kept and kept[0].get("role") == "tool":
         kept = kept[1:]
     if first_user is not None and not any(m is first_user for m in kept):
@@ -134,9 +151,9 @@ def clip_to_window(messages, budget_tokens=None, eviction_chunk_tokens=None):
     return system + kept
 
 
-def _fit_tool_results(pinned, group, budget):
+def _fit_tool_results(pinned, group, budget, cost):
     """Keep the call intact, sharing the available text space among its results."""
-    if _estimate_tokens(pinned + group) <= budget:
+    if sum(map(cost, pinned + group)) <= budget:
         return pinned + group
     marker = "[tool output truncated]"
 
@@ -149,41 +166,87 @@ def _fit_tool_results(pinned, group, budget):
             view.append(result)
         return view
 
-    low, high = 0, budget * 4
+    low, high = 0, budget
     while low < high:
         mid = (low + high + 1) // 2
-        if _estimate_tokens(bounded_view(mid)) <= budget:
+        if sum(map(cost, bounded_view(mid))) <= budget:
             low = mid
         else:
             high = mid - 1
     return bounded_view(low)
 
 
-def condense_duplicate_tool_results(messages):
-    """Return a copy of the message list with repeated tool results condensed.
+def _result_view(message, first, ordinal):
+    name = message.get("name")
+    content = message.get("content")
+    if (
+        message.get("role") != "tool"
+        or not isinstance(name, str)
+        or not name
+        or not name.isascii()
+        or not name.replace("-", "_").isidentifier()
+        or len(name) > 64
+        or not isinstance(content, str)
+        or len(content) < 200
+        or content.endswith("[tool output truncated]")
+    ):
+        return message
+    key = (name, content)
+    if key not in first:
+        first[key] = ordinal
+        return message
+    return {**message, "content": f"duplicate of {name} result #{first[key]} in this window"}
 
-    Two tool messages are duplicates when their name and content are identical. The last
-    occurrence keeps its full content; each earlier duplicate whose content is at least
-    200 characters long has its content replaced with a reference to the more recent
-    result. The input list and its messages are not modified.
+
+def condense_duplicate_tool_results(messages):
+    """Keep the first complete copy of each repeated output in this send window.
+
+    Only newly appended results become references. Number the results of each
+    named tool separately so different outputs from that tool are unambiguous.
     """
-    last_index = {}
-    for i, m in enumerate(messages):
-        if m.get("role") == "tool" and isinstance(m.get("content"), str):
-            last_index[(m.get("name"), m.get("content"))] = i
+    first = {}
+    counts = {}
     out = []
-    for i, m in enumerate(messages):
-        if m.get("role") == "tool":
-            content = m.get("content")
-            if (
-                isinstance(content, str)
-                and len(content) >= 200
-                and last_index[(m.get("name"), content)] != i
-            ):
-                m = dict(m)
-                m["content"] = f"duplicate of a more recent {m.get('name')} result"
-        out.append(m)
+    for message in messages:
+        name = message.get("name")
+        if message.get("role") == "tool" and isinstance(name, str):
+            counts[name] = counts.get(name, 0) + 1
+            message = _result_view(message, first, counts[name])
+        out.append(message)
     return out
+
+
+def _json_bytes(value):
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _send_view(messages, request, *, recover=False):
+    """Bound the repaired view before making any references to earlier results."""
+    kept = clip_to_window(repair_send_view(messages), discount_repeats=True)
+    if recover:
+        kept = strip_reasoning(kept)
+    wire = []
+    for message in kept:
+        if "aurora_reasoning_tokens" in message:
+            message = dict(message)
+            del message["aurora_reasoning_tokens"]
+        wire.append(message)
+    if not socket_path():
+        return condense_duplicate_tool_results(wire)
+    # The recorder limits the entire compact UTF-8 JSON body. The empty
+    # list already paid for both brackets and there is no final comma.
+    limit = min(int(os.getenv("REQUEST_MAX_BYTES", "2097152")), 2_097_152)
+    envelope = {k: v for k, v in request.items() if k not in ("messages", "extra_headers")}
+    remaining = limit - _json_bytes({**envelope, "messages": []}) + 1
+    if remaining < 1:
+        raise UnrecoverableRequestError("request settings exceed the recorder body limit")
+    wire = _clip(wire, remaining, remaining // 8, lambda m: _json_bytes(m) + 1, True)
+    sent = condense_duplicate_tool_results(wire)
+    if _json_bytes(sent) > remaining + 1:
+        raise UnrecoverableRequestError(
+            "pinned messages or latest call exceed the recorder body limit"
+        )
+    return sent
 
 
 def repair_send_view(messages):
@@ -344,13 +407,14 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
                 if tried_model_swap or api_kwargs.get("model") == default_model():
                     raise UnrecoverableRequestError(f"model rejected upstream: {e}")
                 api_kwargs["model"] = default_model()
+                api_kwargs["messages"] = _send_view(
+                    full_history, api_kwargs, recover=tried_deep_repair
+                )
                 tried_model_swap = True
             else:
                 if tried_deep_repair:
                     raise UnrecoverableRequestError(f"request rejected upstream after repair: {e}")
-                api_kwargs["messages"] = repair_send_view(
-                    strip_reasoning(clip_to_window(condense_duplicate_tool_results(full_history)))
-                )
+                api_kwargs["messages"] = _send_view(full_history, api_kwargs, recover=True)
                 tried_deep_repair = True
         else:
             if not getattr(response, "choices", None) or not getattr(
@@ -516,7 +580,6 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=No
 
         api_kwargs = {
             "model": model,
-            "messages": repair_send_view(clip_to_window(condense_duplicate_tool_results(messages))),
             "extra_headers": {
                 "HTTP-Referer": "https://github.com/john/aurora",
                 "X-Title": "Lightweight Agent Harness",
@@ -531,6 +594,7 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=No
             api_kwargs["tools"] = tools.schemas
             api_kwargs["tool_choice"] = "auto"
 
+        api_kwargs["messages"] = _send_view(messages, api_kwargs)
         response = create_with_recovery(client, api_kwargs, messages)
         model = api_kwargs.get("model", model)
 
@@ -551,6 +615,12 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=No
         if message.tool_calls:
             if encrypted := getattr(message, "aurora_reasoning", None):
                 assistant_message["aurora_reasoning"] = encrypted
+                usage = getattr(response, "usage", None)
+                details = getattr(usage, "completion_tokens_details", None)
+                count = getattr(details, "reasoning_tokens", None)
+                completion = getattr(usage, "completion_tokens", None)
+                if type(count) is int and type(completion) is int and 0 <= count <= completion:
+                    assistant_message["aurora_reasoning_tokens"] = count
             if reasoning:
                 assistant_message["reasoning_content"] = reasoning
             assistant_message["tool_calls"] = [

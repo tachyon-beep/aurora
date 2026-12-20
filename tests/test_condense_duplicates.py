@@ -7,16 +7,19 @@ def _tool(name, content, call_id="c"):
     return {"role": "tool", "tool_call_id": call_id, "name": name, "content": content}
 
 
-def test_last_duplicate_keeps_full_content_and_earlier_is_stubbed():
+def test_new_duplicate_preserves_the_sent_prefix():
     long_content = "x" * 300
     msgs = [
         _tool("read_file", long_content, "a"),
         {"role": "assistant", "content": "between"},
         _tool("read_file", long_content, "b"),
     ]
+    previous = chassis.condense_duplicate_tool_results(msgs[:2])
     out = chassis.condense_duplicate_tool_results(msgs)
-    assert out[0]["content"] == "duplicate of a more recent read_file result"
-    assert out[2]["content"] == long_content
+    assert out[:2] == previous
+    assert out[0]["content"] == long_content
+    assert out[2]["tool_call_id"] == "b"
+    assert "read_file result #1" in out[2]["content"]
 
 
 def test_short_duplicates_are_left_unchanged():
@@ -51,7 +54,7 @@ def test_input_list_and_dicts_are_not_mutated():
     out = chassis.condense_duplicate_tool_results(msgs)
     assert msgs == snapshot
     assert out is not msgs
-    assert out[0] is not msgs[0]
+    assert out[1] is not msgs[1]
 
 
 def test_same_content_under_different_tool_names_is_not_a_duplicate():
@@ -63,3 +66,24 @@ def test_same_content_under_different_tool_names_is_not_a_duplicate():
     out = chassis.condense_duplicate_tool_results(msgs)
     assert out[0]["content"] == long_content
     assert out[1]["content"] == long_content
+
+
+def test_repeats_identify_the_matching_output_among_several_results():
+    msgs = [
+        _tool("read", "short", "a"),
+        _tool("read", "x" * 200, "b"),
+        _tool("other", "x" * 200, "c"),
+        _tool("read", "y" * 200, "d"),
+        _tool("read", "x" * 200, "e"),
+        _tool("read", "x" * 200, "f"),
+    ]
+    out = chassis.condense_duplicate_tool_results(msgs)
+    assert out[:4] == msgs[:4]
+    assert all("read result #2" in m["content"] for m in out[-2:])
+    assert out[:5] == chassis.condense_duplicate_tool_results(msgs[:5])
+
+
+def test_matching_truncated_outputs_do_not_imply_the_originals_were_identical():
+    prefix = "a" * 250 + "[tool output truncated]"
+    messages = [_tool("read", prefix, "a"), _tool("read", prefix, "b")]
+    assert chassis.condense_duplicate_tool_results(messages) == messages

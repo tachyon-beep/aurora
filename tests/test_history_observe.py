@@ -2,7 +2,6 @@ import gzip
 import json
 from collections import Counter
 
-import chassis
 from aurora_history.fixtures import build_fixture
 from aurora_history.observe import observe, observe_whole
 from aurora_history.records import parse_line
@@ -246,7 +245,7 @@ def test_note_added_to_refused_retry_is_new():
     assert (obs.new, obs.not_sent_again, obs.identical) == (1, 0, False)
 
 
-def test_condensed_earlier_result_is_shown_differently_not_new():
+def test_legacy_condensed_earlier_result_is_shown_differently_not_new():
     assert len(LISTING) >= 200
     history = [
         SYSTEM,
@@ -256,9 +255,10 @@ def test_condensed_earlier_result_is_shown_differently_not_new():
         _assistant("c2", name="validate"),
         _result("c2", VALID, "validate"),
     ]
-    prev = _record(chassis.condense_duplicate_tool_results(history), "c3")
+    prev = _record(history, "c3")
     history += [_assistant("c3"), _result("c3", LISTING)]
-    cur = _record(chassis.condense_duplicate_tool_results(history))
+    history[3] = _result("c1", "duplicate of a more recent list_dir result")
+    cur = _record(history)
 
     obs = observe(prev, cur)
 

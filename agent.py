@@ -8,7 +8,6 @@ import ast
 import datetime
 import os
 import sys
-import json
 import inspect
 from typing import Callable, Any, Dict, List, Literal
 
@@ -407,8 +406,8 @@ def compact(discard: bool = False) -> str:
     except ValueError:
         budget = 120000
 
-    def estimate(messages: List[Dict[str, Any]]) -> int:
-        return len(json.dumps(messages, ensure_ascii=False)) // 4
+    from chassis import _estimate_tokens as estimate
+    from chassis import compact_history
 
     def report(prefix: str = "") -> str:
         used = estimate(conversation_history)
@@ -422,15 +421,7 @@ def compact(discard: bool = False) -> str:
     if not discard:
         return report()
     target = int(COMPACT_KEEP_FRACTION * (budget if budget > 0 else estimate(conversation_history)))
-    pinned_system = [m for m in conversation_history if m.get("role") == "system"]
-    rest = [m for m in conversation_history if m.get("role") != "system"]
-    pinned_first = rest[:1]
-    rest = rest[1:]
-    while len(rest) > 1 and estimate(pinned_system + pinned_first + rest) > target:
-        rest.pop(0)
-    while len(rest) > 1 and rest[0].get("role") == "tool":
-        rest.pop(0)
-    kept = pinned_system + pinned_first + rest
+    kept = compact_history(conversation_history, target)
     deleted = len(conversation_history) - len(kept)
     conversation_history[:] = kept
     return report(f"deleted {deleted} messages; ")

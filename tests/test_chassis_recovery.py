@@ -405,3 +405,20 @@ def test_transport_sees_each_attempt_once(monkeypatch):
                 client, {"model": "m", "messages": []}, [], sleep=lambda _: None
             )
     assert attempts == [str(n) for n in range(1, chassis.TRANSIENT_RETRIES + 2)]
+
+
+def test_invalid_request_keeps_first_result_after_pair_repair():
+    def result(key):
+        return {"role": "tool", "tool_call_id": key, "name": "read", "content": "a" * 300}
+
+    def turn(key):
+        call = {"id": key, "function": {"name": "read", "arguments": "{}"}}
+        return [{"role": "assistant", "content": "", "tool_calls": [call]}, result(key)]
+
+    history = [result("orphan"), *turn("one"), *turn("two")]
+    client, completions = _client([_StatusError("orphan tool message", 400)])
+    request = {"model": "m", "messages": list(history)}
+    chassis.create_with_recovery(client, request, history)
+    sent = completions.calls[-1]["messages"]
+    assert sent[:3] == history[1:4]
+    assert "read result #1" in sent[-1]["content"]
