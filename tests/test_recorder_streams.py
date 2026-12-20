@@ -637,6 +637,28 @@ def test_readme_names_the_protocol_and_stays_affectless(tmp_path):
     assert "!" not in text
 
 
+def test_native_stream_settings_match_the_provider_and_require_the_stream_key(monkeypatch):
+    monkeypatch.setenv("HOST_STREAM_BASE_URL", "https://api.anthropic.com/v1/")
+    monkeypatch.delenv("HOST_STREAM_API_KEY", raising=False)
+    monkeypatch.setenv("STREAM_API_KEY", "ignored")
+    monkeypatch.setenv("STREAM_MODEL_ALLOW_TEXT", "claude-opus-5-5")
+    assert rs.permitted_models() == []
+    assert rs.evaluate_console({"aux": {}}, True) == ({}, {"aux": "streams are not available"})
+    monkeypatch.setenv("HOST_STREAM_API_KEY", "test-only")
+    assert rs.permitted_models() == ["claude-opus-5-5"]
+    readme = rs.readme_text()
+    assert "reasoning_effort: one of low, medium, high, xhigh" in readme
+    assert all(s not in readme for s in ("top_p:", "temperature:", "test-only", "unmodified"))
+    for setting in ({"temperature": 1}, {"top_p": 0.9}, {"reasoning_effort": "none"}):
+        accepted, rejected = rs.evaluate_console({"aux": setting}, True)
+        assert not accepted and next(iter(setting)) in rejected["aux"]
+    valid = {"aux": {"model": "claude-opus-5-5", "reasoning_effort": "medium"}}
+    assert rs.evaluate_console(valid, True) == (valid, {})
+    monkeypatch.setenv("HOST_STREAM_BASE_URL", "http://localhost:9000/v1")
+    assert "temperature:" in rs.readme_text()
+    assert rs.validate_declaration("aux", {"reasoning_effort": "none"})[1] is None
+
+
 def _registry(now=10_000.0):
     return rs.StreamRegistry(clock=lambda: now)
 

@@ -7,6 +7,8 @@ import stat
 import threading
 import time
 
+import recorder_anthropic
+
 CONSOLE_FILE = os.environ.get("LLM_CONSOLE_FILE", "/llm/console/console.json")
 # The same console file as the agent reaches it. CONSOLE_FILE above is this
 # recorder's own view; with several hosts each recorder mounts its own console
@@ -139,9 +141,12 @@ def validate_declaration(name, declaration):
         return None, "reserved name"
     if not isinstance(declaration, dict):
         return None, "declaration is not an object"
+    native = _native_streams()
     for field in declaration:
         if field not in BUDGET_FIELDS and field not in COMPOSED_FIELDS:
             return None, f"unknown field: {field}"
+        if native and field in ("temperature", "top_p"):
+            return None, f"unsupported setting: {field}"
     settings = {}
     for field in BUDGET_FIELDS:
         if field in declaration:
@@ -157,8 +162,9 @@ def validate_declaration(name, declaration):
             return None, "model not permitted"
         settings["model"] = model
     if "reasoning_effort" in declaration:
-        if declaration["reasoning_effort"] not in REASONING_EFFORT_LEVELS:
-            return None, "reasoning_effort must be one of " + ", ".join(REASONING_EFFORT_LEVELS)
+        levels = recorder_anthropic.EFFORT_LEVELS if native else REASONING_EFFORT_LEVELS
+        if declaration["reasoning_effort"] not in levels:
+            return None, "reasoning_effort must be one of " + ", ".join(levels)
         settings["reasoning_effort"] = declaration["reasoning_effort"]
     if "temperature" in declaration:
         if not _number(declaration["temperature"], 0, 2):
@@ -230,25 +236,27 @@ def _resolve_pair(host_url, host_key, global_url, global_key, default):
     return "", default or ""
 
 
-def stream_credential_present():
-    """True when the recorder can serve declared streams at all.
-
-    Declared streams forward to their own upstream, separate from core.sock's.
-    With STREAM_BASE_URL (or HOST_STREAM_BASE_URL) set that upstream is explicit and its key may legitimately
-    be empty, exactly as a no-auth local server is allowed for core.sock.
-    Otherwise the upstream is OpenRouter and its key is required: without it no
-    stream can be served, so declarations are rejected and the permitted-model
-    list is published empty rather than as usable, leaving no socket whose
-    requests could only relay authentication failures.
-    """
-    base, key = _resolve_pair(
+def stream_pair():
+    """Resolve the stream URL and credential together, independently of core.sock."""
+    return _resolve_pair(
         os.environ.get("HOST_STREAM_BASE_URL"),
         os.environ.get("HOST_STREAM_API_KEY"),
         os.environ.get("STREAM_BASE_URL"),
         os.environ.get("STREAM_API_KEY"),
         os.environ.get("OPENROUTER_API_KEY", ""),
     )
-    return bool(base) or bool(key.strip())
+
+
+def _native_streams():
+    if os.environ.get("STREAM_UPSTREAM_URL", "").strip():
+        return False
+    return stream_pair()[0].rstrip("/") == recorder_anthropic.BASE
+
+
+def stream_credential_present():
+    """OpenRouter and native Anthropic require a key. Local servers may be unauthenticated."""
+    base, key = stream_pair()
+    return bool(key.strip()) or (bool(base) and not _native_streams())
 
 
 def permitted_models():
@@ -516,11 +524,9 @@ def compose_body(body_bytes, settings, allowance=0):
 README_TEMPLATE = """the sockets in this directory are model endpoints. each accepts POST
 /api/v1/chat/completions and nothing else.
 
-core.sock is always present and forwards requests unmodified.
-
-core.sock and the declared sockets are served by different upstream
-endpoints: a model identifier accepted on one may not be accepted on the
-other.
+core.sock is always present. core.sock and the declared sockets can use
+different providers. a model identifier accepted on one may be unavailable
+on another. the recorder translates the request to the provider's format.
 
 additional sockets appear when a declaration in %CONSOLE% is
 accepted. that file has two fields:
@@ -538,11 +544,8 @@ each accepted declaration is served at <name>.sock. configuration fields:
   hourly allowance when it has no max_tokens. the usage then replaces that
   count, so the hour's spend can go down as well as up.
   model: string
-  reasoning_effort: one of none, minimal, low, medium, high, xhigh
-  temperature: number from 0 to 2
-  top_p: number from 0 to 1
-  max_tokens: positive integer. it bounds the response; reasoning does not
-  count against it unless reasoning_effort is none.
+%GENERATION_SETTINGS%
+  max_tokens: positive integer. a separate reasoning allowance may apply.
 
 the declared sockets also share one token pool across all of them together,
 whatever their names: a fixed number of tokens per clock hour, emptied at
@@ -572,7 +575,14 @@ def readme_text(console_path=None):
     Defaults to AGENT_CONSOLE_FILE, which is the single-host path unless the
     operator's compose override gives this recorder its host's own.
     """
-    return README_TEMPLATE.replace("%CONSOLE%", console_path or AGENT_CONSOLE_FILE)
+    native = _native_streams()
+    levels = recorder_anthropic.EFFORT_LEVELS if native else REASONING_EFFORT_LEVELS
+    settings = "  reasoning_effort: one of " + ", ".join(levels)
+    if not native:
+        settings += "\n  temperature: number from 0 to 2\n  top_p: number from 0 to 1"
+    return README_TEMPLATE.replace("%GENERATION_SETTINGS%", settings).replace(
+        "%CONSOLE%", console_path or AGENT_CONSOLE_FILE
+    )
 
 
 README_TEXT = readme_text("/llm/console/console.json")

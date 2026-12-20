@@ -125,7 +125,12 @@ def test_no_dockerfile_copy_names_a_human_doc(name):
             assert name not in re.split(r"[\s/]+", line)[1:], line
 
 
-RECORDER_SOURCES = ["proxy.py", "recorder_streams.py", "recorder_responses.py"]
+RECORDER_SOURCES = [
+    "proxy.py",
+    "recorder_streams.py",
+    "recorder_responses.py",
+    "recorder_anthropic.py",
+]
 
 
 def test_recorder_image_is_separate_and_contains_only_its_own_sources():

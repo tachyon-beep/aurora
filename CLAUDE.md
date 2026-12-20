@@ -24,7 +24,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    - `system_prompt.txt`/`user_prompt.txt`, the operator's direct address to the agent. They name
      no concrete surface or application beyond the genesis tools. Keep the opening brief and
      leave identity, goals and social behaviour open. Describe resets by their effects. The
-     default user turn offers a light suggestion to try something when uncertain.
+     default user turn is `Begin.`
    - `/garden/afterimage.txt`, the operator-approved poem. Its layout carries two indirect
      clues, one for an unlisted diode command and one for a film. Keep the readings out of
      the prompts, garden inventory and service documentation.
@@ -117,16 +117,13 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      key file that may temporarily contain the same credential. The diode can hold an optional
      speech key. Keep the agent's access to these services narrowly defined. Each recorder
      socket exposes exactly one route
-     (`POST /api/v1/chat/completions`), but the two socket kinds forward to different upstreams:
-     `core.sock` (the main pump) forwards its body verbatim to the operator-configured upstream
-     (`LLM_BASE_URL` + `LLM_API_KEY`, else OpenRouter), while every **agent-declared stream
-     socket** forwards to the *streams' own* upstream: `STREAM_BASE_URL` + `STREAM_API_KEY` when
-     set, else OpenRouter with the recorder's `OPENROUTER_API_KEY`. That pair is never inherited
-     from `LLM_BASE_URL`: aiming streams and the pump at one provider is an operator decision
-     stated twice, so a declared stream can never reach the pump's credential or silently follow
-     it (`STREAM_UPSTREAM_URL` overrides both, solely for the offline verify harness). With
-     `STREAM_BASE_URL` set, its key may be empty — a no-auth local server, exactly as `core.sock`
-     already allows. With neither it nor the OpenRouter key, declarations are rejected ("streams
+     (`POST /api/v1/chat/completions`). The two socket kinds select their upstreams independently.
+     `core.sock` (the main pump) uses `LLM_BASE_URL` + `LLM_API_KEY`, else OpenRouter.
+     Every **agent-declared stream socket** uses `STREAM_BASE_URL` + `STREAM_API_KEY` when
+     set, else OpenRouter with the recorder's `OPENROUTER_API_KEY`. A shared credential
+     requires an explicit choice in both settings. `STREAM_UPSTREAM_URL` redirects declared
+     streams only for the offline verify harness. A local server may accept an empty
+     key. Native Anthropic and OpenRouter require a key. When absent, declarations are rejected ("streams
      are not available") and `models.json` publishes an empty list, so no socket exists whose
      requests could only relay authentication failures. A declared stream replaces a closed set of body fields (model,
      reasoning_effort, temperature, top_p, max_tokens) with the agent's own declared values
@@ -143,7 +140,11 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      reasoning inside max_tokens). The recorder additionally *sets* `stream_options.include_usage`
      on a streamed declared-stream request — the one field it sets rather than replaces — because
      an SSE response otherwise reports no usage and could not be charged against its token quota.
-     `core.sock` is never modified: it forwards verbatim on every path, streamed or not. Each
+     The recorder adapts supported OpenAI core tool requests to Responses. For either upstream
+     set to `https://api.anthropic.com/v1`, it translates buffered and streamed calls to
+     Messages with automatic prompt caching. Signed provider blocks stay in bounded memory
+     per socket and are replayed only for an unchanged prefix. Native Anthropic declarations
+     omit sampling controls and support low, medium, high and xhigh effort. Each
      key is protected by injection at the recorder and by the header-free logging described next,
      not by any socket's shape. The shared **`/diode` volume** carries a closed command vocabulary;
      the agent can cause spend through a gated command (e.g. the diode's speech credential) but no
@@ -326,7 +327,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
 4. **Human docs stay out of the agent's world.** The agent image (`Dockerfile`) copies an explicit
    **allow-list** of files into `/opt/agent`. Do **not** add `README.md`, `CLAUDE.md`, `docs/`, or
    `tests/` to that `COPY` line — they would become artifacts the agent could eventually read. The
-   recorder's own sources (`proxy.py`, `recorder_streams.py`, `recorder_responses.py`) ship
+   recorder's own sources (`proxy.py`, `recorder_streams.py`, `recorder_responses.py`,
+   `recorder_anthropic.py`) ship
    only in `Dockerfile.recorder`. Keep reviewer and observer code out of the agent image.
    The recovery `baseline` git tag is created
    *inside the image at build time*; it is the runtime recovery anchor (a repo-level tag of the same

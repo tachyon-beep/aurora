@@ -86,7 +86,8 @@ def mounts(count):
         "recorder",
         "sh",
         "-ec",
-        "test ! -e /garden && test ! -e /opt/agent && ! command -v gcc && test -f /opt/recorder/proxy.py",
+        "test ! -e /garden && test ! -e /opt/agent && ! command -v gcc "
+        "&& test -f /opt/recorder/proxy.py && test -f /opt/recorder/recorder_anthropic.py",
     )
     compose(
         "exec",

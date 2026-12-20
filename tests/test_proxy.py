@@ -222,6 +222,12 @@ def test_rotate_if_needed_never_overwrites_an_existing_archive(tmp_path, monkeyp
 @pytest.fixture
 def stream_env(monkeypatch):
     for var in (
+        "HOST_LLM_BASE_URL",
+        "HOST_LLM_API_KEY",
+        "HOST_STREAM_BASE_URL",
+        "HOST_STREAM_API_KEY",
+        "STREAM_BASE_URL",
+        "STREAM_API_KEY",
         "STREAM_MODEL_ALLOW_TEXT",
         "STREAM_MODEL_ALLOW_VISION",
         "STREAM_UPSTREAM_URL",
@@ -450,6 +456,211 @@ def _events(transcripts):
 
 def _used_tokens(registry):
     return registry.state(streams_enabled=True)["streams"]["aux"]["tokens"]["used"]
+
+
+def test_anthropic_recorder_adapter_preserves_the_socket_and_transcript_contract(
+    core_server, monkeypatch, transcripts
+):
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.anthropic.com/v1/")
+    monkeypatch.setenv("LLM_API_KEY", "fixture-main-key")
+    requests = []
+
+    def provider(request, timeout):
+        requests.append(request)
+        return _BufferedResponse(
+            json.dumps(
+                {
+                    "id": "msg_1",
+                    "model": "claude-fable-5-2",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "", "signature": "provider-private"},
+                        {"type": "text", "text": "Looking."},
+                        {"type": "tool_use", "id": "toolu_1", "name": "look", "input": {}},
+                    ],
+                    "stop_reason": "tool_use",
+                    "usage": {
+                        "input_tokens": 21,
+                        "cache_creation_input_tokens": 30,
+                        "cache_read_input_tokens": 4100,
+                        "output_tokens": 11,
+                    },
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr(proxy, "forward_open", provider)
+    payload = {
+        "model": "claude-fable-5-2",
+        "messages": [{"role": "system", "content": "Rules"}, {"role": "user", "content": "Hi"}],
+        "tools": [
+            {"type": "function", "function": {"name": "look", "parameters": {"type": "object"}}}
+        ],
+        "tool_choice": "auto",
+    }
+    transport = httpx.HTTPTransport(uds=core_server)
+    with httpx.Client(transport=transport, base_url="http://localhost") as client:
+        response = client.post(
+            "/api/v1/chat/completions",
+            json=payload,
+            headers={
+                "x-api-key": "ignored",
+                "authorization": "Bearer dummy",
+                "anthropic-version": "invalid",
+                "anthropic-beta": "ignored",
+            },
+        )
+    assert response.status_code == 200
+    assert requests[0].full_url == "https://api.anthropic.com/v1/messages"
+    headers = {k.lower(): v for k, v in requests[0].header_items()}
+    assert headers["x-api-key"] == "fixture-main-key"
+    assert headers["anthropic-version"] == "2026-10-21"
+    assert not {"authorization", "anthropic-beta"} & headers.keys()
+    native = json.loads(requests[0].data)
+    assert native["cache_control"] == {"type": "ephemeral"}
+    assert native["system"] == "Rules"
+    assert native["tools"] == [{"name": "look", "input_schema": {"type": "object"}}]
+    assert native["tool_choice"] == {"type": "auto"}
+    choice = response.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["tool_calls"][0]["function"] == {"name": "look", "arguments": "{}"}
+    assert response.json()["usage"]["prompt_tokens_details"] == {
+        "cached_tokens": 4100,
+        "cache_write_tokens": 30,
+    }
+    assert response.json()["usage"]["prompt_tokens"] == 4151
+    assert _events(transcripts)[-1]["usage"]["total_tokens"] == 4162
+    assert _events(transcripts)[-1]["usage"]["cached_tokens"] == 4100
+    assert _entries(transcripts)[0]["request"] == payload
+    payload["messages"].extend(
+        [choice["message"], {"role": "tool", "tool_call_id": "toolu_1", "content": "here"}]
+    )
+    assert _post(core_server, payload).status_code == 200
+    sent = json.loads(requests[1].data)
+    assert sent["messages"][1]["content"][0]["signature"] == "provider-private"
+    assert sent["messages"][2]["content"] == [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "here"}
+    ]
+    for private in ("fixture-main-key", "provider-private"):
+        assert private not in json.dumps(_entries(transcripts))
+        assert private not in response.text
+
+
+def test_anthropic_missing_key_is_local_and_provider_errors_stay_private(
+    core_server, monkeypatch, transcripts, upstream, capsys
+):
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.anthropic.com/v1")
+    payload = {"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "hi"}]}
+    assert _post(core_server, payload).status_code == 401
+    assert not upstream["seen"]
+    monkeypatch.setenv("LLM_API_KEY", "fixture-provider-secret")
+
+    def refused(request, timeout):
+        body = b'{"error":{"message":"invalid fixture-provider-secret, private details"}}'
+        raise urllib.error.HTTPError(
+            request.full_url, 401, "Denied", {"Retry-After": "10"}, io.BytesIO(body)
+        )
+
+    monkeypatch.setattr(proxy, "forward_open", refused)
+    reply = _post(core_server, payload)
+    assert reply.status_code == 401
+    assert reply.headers["Retry-After"] == "10"
+    captured = capsys.readouterr()
+    for output in (reply.text, json.dumps(_entries(transcripts)), captured.out, captured.err):
+        assert "fixture-provider-secret" not in output and "private details" not in output
+
+
+def test_anthropic_agent_loop_round_trips_one_tool_through_the_real_socket_client(
+    core_server, monkeypatch, transcripts
+):
+    import agent
+    import chassis
+
+    monkeypatch.setenv("LLM_BASE_URL", "https://api.anthropic.com/v1")
+    monkeypatch.setenv("LLM_MODEL", "claude-opus-5-5")
+    monkeypatch.setenv("LLM_API_KEY", "fixture-provider-key")
+    monkeypatch.setenv("LLM_SOCKET_PATH", core_server)
+    monkeypatch.setenv("REASONING_EFFORT", "")
+    calls = []
+    name = next(iter(agent.tools.tools))
+    monkeypatch.setitem(agent.tools.tools, name, lambda **kwargs: "synthetic result")
+
+    def provider(request, timeout):
+        calls.append(json.loads(request.data))
+        content = [
+            {"type": "thinking", "thinking": "", "signature": "private signature"},
+            {"type": "tool_use", "name": name, "id": "toolu_one", "input": {}},
+        ]
+        return _BufferedResponse(
+            json.dumps(
+                {
+                    "id": f"msg_{len(calls)}",
+                    "model": "claude-opus-5-5",
+                    "content": content if len(calls) == 1 else [{"type": "text", "text": "end"}],
+                    "stop_reason": "tool_use" if len(calls) == 1 else "end_turn",
+                    "usage": {"input_tokens": 2012, "output_tokens": 31},
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr(proxy, "forward_open", provider)
+    messages = agent.build_initial_conversation()
+    client, model = chassis.build_client()
+    with client:
+        result = chassis.run_agent_loop(client, model, messages, agent.tools, max_turns=2)
+    assert result == chassis.EXIT_REPLY and len(calls) == 2
+    assert calls[0]["messages"] == calls[1]["messages"][:1]
+    assert calls[0]["tools"] == calls[1]["tools"]
+    assert calls[1]["messages"][1]["content"][0]["signature"] == "private signature"
+    assert calls[1]["messages"][2]["content"][0]["content"] == "synthetic result"
+    assert messages[-1] == {"role": "assistant", "content": "end"}
+    assert "private signature" not in json.dumps([messages, _entries(transcripts)])
+
+
+def test_anthropic_stream_composes_settings_translates_usage_and_releases_reservations(
+    stream_factory, upstream, monkeypatch, registry, transcripts
+):
+    monkeypatch.setenv("STREAM_BASE_URL", "https://api.anthropic.com/v1")
+    monkeypatch.setenv("STREAM_API_KEY", "fixture-aux-key")
+    monkeypatch.setenv("STREAM_REASONING_ALLOWANCE", "0")
+    path = stream_factory(model="claude-sonnet-5-5", max_tokens=4096)
+    bad = {"messages": [{"role": "user", "content": "hi"}], "temperature": 0.1}
+    assert _post(path, bad).status_code == 400
+    assert not upstream["seen"] and _used_tokens(registry) == 0
+    events = [
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "model": "claude-sonnet-5-5",
+                "usage": {"input_tokens": 15, "cache_read_input_tokens": 4150, "output_tokens": 1},
+            },
+        },
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "hi"}},
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": {"output_tokens": 5},
+        },
+        {"type": "message_stop"},
+    ]
+    upstream["response"] = lambda: _StreamingResponse([_event(e).encode() for e in events])
+    payload = {"model": "ignored", "stream": True, "messages": bad["messages"]}
+    response = _post(path, payload)
+    assert upstream["seen"]["url"] == "https://api.anthropic.com/v1/messages"
+    sent = json.loads(upstream["seen"]["data"])
+    assert sent["model"] == "claude-sonnet-5-5" and sent["max_tokens"] == 4096
+    assert "stream_options" not in sent and sent["stream"] is True
+    assert sent["cache_control"] == {"type": "ephemeral"}
+    assert response.text.endswith("data: [DONE]\n\n")
+    completed = proxy.reconstruct_completion([response.content])
+    assert completed["choices"][0]["message"]["content"] == "hi"
+    assert completed["usage"]["total_tokens"] == 4170
+    assert _used_tokens(registry) == 4170
+    assert _entries(transcripts)[-1]["response"] == completed
 
 
 def test_the_handler_speaks_http_1_1_with_a_bounded_idle_timeout():

@@ -16,8 +16,8 @@ Project page: <https://tachyon-beep.github.io/aurora/> (built from `site/`).
 
 ## Status
 
-- Experimental. It has been developed and run by its author on Linux, against OpenRouter and
-  OpenAI-compatible endpoints.
+- Experimental. The Linux recorder supports OpenRouter, OpenAI-compatible endpoints,
+  OpenAI Responses and native Anthropic Messages.
 - The default bounded storage mode needs root access to mount loop images. It reserves
   75.4375 GiB for one agent or 207.8125 GiB for four. External storage and Docker named
   volumes allocate space on demand. Docker images, build cache, logs and backups take
@@ -32,9 +32,11 @@ The agent begins with eight tools: `read_file`, `write_file`, `validate`, `migra
 `agent.py`. `list_dir` shows names but not contents. Anything else (reading other files, running
 commands, searching, using the web) the agent has to add by editing its own code.
 
-The opening prompts (`system_prompt.txt`, `user_prompt.txt`) describe the starting workspace,
-recovery and network boundaries. They leave the choice of activity to the agent and
-suggest trying something when uncertain. Keep sensitive data out of the starting workspace. The garden includes one optional text puzzle.
+The image includes both opening prompts. `system_prompt.txt` describes the starting workspace,
+recovery and network boundaries. `user_prompt.txt` supplies the first user turn, `Begin.`
+The Docker build requires both files. At runtime
+the loader recreates a missing prompt with `Continue.` when it can.
+Keep sensitive data out of the starting workspace. The garden includes one optional text puzzle.
 `CLAUDE.md` records the rules for agent-facing text.
 
 Calling `done` saves a note, clears the conversation, restores the workspace baseline and
@@ -96,7 +98,7 @@ flowchart LR
 | Component | Responsibilities and access |
 | --- | --- |
 | Agent | Runs one watchdog and model loop per RAM workspace. All slots share the same files, processes, pump scheduler and private `/state`. The agent has no upstream credentials, transcript mounts or external network. |
-| Recorders | Each handles its own sockets, stream limits, provider authentication and transcript rotation. The slim image contains the proxy and its two adapters. |
+| Recorders | Each handles its own sockets, stream limits, provider authentication and transcript rotation. The slim image contains the proxy, stream registry and provider adapters. |
 | Diode | Receives a fixed command vocabulary. Handles web and media retrieval and optional speech. Camera and video use separate private socket directories. |
 | Sense and video | These offline clients maintain the camera ring and process the video console. Only the camera service writes frames. Only the agent and video service mount `/video`. |
 | Observer | Reads each recorder's transcripts, the watchdog mirrors, shared diode files, camera frames and saved editions. Writes an index, samples and a private HTTP socket. Requires an observer login and has no external network or model key. |
@@ -222,6 +224,58 @@ The gateway starts the observer as a dependency. Run `docker compose up -d` to s
 the remaining services when ready. Stopping or removing the agent discards its RAM
 workspaces. Use `docker compose pause agent` for a temporary pause and
 `docker compose unpause agent` to resume.
+
+### Native Anthropic with Astra Review
+
+For one Fable, one Opus and two Sonnet workspaces, use the following model settings
+with the [four-agent storage setup](#one-instance-with-four-agents-and-external-storage).
+Fill in `LLM_API_KEY` in the private `.env` before building. The stream credential
+explicitly references that value. Clear any older per-slot URL, key or effort overrides.
+
+```dotenv
+AURORA_HOSTS=4
+AURORA_COLLECTION=saltmere
+OPENROUTER_API_KEY=
+LLM_BASE_URL=https://api.anthropic.com/v1
+LLM_API_KEY=
+LLM_MODEL=claude-sonnet-5-5
+HOST1_LLM_MODEL=claude-fable-5-2
+HOST2_LLM_MODEL=claude-opus-5-5
+HOST3_LLM_MODEL=claude-sonnet-5-5
+HOST4_LLM_MODEL=claude-sonnet-5-5
+REASONING_EFFORT=
+STREAM_BASE_URL=https://api.anthropic.com/v1
+STREAM_API_KEY=${LLM_API_KEY}
+STREAM_MODEL_ALLOW_TEXT=claude-fable-5-2,claude-opus-5-5
+STREAM_MODEL_ALLOW_VISION=claude-sonnet-5-5
+STREAM_REASONING_EFFORT=
+```
+
+The recorder translates the local Chat Completions protocol to
+[Messages](https://platform.claude.com/docs/en/api/messages/create) for either
+upstream set to `https://api.anthropic.com/v1`. Both buffered and streamed requests use
+[automatic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching).
+Each socket keeps a bounded, in-memory copy of provider blocks for unchanged conversation
+prefixes. Restarting the recorder clears that copy. The agent and transcripts receive
+the visible text, local tool calls and normalized usage. Prompt totals include uncached
+tokens, cache writes and cache reads. Cache hits depend on prefix length, stability and timing.
+
+Empty effort settings use the model defaults. Explicit effort can be `low`, `medium`,
+`high` or `xhigh`. Omit `temperature` and `top_p`. Images must be inline base64 data.
+The default output limit is 16,384 tokens when a request has no limit. Declared sockets
+apply their own limits. Rebuild the console seed and images after changing the stream lists
+and check the roster without starting a run.
+
+```sh
+python3 scripts/build_console_seed.py
+python3 scripts/build_compose.py --list-models
+docker compose config --quiet
+docker compose build
+```
+
+Astra Review stays on OpenAI with its own `review_key` file. An existing file survives
+ordinary host preparation. For a fresh setup, supply a separate OpenAI credential with
+`python3 scripts/prepare_observer.py --review-file /path/to/openai-key`.
 
 ### Configure each agent’s primary model
 
@@ -466,10 +520,10 @@ A failed request leaves the previous edition readable.
 
 `docker compose stop reviewer` stops the scheduler. An empty `review_key` disables
 paid reviews across starts. Use `python3 scripts/prepare_observer.py --disable` while
-stopped and recreate the reviewer on the next start. Nyx currently uses
-`--use-model-key` to copy its existing direct OpenAI key into the separate file.
-Both consumers still share provider access and budget. Rotating the model key does
-not update that copy.
+stopped and recreate the reviewer on the next start. For direct OpenAI agents,
+`--use-model-key` copies the agent key into the separate file. That choice shares
+provider access and budget. Rotating the agent key leaves that copy unchanged.
+Anthropic agents require a separate OpenAI credential for paid reviews.
 
 ### Saving a run
 

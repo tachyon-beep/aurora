@@ -16,6 +16,7 @@ import datetime
 import hashlib
 from collections import deque
 
+import recorder_anthropic
 import recorder_responses
 import recorder_streams
 
@@ -86,27 +87,24 @@ def _llm_pair():
     )
 
 
-def _stream_pair():
-    return recorder_streams._resolve_pair(
-        os.environ.get("HOST_STREAM_BASE_URL"),
-        os.environ.get("HOST_STREAM_API_KEY"),
-        os.environ.get("STREAM_BASE_URL"),
-        os.environ.get("STREAM_API_KEY"),
-        os.environ.get("OPENROUTER_API_KEY", ""),
-    )
+def _endpoint(base):
+    if not base:
+        return OPENROUTER_URL
+    base = base.rstrip("/")
+    if base == recorder_anthropic.BASE:
+        return recorder_anthropic.URL
+    return base + "/chat/completions"
 
 
 def upstream_url():
-    """Return the upstream chat-completions URL.
+    """Return the upstream completion URL.
 
     When HOST_LLM_BASE_URL or LLM_BASE_URL is set (the host value first), the
-    recorder forwards to that OpenAI-compatible endpoint; otherwise it
-    forwards to OpenRouter.
+    recorder uses native Messages on Anthropic's direct API and the
+    chat-completions endpoint elsewhere. The default is OpenRouter.
     """
     base, _ = _llm_pair()
-    if base:
-        return base.rstrip("/") + "/chat/completions"
-    return OPENROUTER_URL
+    return _endpoint(base)
 
 
 def upstream_api_key():
@@ -121,10 +119,10 @@ def upstream_api_key():
 
 
 def stream_upstream_url():
-    """Return the chat-completions URL serving declared stream sockets.
+    """Return the completion URL serving declared stream sockets.
 
     HOST_STREAM_BASE_URL or STREAM_BASE_URL (the host value first) aims
-    declared streams at any OpenAI-compatible endpoint; without either they
+    declared streams at the selected provider; without either they
     forward to OpenRouter. Either way the target is never inherited from the
     LLM_BASE_URL pair, which governs core.sock alone: aiming both at one
     provider is an operator decision stated twice, never a silent default.
@@ -134,10 +132,8 @@ def stream_upstream_url():
     override = os.environ.get("STREAM_UPSTREAM_URL", "").strip()
     if override:
         return override.rstrip("/") + "/chat/completions"
-    base, _ = _stream_pair()
-    if base:
-        return base.rstrip("/") + "/chat/completions"
-    return OPENROUTER_URL
+    base, _ = recorder_streams.stream_pair()
+    return _endpoint(base)
 
 
 def stream_api_key():
@@ -150,7 +146,7 @@ def stream_api_key():
     declared stream never reaches core.sock's credential and never carries
     one it was not given.
     """
-    return _stream_pair()[1]
+    return recorder_streams.stream_pair()[1]
 
 
 def upstream_for(stream):
@@ -421,7 +417,7 @@ def iter_response_chunks(response, size=65536):
         yield piece
 
 
-def relay_chunks(writer, response, record, size=65536, *, finish=True):
+def relay_chunks(writer, response, record, size=65536, *, finish=True, transform=None):
     """Relay a response body to the client with chunked transfer framing.
 
     Each piece is fed to the record as it passes, so nothing holds the body
@@ -431,7 +427,10 @@ def relay_chunks(writer, response, record, size=65536, *, finish=True):
     """
     error = None
     try:
-        for piece in iter_response_chunks(response, size):
+        pieces = iter_response_chunks(response, size)
+        if transform is not None:
+            pieces = transform(pieces)
+        for piece in pieces:
             record.feed(piece)
             writer.write(b"%X\r\n" % len(piece) + piece + b"\r\n")
         if finish:
@@ -757,8 +756,18 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         )
 
         target_url, target_key = upstream_for(stream)
+        native = None
         adapt = recorder_responses.applies(stream, target_url, req_data)
-        if adapt and refused is None:
+        if target_url == recorder_anthropic.URL and refused is None:
+            if not target_key:
+                refused = (401, "Anthropic API key is missing")
+            else:
+                try:
+                    native = recorder_anthropic.Turn(req_data, self.server.anthropic_history)
+                    req_body = native.body
+                except (KeyError, ValueError, TypeError, AttributeError, RecursionError):
+                    refused = (400, "unsupported Anthropic Messages request")
+        elif adapt and refused is None:
             try:
                 req_body = recorder_responses.request_body(req_data)
             except (KeyError, ValueError, TypeError, AttributeError):
@@ -776,6 +785,8 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             req_body = json.dumps(forwarded).encode()
 
         if refused is not None:
+            if ticket is not None:
+                registry.settle(stream, ticket, 0)
             status_code, message = refused
             log_event(
                 "close",
@@ -787,7 +798,11 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self._finish_local(stream, req_data, status_code, message)
             return
 
-        headers_to_forward = build_forward_headers(self.headers, target_key)
+        headers_to_forward = (
+            recorder_anthropic.headers(target_key)
+            if native
+            else build_forward_headers(self.headers, target_key)
+        )
 
         req = urllib.request.Request(
             target_url,
@@ -803,14 +818,18 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         upstream_refused = False
 
         try:
-            with forward_open(req, timeout=300 if adapt else 60) as res:
+            with forward_open(req, timeout=300 if adapt or native else 60) as res:
                 response_code = res.status
                 response_headers = passthrough_headers(res.getheaders())
                 if req_data.get("stream") is True:
-                    relayed = self._relay(response_code, response_headers, res)
+                    relayed = self._relay(
+                        response_code, response_headers, res, native.stream if native else None
+                    )
                 else:
                     response_body = res.read()
-                    if adapt:
+                    if native:
+                        response_body = native.completion(json.loads(response_body))
+                    elif adapt:
                         response_body = recorder_responses.completion(json.loads(response_body))
         except urllib.error.HTTPError as e:
             response_code = e.code
@@ -820,12 +839,14 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 raw_error = b""
             finally:
                 e.close()
+            if native:
+                raw_error = recorder_anthropic.error_body(response_code, raw_error)
             response_body, response_headers = sanitised_error(
                 response_code, raw_error, e.headers.items()
             )
             upstream_refused = True
         except Exception as e:
-            detail = repr(e)
+            detail = type(e).__name__ if native else repr(e)
             if target_key:
                 for form in (
                     target_key,
@@ -916,7 +937,7 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
         self.close_connection = True
 
-    def _relay(self, response_code, response_headers, res):
+    def _relay(self, response_code, response_headers, res, transform=None):
         """Stream an upstream response to the client and return its record.
 
         The response is framed as chunked transfer encoding rather than by
@@ -936,7 +957,7 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         except Exception:
             self.close_connection = True
             return record
-        error = relay_chunks(self.wfile, res, record, finish=False)
+        error = relay_chunks(self.wfile, res, record, finish=False, transform=transform)
         if error is not None:
             self.close_connection = True
         else:
@@ -1128,6 +1149,7 @@ class UnixHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
     def __init__(self, *args, **kwargs):
         self._connection_permits = _connection_permits
+        self.anthropic_history = recorder_anthropic.History()
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address):
