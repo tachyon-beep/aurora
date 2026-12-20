@@ -69,6 +69,19 @@ without requiring a tool call. This sample cannot establish a causal effect on
 collaboration. The next fresh image adds the explanation about the starting
 workspace and credentials from the first request.
 
+## Neutral continuation on 21 December
+
+The fourth Saltmere run recorded 1,097 core responses between 00:08 and 01:23 AEDT.
+None of the 40 responses to the next-step question included a tool call. The first
+“Go ahead.” after each question drew 35 responses with tool calls out of 40.
+Further repetitions drew four out of 74. Only agents that kept replying in text
+received repetitions, so these counts cannot establish what caused the difference.
+
+The fifth run starts with fresh workspaces and uses
+`[Automatic continuation. No new user input.]` after every text-only reply.
+This identifies the automatic turn without asking for a plan or suggesting approval.
+The opening messages, 60-second pause, tools and model assignments stay the same.
+
 ## What the first turns show
 
 For each recorder, count successful core responses whose request contained only

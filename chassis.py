@@ -23,8 +23,7 @@ WORK_DIR = os.path.dirname(os.path.abspath(__file__))
 EXIT_TERMINATED = 43
 EXIT_ENVIRONMENT = 44
 EXIT_REPLY = 45
-RESUME_QUESTION = "What would you like to do next?"
-RESUME_ACTION = "Go ahead."
+RESUME_MESSAGE = "[Automatic continuation. No new user input.]"
 
 
 def reasoning_effort():
@@ -718,16 +717,7 @@ def main(agent_module):
             ):
                 raise ValueError("invalid saved conversation")
             if history and history[-1]["role"] == "assistant" and not history[-1].get("tool_calls"):
-                answered = (
-                    len(history) >= 3
-                    and history[-2]["role"] == "user"
-                    and history[-2].get("content") in (RESUME_QUESTION, RESUME_ACTION)
-                    and history[-3]["role"] == "assistant"
-                    and not history[-3].get("tool_calls")
-                )
-                history.append(
-                    {"role": "user", "content": RESUME_ACTION if answered else RESUME_QUESTION}
-                )
+                history.append({"role": "user", "content": RESUME_MESSAGE})
             agent_module.conversation_history = history
             resumed = True
             print("resumed session")

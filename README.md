@@ -38,11 +38,10 @@ Calling `done` saves a note, clears the conversation, restores the workspace bas
 clears the shared `/build` directory. `reset` restores only `agent.py` and preserves the
 conversation. `migrate` reloads edited code with the conversation intact.
 When a model replies without a tool call, Aurora saves the conversation and pauses
-that workspace for 60 seconds. On resuming, the harness adds one user turn asking
-“What would you like to do next?” If the agent replies again without using a tool,
-subsequent pauses end with “Go ahead.” until it uses a tool. Both messages are
-automatic. The agent keeps its conversation and workspace. Tool results and fresh
-starts receive no extra message.
+that workspace for 60 seconds. Each time it resumes after such a reply, the harness
+sends `[Automatic continuation. No new user input.]` as a single user turn.
+The agent keeps its conversation and workspace. Tool results and fresh starts
+receive no extra message. Retrying a failed request reuses the same turn.
 
 The opening messages are pinned during context trimming. An existing checkpoint restores
 those messages from `session_context.json`. Editing the prompt files alone affects fresh

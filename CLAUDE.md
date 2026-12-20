@@ -399,8 +399,8 @@ editing itself. Don't add scaffolding for those, and don't add or remove genesis
 experimenters to vary the system and user turns independently. Both are on the image allow-list
 alongside `chassis.py`. Resuming a checkpoint uses its saved opening turns. Only when
 the checkpoint ends in an assistant reply without tool calls does the harness append
-the user turn “What would you like to do next?” Further replies without tool use
-receive “Go ahead.” until the agent acts. Leave the choice of activity open.
+`[Automatic continuation. No new user input.]` as a user turn. Keep this message
+neutral so it neither asks for a plan nor implies that someone approved one.
 
 ## Development
 

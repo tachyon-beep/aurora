@@ -5,8 +5,7 @@ import pytest
 
 import chassis
 
-NEXT_TURN = {"role": "user", "content": "What would you like to do next?"}
-GO_AHEAD = {"role": "user", "content": "Go ahead."}
+CONTINUATION = {"role": "user", "content": "[Automatic continuation. No new user input.]"}
 
 
 def _fake_response(content=None, tool_calls=None, reasoning=None, encrypted=None):
@@ -92,20 +91,28 @@ def test_repeated_replies_never_reset_the_workspace(tmp_path, monkeypatch):
         else:
             assert sent[-2:] == [
                 {"role": "assistant", "content": str(i - 1)},
-                NEXT_TURN if i == 1 else GO_AHEAD,
+                CONTINUATION,
             ]
-        assert sent.count(NEXT_TURN) == min(i, 1)
+        assert sent.count(CONTINUATION) == i
     saved = json.loads(path.read_text())
     assert [m["content"] for m in saved if m["role"] == "assistant"] == list(map(str, range(10)))
 
 
-def test_main_resumes_from_persisted_history(tmp_path, monkeypatch):
+@pytest.mark.parametrize("previous_cue", [None, "What would you like to do next?", "Go ahead."])
+def test_main_resumes_from_persisted_history(tmp_path, monkeypatch, previous_cue):
     session_file = tmp_path / "session_context.json"
     prior = [
         {"role": "system", "content": "s"},
         {"role": "user", "content": "u"},
         {"role": "assistant", "content": "earlier"},
     ]
+    if previous_cue:
+        prior.extend(
+            [
+                {"role": "user", "content": previous_cue},
+                {"role": "assistant", "content": "a plan"},
+            ]
+        )
     session_file.write_text(json.dumps(prior), encoding="utf-8")
     monkeypatch.setattr(chassis, "SESSION_FILE", str(session_file))
     monkeypatch.setattr(chassis, "load_dotenv", lambda: None)
@@ -118,10 +125,10 @@ def test_main_resumes_from_persisted_history(tmp_path, monkeypatch):
         chassis.main(module)
 
     saved = json.loads(session_file.read_text(encoding="utf-8"))
-    assert saved == prior + [NEXT_TURN, {"role": "assistant", "content": "later"}]
+    assert saved == prior + [CONTINUATION, {"role": "assistant", "content": "later"}]
 
 
-def test_tool_activity_reopens_the_choice_after_a_plan(tmp_path, monkeypatch):
+def test_continuation_follows_text_replies_but_skips_tool_results(tmp_path, monkeypatch):
     path = tmp_path / "session_context.json"
     monkeypatch.setattr(chassis, "SESSION_FILE", str(path))
     monkeypatch.setattr(chassis, "load_dotenv", lambda: None)
@@ -145,9 +152,9 @@ def test_tool_activity_reopens_the_choice_after_a_plan(tmp_path, monkeypatch):
             chassis.main(module)
         assert exc.value.code == chassis.EXIT_REPLY
     turns = [request["messages"][-1] for request in client.chat.completions.calls]
-    assert turns[1:3] == [NEXT_TURN, GO_AHEAD]
+    assert turns[1:3] == [CONTINUATION, CONTINUATION]
     assert turns[3]["role"] == "tool"
-    assert turns[4] == NEXT_TURN
+    assert turns[4] == CONTINUATION
 
 
 def test_reasoning_only_reply_persists_assistant_with_content_key(tmp_path, monkeypatch):
@@ -270,10 +277,10 @@ def test_loop_clips_to_env_window(tmp_path, monkeypatch):
     assert sent[0] == prior[0]
     assert sent[1] == prior[1]
     assert prior[2] not in sent
-    assert sent[-2:] == [prior[-1], NEXT_TURN]
+    assert sent[-2:] == [prior[-1], CONTINUATION]
 
 
-def test_resume_after_failed_request_does_not_repeat_question(tmp_path, monkeypatch):
+def test_resume_after_failed_request_does_not_repeat_continuation(tmp_path, monkeypatch):
     session = tmp_path / "session_context.json"
     prior = _agent_module().build_initial_conversation() + [{"role": "assistant", "content": "ok"}]
     session.write_text(json.dumps(prior))
@@ -290,10 +297,10 @@ def test_resume_after_failed_request_does_not_repeat_question(tmp_path, monkeypa
         with pytest.raises(SystemExit) as exc:
             chassis.main(_agent_module())
         assert exc.value.code == chassis.EXIT_ENVIRONMENT
-    assert json.loads(session.read_text()) == prior + [NEXT_TURN]
+    assert json.loads(session.read_text()) == prior + [CONTINUATION]
     with pytest.raises(SystemExit):
         chassis.main(_agent_module())
-    assert client.chat.completions.calls[0]["messages"] == prior + [NEXT_TURN]
+    assert client.chat.completions.calls[0]["messages"] == prior + [CONTINUATION]
 
 
 @pytest.mark.parametrize("finish", ["length", "content_filter"])
