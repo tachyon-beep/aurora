@@ -51,6 +51,9 @@ def test_history_covers_archives_live_summaries_and_agent_boundaries(tmp_path):
     assert entry["reasoning_summary"] == "Looking for a peer's magnetometer."
     assert "private reasoning" not in str(page)
     key = entry["key"]
+    current = read(records.get(1, "entry", {"key": key}))
+    previous = read(records.get(1, "entry", {"key": current["earlier"]}))
+    assert current["later"] is None and previous["later"] == key
     assert (
         read(records.get(1, "entry", {"key": key}))["reasoning_summary"]
         == entry["reasoning_summary"]
@@ -158,3 +161,100 @@ def test_infrastructure_search_uses_tool_arguments_and_scopes_to_agent(tmp_path)
     for n in [1, 2]:
         results = read(rec.get(n, "activity", {"infrastructure": "1", "limit": "100"}))
         assert any(r.get("output") == "Checking /diode" for r in results["entries"]) == (n == 1)
+
+
+def test_recent_activity_is_bounded_and_timestamp_links_never_guess(tmp_path):
+    snapshot = tmp_path / "evidence"
+    root = snapshot / "agent-1/transcripts"
+    root.mkdir(parents=True)
+    (snapshot / "agent-1/telemetry/work/tombstones").mkdir(parents=True)
+    at = "2026-12-20T10:00:00+00:00"
+    event = {
+        "timestamp": at,
+        "stream": "core",
+        "request": {"messages": [], "model": "fixture"},
+        "response": {
+            "choices": [
+                {
+                    "message": {
+                        "content": "A note" * 200,
+                        "reasoning_content": "private fixture reasoning",
+                        "tool_calls": [
+                            {
+                                "id": "1",
+                                "function": {
+                                    "name": "write_file",
+                                    "arguments": '{"mode":"insert","line_number":5,"text":"private body"}',
+                                },
+                            }
+                        ],
+                    }
+                }
+            ]
+        },
+    }
+    rows = [event] * 53 + [event | {"stream": "advisor"}]
+    (root / LIVE_NAME).write_text("".join(json.dumps(r) + "\n" for r in rows))
+    records = Records(snapshot, tmp_path / "indexes", 1)
+    records.prepare()
+    recent = read(records.get(1, "recent", {}))
+    assert len(recent["entries"]) == 40
+    newest = recent["entries"][0]
+    assert newest["seq"] == 53 and newest["timestamp"] == at
+    assert len(newest["output"]) <= 200
+    assert newest["actions"][0]["name"] == "write_file"
+    assert "private" not in str(recent)
+    matches = read(records.get(1, "activity", {"stream": "core", "at": at, "limit": "2"}))
+    assert len(matches["entries"]) == 2 and matches["has_earlier"]
+    assert matches["entries"][0]["key"] == newest["key"]
+    assert not read(records.get(1, "activity", {"at": "2026-12-20T10:00:01Z"}))["entries"]
+    assert not read(records.get(1, "activity", {"since": str(newest["epoch"])}))["entries"]
+    assert records.get(1, "activity", {"at": "junk"}).status == 400
+    assert records.get(1, "activity", {"since": "nan"}).status == 400
+    assert records.get(1, "activity", {"since": "inf"}).status == 400
+
+
+def test_cache_coverage_counts_input_tokens_and_missing_usage_separately(tmp_path):
+    snapshot = tmp_path / "evidence"
+    root = snapshot / "agent-1/transcripts"
+    root.mkdir(parents=True)
+    (snapshot / "agent-1/telemetry/work/tombstones").mkdir(parents=True)
+
+    def record(total, cached, stream="core"):
+        usage = {"prompt_tokens": total, "prompt_tokens_details": {"cached_tokens": cached}}
+        return (
+            json.dumps(
+                {
+                    "stream": stream,
+                    "timestamp": "2026-12-20T10:00:00Z",
+                    "response": {"usage": usage, "choices": [{"message": {"content": "hello"}}]},
+                    "request": {"messages": [], "model": "model"},
+                }
+            )
+            + "\n"
+        )
+
+    path = root / LIVE_NAME
+    path.write_text(
+        record(100, 90)
+        + record(100, 0)
+        + record(9, 1, "vision")
+        + record(100, None)
+        + record(12, 13)
+        + record(10, True)
+    )
+    records = Records(snapshot, tmp_path / "indexes", 1)
+    records.prepare()
+    first = read(records.get(1, "recent", {}))["cache"]
+    assert first == {"prompt": 200, "cached": 90, "measured": 2, "missing": 3}
+    records.prepare()
+    assert read(records.get(1, "recent", {}))["cache"] == first
+    with path.open("a") as f:
+        f.write(record(900, 800))
+    records.prepare()
+    assert read(records.get(1, "recent", {}))["cache"] == {
+        "prompt": 1100,
+        "cached": 890,
+        "measured": 3,
+        "missing": 3,
+    }

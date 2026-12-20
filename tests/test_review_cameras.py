@@ -15,10 +15,13 @@ def test_preview_lists_missing_cameras_and_serves_only_contained_frames(tmp_path
     folder = root / "101"
     folder.mkdir(parents=True)
     Image.new("RGB", (25, 10), "red").save(folder / "000.jpg")
+    (root / "status.json").write_text('{"101":{"lively":1234}}')
     doc = json.loads(cameras.gallery(None, {}, root).body)
     assert doc["preview"]
     first, missing = doc["feeds"]
     assert first["title"] == "Harbour" and first["url"] == "/api/cameras/101/000.jpg"
+    assert first["lively"] == 1234
+    assert missing["lively"] is None
     assert missing["url"] is None
     result = cameras.photo(root, "101", "000.jpg")
     with result.body as f:

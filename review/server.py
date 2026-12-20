@@ -17,12 +17,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
-from review import cameras
+from review import cameras, editions
 from review.records import RecordResponse, Records
 
 ASSETS = {
     "/": ("page.html", "text/html"),
     "/ui.css": ("ui.css", "text/css"),
+    "/harbour.svg": ("harbour.svg", "image/svg+xml"),
+    "/mark.svg": ("mark.svg", "image/svg+xml"),
+    "/paper.js": ("paper.js", "text/javascript"),
+    "/paper.css": ("paper.css", "text/css"),
+    "/fleet.js": ("fleet.js", "text/javascript"),
     "/ui.js": ("ui.js", "text/javascript"),
 }
 PACKAGE = Path(__file__).parent
@@ -189,10 +194,11 @@ class Handler(BaseHTTPRequestHandler):
                 result = cameras.photo(self.server.camera_preview, *frame.groups())
             elif url.path == "/api/review":
                 try:
-                    report = json.loads(self.server.report_path.read_bytes())
+                    report = editions.read(self.server.report_path, params.get("edition"))
                 except FileNotFoundError:
-                    report = None
-                result = RecordResponse.json({"report": report, "running": False, "error": None})
+                    result = RecordResponse.json({"error": "edition_not_found"}, 404)
+                else:
+                    result = RecordResponse.json(report | {"running": False, "error": None})
             elif match := AGENT_ROUTE.fullmatch(url.path):
                 result = self.server.records.get(int(match[1]), match[2], params)
             else:

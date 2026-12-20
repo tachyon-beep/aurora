@@ -1,6 +1,7 @@
 """Read agent records and artifacts through the operator's frozen experiment snapshot."""
 
 import json
+import math
 import os
 import threading
 import time
@@ -35,6 +36,7 @@ MEDIA_TYPES = {
 }
 HISTORY_ROUTES = {path.removeprefix("/api/") for path in VIEWS} | {
     "activity",
+    "recent",
     "raw",
     "field-download",
 }
@@ -126,7 +128,36 @@ class Records:
             result = runtime.indexer.cycle()
             if result["live_complete"] or result["error"] or not result["new_entries"]:
                 break
-        runtime.status = host_status(result)
+        with closing(runtime.store.connect()) as conn:
+            previous = runtime.status.get("cache_cursor", 0)
+            cursor, totals = Records._usage(conn, previous, runtime.status.get("cache"))
+        runtime.status = host_status(result) | {"cache_cursor": cursor, "cache": totals}
+
+    @staticmethod
+    def _usage(conn, cursor=0, previous=None):
+        """Read new core usage once per index cycle. Rotations preserve sequence numbers."""
+        totals = (
+            dict(previous) if previous else {"prompt": 0, "cached": 0, "measured": 0, "missing": 0}
+        )
+        for seq, stream, raw in conn.execute(
+            "SELECT seq,stream,usage FROM entries WHERE seq>? ORDER BY seq", (cursor,)
+        ):
+            cursor = seq
+            if stream != "core":
+                continue
+            try:
+                usage = json.loads(raw)
+                prompt = usage["prompt_tokens"]
+                cached = usage["prompt_tokens_details"]["cached_tokens"]
+                if type(prompt) is not int or type(cached) is not int or not 0 <= cached <= prompt:
+                    raise ValueError
+            except (ValueError, KeyError, TypeError, RecursionError):
+                totals["missing"] += 1
+                continue
+            totals["prompt"] += prompt
+            totals["cached"] += cached
+            totals["measured"] += 1
+        return cursor, totals
 
     def roots(self, n):
         if self.snapshot is None:
@@ -161,6 +192,10 @@ class Records:
             with closing(runtime.store.connect()) as conn:
                 conn.execute("PRAGMA query_only=ON")
                 conn.execute("BEGIN")
+                if route == "recent":
+                    return RecordResponse.json(
+                        self._recent(conn) | {"cache": runtime.status.get("cache")}
+                    )
                 if route == "activity":
                     return RecordResponse.json(self._activity(conn, params))
                 if route == "raw":
@@ -184,6 +219,13 @@ class Records:
                         "SELECT summary FROM review_summaries WHERE seq=?", (out["seq"],)
                     ).fetchone()
                     out["reasoning_summary"] = row["summary"] if row else None
+                    for key, delta in (("earlier", -1), ("later", 1)):
+                        neighbor = conn.execute(
+                            """SELECT key FROM entries WHERE seq=? AND seq<=
+                            (SELECT max_seq FROM revisions WHERE id=?)""",
+                            (out["seq"] + delta, out["revision"]),
+                        ).fetchone()
+                        out[key] = neighbor["key"] if neighbor else None
                 return RecordResponse.json({"host": agent} | out)
         except views.NotFound as exc:
             return RecordResponse.json({"error": exc.error}, 404)
@@ -197,9 +239,41 @@ class Records:
             return RecordResponse.json({"error": "source_unavailable"}, 503)
 
     @staticmethod
+    def _recent(conn):
+        """Compact, core-only rows for fleet highlights, including stable exchange keys."""
+        rows = conn.execute(
+            """SELECT seq, key, timestamp, epoch, substr(output,1,200) AS output,
+                      error IS NOT NULL AS error
+               FROM entries WHERE stream='core' ORDER BY seq DESC LIMIT 40"""
+        )
+        entries = []
+        for row in rows:
+            actions = conn.execute(
+                """SELECT substr(name,1,80) AS name, result_state, self_edit
+                   FROM calls WHERE seq=? ORDER BY pos LIMIT 6""",
+                (row["seq"],),
+            )
+            entries.append(dict(row) | {"actions": [dict(action) for action in actions]})
+        return {"entries": entries}
+
+    @staticmethod
     def _activity(conn, params):
         where = ["e.seq < ?"]
         args = [int_param(params, "before", default=2**63 - 1)]
+        if at := params.get("at"):
+            if len(at) > 80 or data.parse_epoch(at) is None:
+                raise views.BadRequest("invalid timestamp")
+            where.append("e.timestamp=?")
+            args.append(at)
+        if since := params.get("since"):
+            try:
+                start = float(since)
+            except ValueError:
+                raise views.BadRequest("invalid start time") from None
+            if not math.isfinite(start) or start < 0:
+                raise views.BadRequest("invalid start time")
+            where.append("e.epoch>?")
+            args.append(start)
         if params.get("infrastructure") == "1":
             roots = ("/diode", "/sense", "/video", "/pump", "/state", "/build")
             where.append(

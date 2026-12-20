@@ -2,14 +2,12 @@
 
 import argparse
 import json
-import os
-import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from aurora_history.sources import ConsoleSource, DirectorySource, SourceUnavailable
-from review import model
+from review import editions, model
 from review.evidence import host_window
 from scripts import overview
 
@@ -64,7 +62,12 @@ def generate(snapshot=None):
         for w in windows
     }
     notes = {w["agent"]: w["coverage_notes"] for w in windows}
+    samples = {
+        w["agent"]: {row["at"] for life in w["lives"] for row in life["sample"]} for w in windows
+    }
     for agent in report["agents"]:
+        if agent["evidence_at"] not in samples[agent["agent"]]:
+            agent["evidence_at"] = None
         agent["lives"] = coverage[agent["agent"]]
         agent["coverage_notes"] = notes[agent["agent"]]
         agent["stage_port"] = overview.stream_port(agent["agent"])
@@ -77,15 +80,13 @@ def main():
     parser.add_argument("--snapshot", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    if args.snapshot is not None:
+        fleet = json.loads((args.snapshot / "fleet.json").read_bytes())
+        key = editions.edition_id({"cutoff": fleet["captured_at"]})
+        if key in editions.read(args.output)["editions"]:
+            parser.error("This snapshot already has an edition. Use a different --output to rerun.")
     report = generate(args.snapshot)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=args.output.parent, mode="w", delete=False) as out:
-        try:
-            json.dump(report, out)
-            out.flush()
-            os.replace(out.name, args.output)
-        finally:
-            Path(out.name).unlink(missing_ok=True)
+    editions.publish(args.output, report)
 
 
 if __name__ == "__main__":

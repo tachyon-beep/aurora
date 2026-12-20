@@ -48,6 +48,15 @@ The opening messages are pinned during context trimming. An existing checkpoint 
 those messages from `session_context.json`. Editing the prompt files alone affects fresh
 conversations. Rebuild the agent image when changing the defaults for a new experiment.
 
+The send window defaults to 120,000 estimated tokens. When full, its starting point
+advances in steps of a quarter of the budget to keep the beginning of successive
+requests stable. Set `CONTEXT_WINDOW_EVICTION_TOKENS` to override the step. For
+example, 15,000 restores the previous step at the default window size. The complete
+local history survives this trimming. An explicit `compact(discard=True)` removes
+older history while preserving the opening messages and the active tool batch.
+Longer retained context can increase request and transcript sizes even if the
+number of uncached input tokens falls.
+
 If the agent damages itself, a watchdog restores `agent.py` from a baseline built into the image,
 then resets the working tree, and finally the container is replaced.
 
@@ -391,17 +400,34 @@ Two scripts run on the host, outside the stack, and are not copied into any imag
 
 ## Unified experiment console
 
-The host-side observer provides a fleet overview, a saved Astra review and one agent selector.
-Select an agent to inspect transcripts, model streams, previous lives, files, media or telemetry.
-Selections have bookmarkable addresses. The browser has read-only access.
+The host-side observer opens on [Fleet overview](https://192.168.1.240:8089/#fleet).
+Highlights select from the latest 40 indexed core exchanges per agent and recent shared
+publications. The first visit covers 15 minutes. Later visits use the last fleet observation
+time saved by this browser for this Compose project. **Mark seen** advances that time.
+**Last 15 minutes** lets you revisit recent exchanges after marking them seen.
+Select a highlight to inspect its source or choose an agent by model and reasoning effort.
+The console is read-only. The reading indicator shows when a page is holding its position.
 
 ```sh
 .venv/bin/python -m review.server --live
 .venv/bin/python -m review.server --snapshot /path/to/snapshot
 ```
 
-Fleet overview shows the latest photograph from each shared camera, with the source and
-attribution. The camera catalog (`camera_catalog.json`) uses persistent publisher products and
+The fleet charts use one scale for all agents and sum tokens from completed requests in
+30-second intervals. Agent telemetry uses its own scale. **Prompt cache** divides cached
+input tokens by input tokens across the run's indexed core requests with valid counts.
+Missing measurements are counted separately. Watch uncached volume as well as the fraction.
+The request builder keeps the earliest complete copy of a repeated tool result in the send
+window. Later duplicates reference it. When available, reported reasoning token counts
+replace the character estimate for opaque reasoning items. A separate byte limit still
+applies to the full recorder request including tools. The
+[four-agent cache study](docs/reviews/2026-12-20-prompt-cache.md) describes the
+storage tradeoff and how to compare runs.
+
+[Shared press](https://192.168.1.240:8089/#press) collects publications, the shared
+diode, audio and blog. The fleet features up to three recently changed scenes, ordered by
+the sensor's last lively timestamp. [Cameras](https://192.168.1.240:8089/#cameras) shows all
+feeds with source attribution. The camera catalog (`camera_catalog.json`) uses persistent publisher products and
 fixed sensor IDs. Set `SENSE_FEEDS=catalog`. After catalog edits run
 `docker compose up -d --build diode sense` so both services read the same catalog.
 The catalog includes noncommercial scientific/educational imagery. Frames are scaled to fit
@@ -471,8 +497,20 @@ locally and the desktop times out, check the host firewall for TCP ports 8089–
 
 The live [Astra review](https://192.168.1.240:8089/#review) uses GPT-6.3 Astra at medium
 reasoning effort. It explains each agent's activity from tool calls, files and observed
-results, including when the agent gives no narration. The page checks for a saved report
-every minute while idle. Opening the page costs nothing.
+results, including when the agent gives no narration. The front page, dispatches and
+analytical overview come from the same call. Expand a dispatch for its observation,
+coverage and supporting exchange when available. Where timestamps coincide the transcript
+lists the possible matches. The engraving is illustrative.
+
+Use **Edition** to read earlier reports. Opening `#review` selects the latest issue and
+puts its permanent address in the location bar. The visible page checks for new editions
+every minute and offers a link without replacing an open issue.
+Opening or refreshing the page makes no model request. The job retains each report in
+`review.json.editions/` next to the latest `review.json` in the project's observer directory.
+The archive grows by one small JSON file per edition. Snapshot capture includes both the
+latest report and the archive. Older reports without a headline keep their original text.
+The report command rejects a duplicate snapshot cutoff before calling the model. To
+request a separate reading of that snapshot, choose a different `--output` path.
 
 On Nyx the user units in `review/deploy/aurora-fleet-review.{service,timer}` run a review
 on timer activation and every 15 minutes thereafter. Each review makes one paid request

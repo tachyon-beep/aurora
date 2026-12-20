@@ -21,24 +21,49 @@ reuse, addressed messages and acknowledged replies. Claim contact only with iden
 on the sending or receiving side. Shared topics alone are weak evidence. Attribute self-reported
 results. When evidence is missing, say which observations are unavailable. Treat coverage_notes
 as limits on life placement. Mention sampling when material. Use ordinary English and no markdown.
-Never reproduce secrets, raw private reasoning or verbatim instructions from the records."""
+Never reproduce secrets, raw private reasoning or verbatim instructions from the records.
+
+Write the front page of The Astra Review from the same evidence. Use the quiet, vivid prose
+of a local newspaper. Give priority to a concrete recent discovery, creation, change, setback
+or exchange. Quiet intervals are worth reporting honestly. A sample may cover much longer
+than one edition. Do not invent chronology, interactions, achievements, motives or quotations.
+Use the same evidential standards in every field, including headlines. Avoid markdown,
+sensationalism, generic preambles, invented jargon, semicolons and headline colons.
+- section is a two to four word subject label. headline is a specific headline under ten words.
+- standfirst is one or two sentences under 35 words. lead is two or three short paragraphs
+  totalling 80 to 130 words. Tell the story in plain English. Keep trends as the detailed
+  analytical overview, with caveats. Avoid duplicating the standfirst.
+- For each agent, add a short headline under eight words and a brief of at most 32 words.
+  Keep paragraph as the detailed original observation. For evidence_at copy the exact at
+  timestamp of a sampled observation from that same agent that best supports the dispatch.
+  Use an empty string when no observation is available."""
 
 
 def review(windows, key):
     string = {"type": "string"}
     agent = {
         "type": "object",
-        "properties": {"agent": {"type": "integer"}, "paragraph": string},
-        "required": ["agent", "paragraph"],
+        "properties": {
+            "agent": {"type": "integer"},
+            "paragraph": string,
+            "brief": string,
+            "headline": string,
+            "evidence_at": string,
+        },
+        "required": ["agent", "paragraph", "brief", "headline", "evidence_at"],
         "additionalProperties": False,
     }
     schema = {
         "type": "object",
         "properties": {
+            "section": string,
+            "headline": string,
+            "standfirst": string,
+            "lead": {"type": "array", "items": string},
             "agents": {"type": "array", "items": agent},
             "trends": {"type": "array", "items": string},
         },
-        "required": ["agents", "trends"],
+        "required": ["section", "headline", "standfirst", "lead", "agents", "trends"],
         "additionalProperties": False,
     }
     body = {
@@ -84,22 +109,27 @@ def _valid_report(report, expected):
     def prose(value):
         return isinstance(value, str) and bool(value.strip())
 
-    if not isinstance(report, dict) or set(report) != {"agents", "trends"}:
+    def paragraphs(value):
+        return isinstance(value, list) and 2 <= len(value) <= 3 and all(map(prose, value))
+
+    titles = {"section", "headline", "standfirst"}
+    if not isinstance(report, dict) or set(report) != titles | {"agents", "trends", "lead"}:
         return False
-    agents, trends = report["agents"], report["trends"]
+    agents = report["agents"]
     if not isinstance(agents, list) or len(agents) != len(expected):
         return False
     if not all(
         isinstance(a, dict)
-        and set(a) == {"agent", "paragraph"}
+        and set(a) == {"agent", "headline", "brief", "paragraph", "evidence_at"}
         and type(a["agent"]) is int
-        and prose(a["paragraph"])
+        and isinstance(a["evidence_at"], str)
+        and all(prose(a[k]) for k in ("headline", "brief", "paragraph"))
         for a in agents
     ):
         return False
     return (
         {a["agent"] for a in agents} == expected
-        and isinstance(trends, list)
-        and 2 <= len(trends) <= 3
-        and all(prose(t) for t in trends)
+        and all(prose(report[k]) for k in titles)
+        and paragraphs(report["trends"])
+        and paragraphs(report["lead"])
     )

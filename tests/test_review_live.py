@@ -114,6 +114,7 @@ def test_live_fleet_preserves_unavailable_hosts_and_caches_burst_reads(tmp_path,
     monkeypatch.setattr(live.overview, "console_token", lambda n: "")
     store = live.LiveRecords(tmp_path, 10)
     fleet = store.fleet()
+    assert fleet["run_id"] == tmp_path.name
     assert fleet["mode"] == "live" and len(fleet["agents"]) == 10
     assert [a["effort"] for a in fleet["agents"][:4]] == ["high", "medium", "high", "xhigh"]
     assert fleet["agents"][1]["stage"] is None and fleet["agents"][1]["error"]

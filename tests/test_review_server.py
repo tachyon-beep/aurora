@@ -115,3 +115,31 @@ def test_login_throttle_is_per_peer_and_expires(tmp_path, monkeypatch):
         assert server.auth_status("two", server.auth) == 200
         monkeypatch.setattr("review.server.time.monotonic", lambda: 161)
         assert server.auth_status("one", server.auth) == 200
+
+
+def test_review_url_reads_only_saved_editions_and_serves_local_art(tmp_path):
+    from review import editions
+
+    with observer(tmp_path) as server:
+        editions.publish(server.report_path, {"cutoff": 100, "headline": "Early"})
+        editions.publish(server.report_path, {"cutoff": 101, "headline": "Late"})
+        conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+
+        def read(path):
+            conn.request("GET", path, headers={"Authorization": server.auth.decode()})
+            response = conn.getresponse()
+            return response.status, response.getheader("Content-Type"), response.read()
+
+        latest = json.loads(read("/api/review")[2])
+        assert latest["report"]["headline"] == "Late"
+        assert latest["editions"] == ["100000000", "101000000"]
+        assert not latest["running"]
+        early = json.loads(read("/api/review?edition=100000000")[2])
+        assert early["report"]["headline"] == "Early"
+        assert early["selected"] == "100000000"
+        assert read("/api/review?edition=../other")[0] == 404
+        assert read("/api/review?edition=9999")[0] == 404
+        status, mime, artwork = read("/harbour.svg")
+        assert status == 200 and mime.startswith("image/svg+xml")
+        assert b"<svg" in artwork and b"<script" not in artwork
+        conn.close()

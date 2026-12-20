@@ -146,8 +146,21 @@ def test_undated_handoffs_and_exchanges_are_disclosed(tmp_path, monkeypatch):
 
 def completed_response(agents):
     return {
-        "agents": [{"agent": n, "paragraph": f"Paragraph {n}"} for n in agents],
+        "agents": [
+            {
+                "agent": n,
+                "paragraph": f"Paragraph {n}",
+                "headline": "An agent at work",
+                "brief": "Building a tool.",
+                "evidence_at": "",
+            }
+            for n in agents
+        ],
         "trends": ["First observation.", "Second observation."],
+        "section": "In the workshop",
+        "headline": "A new tool appears",
+        "standfirst": "An experiment begins.",
+        "lead": ["The agent read a file.", "A second agent explored."],
     }
 
 
@@ -187,6 +200,10 @@ def test_one_medium_astra_responses_call_contains_all_agent_windows(monkeypatch)
     assert "preceding_tool_results" in body["instructions"]
     assert body["store"] is False and "tools" not in body
     assert body["text"]["format"]["strict"] is True
+    schema = body["text"]["format"]["schema"]
+    assert set(schema["required"]) == set(schema["properties"]) == expected.keys()
+    agent = schema["properties"]["agents"]["items"]
+    assert set(agent["required"]) == set(agent["properties"]) == expected["agents"][0].keys()
     assert json.loads(body["input"]) == windows
 
 
@@ -194,6 +211,9 @@ def test_one_medium_astra_responses_call_contains_all_agent_windows(monkeypatch)
     "invalid",
     [
         completed_response([1, 1]),
+        completed_response([1, 2]) | {"lead": ["one"]},
+        completed_response([1, 2]) | {"standfirst": " "},
+        completed_response([1, 2]) | {"headline": 5},
         completed_response([1, 3]),
         completed_response([1]),
         completed_response([True, 2]),
@@ -221,12 +241,17 @@ def test_snapshot_report_uses_manifest_cutoff_and_keeps_unavailable_agents(tmp_p
     def respond(windows, key):
         assert [w["agent"] for w in windows] == [1, 10]
         assert windows[0]["lives"] == [] and windows[0]["coverage_notes"]
-        return completed_response([10, 1])
+        reply = completed_response([10, 1])
+        reply["agents"][0]["evidence_at"] = windows[1]["lives"][0]["sample"][0]["at"]
+        reply["agents"][1]["evidence_at"] = "unobserved"
+        return reply
 
     monkeypatch.setattr(report.model, "review", respond)
     data = report.generate(tmp_path)
     assert [a["agent"] for a in data["agents"]] == [1, 10]
     assert data["agents"][0]["coverage_notes"]
+    assert data["agents"][0]["evidence_at"] is None
+    assert data["agents"][1]["evidence_at"] == json.loads(exchange(1))["timestamp"]
     assert data["agents"][1]["lives"] == [
         {"number": 1, "status": "current", "turns": 2, "sampled": 2}
     ]

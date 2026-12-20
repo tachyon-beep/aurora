@@ -57,9 +57,18 @@ def test_capture_publishes_all_three_hosts_and_shared_media_atomically(tmp_path,
     )
     monkeypatch.setattr(capture.overview, "fetch", lambda n: {"up": True, "data": {"host": n}})
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    cache = tmp_path / "state/aurora-observer/live/run/review.json"
+    capture.editions.publish(cache, {"cutoff": 100})
+    capture.editions.publish(cache, {"cutoff": 200})
+    monkeypatch.setattr(capture.overview, "configured_effort", lambda n: "medium")
     destination = tmp_path / "snapshot"
     capture.capture(destination)
     fleet = json.loads((destination / "fleet.json").read_text())
+    assert capture.editions.read(destination / "review.json")["editions"] == [
+        "100000000",
+        "200000000",
+    ]
+    assert fleet["agents"][0]["effort"] == "medium"
     assert [r["stage"]["host"] for r in fleet["agents"]] == [1, 2, 3]
     assert [r["blog_enabled"] for r in fleet["agents"]] == [True, True, False]
     assert (destination / "agent-3/transcripts/sentinel").read_text() == "id-stage_3:/transcripts/."

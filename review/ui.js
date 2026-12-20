@@ -93,15 +93,22 @@ function cells(body, values) {
   const row = add(body, "tr");
   return values.map((value) => add(row, "td", value ?? "—"));
 }
-function spark(parent, ns) {
+function spark(parent, ns, sharedMax) {
   if (!ns?.length) return;
   const s = add(parent, "span", "", "spark");
-  s.setAttribute("aria-label", "Request counts by 30-second interval: " + ns.join(", "));
-  s.title = s.getAttribute("aria-label");
-  const max = Math.max(...ns, 1);
+  const max = sharedMax ?? Math.max(...ns, 1);
+  s.setAttribute("role", "img");
+  s.title =
+    "Tokens per 30 seconds · oldest first · " +
+    ns.map(number).join(" / ") +
+    " · " +
+    (sharedMax ? "Fleet" : "Agent") +
+    " scale to " +
+    number(max);
+  s.setAttribute("aria-label", s.title);
   ns.forEach((n) => {
     const i = add(s, "i");
-    i.style.height = (n ? Math.max(3, (22 * n) / max) : 1) + "px";
+    i.style.height = (22 * n) / max + "px";
   });
 }
 function params(obj) {
@@ -120,6 +127,8 @@ async function get(url, signal) {
   const response = await fetch(url, { signal, cache: "no-store" });
   if (!response.ok) {
     const problem = await response.json().catch(() => ({}));
+    if (problem.error === "edition_not_found")
+      throw new Error("That edition is unavailable. Open the latest edition to see the archive.");
     if (problem.error === "indexing")
       throw new Error("The transcript index is being prepared. Try again in a moment.");
     throw new Error("The record could not be read (HTTP " + response.status + ").");
@@ -129,11 +138,15 @@ async function get(url, signal) {
 function localState() {
   const [raw, query = ""] = location.hash.slice(1).split("?");
   const [, id, section] = raw.split("/");
+  const q = Object.fromEntries(new URLSearchParams(query));
+  let page = ["review", "press", "cameras"].includes(raw) ? raw : "fleet";
+  if (/^agent\/\d+(?:\/|$)/.test(raw)) page = "agent";
+  if (page === "fleet" && q.blogPage) page = "press";
   return {
-    page: raw === "review" ? "review" : /^agent\/\d+(?:\/|$)/.test(raw) ? "agent" : "fleet",
+    page,
     agent: Number(id),
     section: Object.hasOwn(sectionLabels, section) ? section : "overview",
-    q: Object.fromEntries(new URLSearchParams(query)),
+    q,
   };
 }
 let fleet = null,
@@ -147,7 +160,7 @@ function agentDestination(agent, state) {
   if (state.page !== "agent") return href(agent);
   const filters =
     state.section === "activity"
-      ? { q: state.q.q, stream: state.q.stream }
+      ? { q: state.q.q, stream: state.q.stream, since: state.q.since }
       : state.section === "history"
         ? { find: state.q.find }
         : {};
@@ -155,35 +168,42 @@ function agentDestination(agent, state) {
 }
 let previousNavigation = "";
 function names(state) {
-  const identity = JSON.stringify([
-    state,
-    fleet.agents.map((a) => [a.agent, a.stage?.stats?.incarnation]),
-  ]);
-  if (identity === previousNavigation) return;
-  previousNavigation = identity;
+  const signature = JSON.stringify([state, fleet.agents.map((a) => [a.agent, a.model, a.effort])]);
+  if (signature === previousNavigation) return;
+  previousNavigation = signature;
   const nav = el("agents"),
     selector = el("scope");
   nav.replaceChildren();
-  while (selector.options.length > 2) selector.remove(2);
+  selector.querySelectorAll("[data-agent]").forEach((item) => item.remove());
   for (const a of fleet.agents) {
     const n = a.agent;
     const ln = link(nav, "", agentDestination(n, state));
-    add(ln, "span", "", "agent-icon");
-    add(ln, "span", "Agent " + n);
-    if (a.stage?.stats?.incarnation) add(ln, "span", "L" + a.stage.stats.incarnation, "aside-life");
+    badge(ln, a);
+    add(ln, "span", shortModel(a));
+    ln.title = "Agent " + n + " · " + modelLabel(a);
     current(ln, state.page === "agent" && state.agent === n);
-    const o = add(selector, "option", "Agent " + n);
+    const o = add(selector, "option", identity(a));
+    o.dataset.agent = n;
     o.value = String(n);
   }
   selector.value = state.page === "agent" ? String(state.agent) : state.page;
-  current(el("fleet-link"), state.page === "fleet");
-  current(el("review-link"), state.page === "review");
-  const bar = el("sections");
+  for (const name of ["fleet", "review", "press", "cameras"])
+    current(el(name + "-link"), state.page === name);
+  const bar = el("sections"),
+    sections = el("section-scope");
   bar.replaceChildren();
-  bar.hidden = state.page !== "agent";
-  if (!bar.hidden)
-    for (const [s, label] of Object.entries(sectionLabels))
+  sections.replaceChildren();
+  el("section-picker").hidden = bar.hidden = state.page !== "agent";
+  if (!bar.hidden) {
+    for (const [s, label] of Object.entries(sectionLabels)) {
       current(link(bar, label, href(state.agent, s)), s === state.section);
+      option(sections, s, label);
+    }
+    sections.value = state.section;
+    sections.onchange = () => {
+      location.hash = href(state.agent, sections.value);
+    };
+  }
 }
 function intro(section, title, sub) {
   el("eyebrow").textContent = section;
@@ -204,57 +224,17 @@ document.querySelector(".skip").onclick = (e) => {
 function modelLabel(a) {
   return [a.model || a.stage?.stats?.model, a.effort].filter(Boolean).join(" · ");
 }
-function fleetView(view) {
-  intro("Experiment", "Fleet overview", capture());
-  const stages = fleet.agents.map((a) => a.stage).filter((s) => s?.stats);
-  const total = (field) => stages.reduce((v, s) => v + (s.pulse?.[field] ?? 0), 0);
-  const shared = stages.find((s) => s.diode)?.diode;
-  metrics(view, [
-    ["Agents", number(fleet.agents.length), stages.length + " with stage data"],
-    ["Requests", stages.length ? number(total("requests_window")) : "—", "10-minute window"],
-    ["Tokens", stages.length ? number(total("tokens_window")) : "—", "10-minute window"],
-    ["Diode operations", number(shared?.operations_total), "Shared across agents"],
-  ]);
-  const p = panel(view, "Agents");
-  p.classList.add("fleet-roster");
-  meta(
-    p,
-    "The agents share one environment. Select an agent to read its transcript and follow its activity across lives.",
-  );
-  const body = table(p, [
-    "Agent",
-    "Model",
-    "Life",
-    "Turns this life",
-    "Request pulse",
-    "Last turn",
-  ]);
-  for (const a of fleet.agents) {
-    const s = a.stage || {},
-      stats = s.stats || {};
-    const c = cells(body, [
-      "",
-      modelLabel(a),
-      number(stats.incarnation),
-      stats.turns_this_life == null
-        ? "—"
-        : number(stats.turns_this_life) + (stats.turns_this_life_exact ? "" : "+"),
-      "",
-      stamp(stats.last_epoch),
-    ]);
-    link(c[0], "Agent " + a.agent, href(a.agent), "agent-link");
-    spark(c[4], s.pulse?.buckets);
-    if (!s.stats) c[4].textContent = "Unavailable";
-  }
-}
-function turnCard(box, t) {
+function turnCard(box, t, agent) {
   const row = add(box, "div", "", "row");
   const line = add(row, "div", "", "rowline");
-  add(line, "strong", t.kind === "subcall" ? "Assistant call" : "Turn " + (t.index ?? "—"));
+  const label = t.kind === "subcall" ? "Assistant call" : "Recorded exchange";
+  if (t.timestamp)
+    link(line, label, href(agent, "activity", { at: t.timestamp, stream: "core" }), "agent-link");
+  else add(line, "strong", label);
   add(line, "time", stamp(t.epoch ?? t.timestamp));
   if (t.life != null) add(line, "span", "Life " + t.life, "tag");
   if (t.error) add(row, "p", t.error.message || String(t.error), "summary");
-  if (t.content) add(row, "p", t.content, "summary");
+  if (t.content) replyPreview(row, t.content, agent, { at: t.timestamp, stream: "core" });
   if (t.prompt && t.kind === "subcall") add(row, "p", t.prompt, "summary");
   if (t.reasoning?.startsWith("Reasoning summary\n\n"))
     reasoningSummary(row, t.reasoning.slice("Reasoning summary\n\n".length));
@@ -262,6 +242,18 @@ function turnCard(box, t) {
   for (const call of t.tool_calls || [])
     note(row, call.name || "Tool call", call.arguments || "{}");
 }
+function replyPreview(row, text, agent, query) {
+  const long = text.length > 600 || text.split("\n", 14).length > 12;
+  add(row, "p", long ? excerpt(text, 460) : text, "summary");
+  if (long)
+    link(
+      row,
+      "Read full reply",
+      href(agent, "activity", { ...query, field: "output" }),
+      "agent-link",
+    );
+}
+
 function overview(view, a) {
   const s = a.stage || {},
     stats = s.stats || {};
@@ -289,8 +281,19 @@ function overview(view, a) {
     colour = c.colour?.text;
   if (s.story?.text || beat || colour) {
     const p = panel(view, "Stage commentary");
-    if (beat) add(p, "p", beat);
-    if (colour) add(p, "p", colour);
+    if (beat) {
+      meta(p, "Last action · " + stamp(c.play.epoch ?? stats.last_epoch));
+      add(p, "p", beat);
+    }
+    if (colour) {
+      meta(
+        p,
+        ["Stage observation", stamp(s.now ?? fleet.captured_at), c.colour.evidence]
+          .filter(Boolean)
+          .join(" · "),
+      );
+      add(p, "p", colour);
+    }
     if (s.story?.text) {
       add(p, "p", s.story.text);
       meta(p, [s.story.model, stamp(s.story.generated_at)].filter(Boolean).join(" · "));
@@ -300,54 +303,7 @@ function overview(view, a) {
   link(p, "Search the full transcript", href(a.agent, "activity"));
   const turns = (s.turns || []).slice().reverse();
   if (!turns.length) empty(p, "No turns in the stage snapshot.");
-  for (const t of turns) turnCard(p, t);
-}
-async function reviewView(view, signal) {
-  const s = await get("/api/review", signal);
-  if (!s.report) {
-    intro("Experiment", "Astra review", "GPT-6.3 Astra · Medium reasoning");
-    empty(
-      view,
-      s.error ||
-        (s.running
-          ? "The review is being prepared."
-          : "No saved review is available for this run."),
-    );
-    return;
-  }
-  const r = s.report;
-  intro(
-    "Experiment",
-    "Astra review",
-    [r.model, r.effort + " reasoning", "Records through " + stamp(r.cutoff)].join(" · "),
-  );
-  if (s.error) empty(view, s.error);
-  const trends = panel(view, "Across the container");
-  for (const p of r.trends || []) add(trends, "p", p);
-  const list = panel(view, "Agent observations");
-  for (const a of r.agents || []) {
-    const b = add(list, "article", "", "article");
-    link(add(b, "h3"), "Agent " + a.agent, href(a.agent));
-    meta(
-      b,
-      (a.lives || [])
-        .map(
-          (l) =>
-            "Life " +
-            l.number +
-            " · " +
-            l.status +
-            " · " +
-            l.sampled +
-            "/" +
-            l.turns +
-            " turns sampled",
-        )
-        .join(" / "),
-    );
-    add(b, "p", a.paragraph);
-    for (const note of a.coverage_notes || []) add(b, "p", note, "small muted");
-  }
+  for (const t of turns) turnCard(p, t, a.agent);
 }
 function option(select, value, label) {
   const o = add(select, "option", label);
@@ -368,9 +324,25 @@ async function activity(view, s, signal) {
     await inspect(view, s, signal);
     return;
   }
-  const { q = "", stream = "", before } = s.q;
-  const data = await get(endpoint(s.agent, "activity", { q, stream, before, limit: 40 }), signal);
-  const form = add(view, "form", "", "filters");
+  const { q = "", stream = "", before, at, since } = s.q;
+  const data = await get(
+    endpoint(s.agent, "activity", { q, stream, before, at, since, limit: 40 }),
+    signal,
+  );
+  if (signal.aborted) return;
+  if (at && !before && !data.has_earlier && data.entries.length === 1) {
+    const key = data.entries[0].key;
+    const selected = { ...s, q: { key, field: s.q.field } };
+    history.replaceState(null, "", href(s.agent, "activity", selected.q));
+    await inspect(view, selected, signal);
+    return;
+  }
+  if (at || since) {
+    const scope = add(view, "div", "", "tools");
+    meta(scope, at ? "Exchanges at " + stamp(at) : "Since " + stamp(Number(since)));
+    link(scope, "Clear time filter", href(s.agent, "activity", { q, stream }));
+  }
+  const form = add(view, "form", "", "filters transcript-filters");
   const sl = add(form, "label", "Stream");
   const select = add(sl, "select");
   select.setAttribute("aria-label", "Stream");
@@ -382,17 +354,26 @@ async function activity(view, s, signal) {
   const lab = add(form, "label", "Search");
   const inp = add(lab, "input");
   inp.type = "search";
+  inp.setAttribute("aria-label", "Search transcript");
   inp.maxLength = 200;
   inp.value = q;
   inp.placeholder = "Text or tool name";
   add(form, "button", "Search").type = "submit";
   form.onsubmit = (e) => {
     e.preventDefault();
-    location.hash = href(s.agent, "activity", { q: inp.value.trim(), stream: select.value });
+    location.hash = href(s.agent, "activity", { q: inp.value.trim(), stream: select.value, since });
   };
   select.onchange = () => form.requestSubmit();
   const box = panel(view, "Recorded exchanges");
-  if (!data.entries?.length) empty(box, "No matching exchanges.");
+  if (!data.entries?.length) {
+    empty(
+      box,
+      at
+        ? "No indexed exchange at this time yet. Recent activity can take a moment to appear."
+        : "No matching exchanges.",
+    );
+    if (at) button(box, "Check again", () => refresh());
+  } else if (at) meta(box, "Several exchanges share this timestamp. Select one to inspect it.");
   for (const r of data.entries || []) {
     const row = add(box, "article", "", "row");
     const line = add(row, "div", "", "rowline");
@@ -400,15 +381,19 @@ async function activity(view, s, signal) {
     add(line, "span", r.stream || "core", "tag");
     if (r.model) add(line, "span", r.model, "meta");
     add(line, "time", stamp(r.epoch));
-    if (r.output) add(row, "p", r.output, "summary");
+    if (r.output) replyPreview(row, r.output, s.agent, { ...s.q, key: r.key });
     reasoningSummary(row, r.reasoning_summary);
-    if (r.tools?.length) meta(row, r.tools.join(" · "));
+    if (r.tools?.length) {
+      const calls = add(row, "div", "", "tool-links");
+      for (const name of [...new Set(r.tools)])
+        link(calls, name, href(s.agent, "activity", { ...s.q, key: r.key }));
+    }
     if (r.error) add(row, "p", typeof r.error === "string" ? r.error : r.error.message);
   }
   const nav = add(box, "div", "", "tools");
-  if (before) localLink(nav, s, "Newest matching", { q, stream });
+  if (before) localLink(nav, s, "Newest matching", { q, stream, at, since });
   if (data.has_earlier && data.entries?.length)
-    localLink(nav, s, "Older exchanges", { q, stream, before: data.entries.at(-1).seq });
+    localLink(nav, s, "Older exchanges", { q, stream, at, since, before: data.entries.at(-1).seq });
 }
 async function inspect(view, s, signal) {
   const { key, field, page, call, compare } = s.q;
@@ -423,6 +408,19 @@ async function inspect(view, s, signal) {
   const req = (path, q = {}) => get(endpoint(s.agent, path, { key, ...q }), signal);
   const [entry, preview] = await Promise.all([req("entry"), req("preview")]);
   const p = panel(view, "Exchange " + entry.seq);
+  const adjacent = add(p, "div", "", "tools exchange-nav");
+  for (const [label, name] of [
+    ["Earlier exchange", "earlier"],
+    ["Later exchange", "later"],
+  ]) {
+    if (entry[name]) link(adjacent, label, href(s.agent, "activity", { key: entry[name] }), "btn");
+  }
+  if (entry.life && entry.turn != null)
+    link(
+      adjacent,
+      "Life " + entry.life_ordinal + " · Turn " + entry.turn,
+      href(s.agent, "history", { life: entry.life }),
+    );
   meta(
     p,
     [stamp(entry.epoch), entry.stream, entry.model, entry.outcome].filter(Boolean).join(" · "),
@@ -439,7 +437,8 @@ async function inspect(view, s, signal) {
   if (field) {
     const f = await req("field", { field, page });
     const b = panel(view, "Field · " + field);
-    add(b, "pre", f.text || "(empty)");
+    if (field === "output") add(b, "p", f.text || "(empty)", "reply-text");
+    else add(b, "pre", f.text || "(empty)");
     const nav = add(b, "div", "", "tools");
     if (f.page > 1) localLink(nav, s, "Previous page", { ...s.q, page: f.page - 1 });
     meta(nav, "Page " + f.page + " of " + f.pages);
@@ -469,7 +468,11 @@ async function inspect(view, s, signal) {
   }
   reasoningSummary(p, entry.reasoning_summary);
   if (preview.prompt?.text) note(p, "Prompt", preview.prompt.text);
-  if (preview.reply?.text) summary(p, "Reply", preview.reply.text);
+  if (preview.reply?.text && field !== "output") {
+    summary(p, "Reply", preview.reply.text);
+    if (preview.reply.lines_shown < preview.reply.lines_total || preview.reply.text.endsWith("…"))
+      localLink(p, s, "Read full reply", { ...without, key, field: "output" }, "agent-link");
+  }
   if (preview.reasoning?.text) note(p, "Recorded reasoning", preview.reasoning.text);
   if (entry.error) add(p, "p", entry.error);
   for (const action of entry.actions || []) {
@@ -755,18 +758,25 @@ async function mediaView(view, s, signal) {
   }
   if (!data.entries.length) empty(box, "No matching tool calls in this window.");
   if (data.has_earlier) localLink(box, s, "Older exchanges", { before: data.entries.at(-1).seq });
-  link(box, "View shared cameras and outputs", "#fleet");
+  link(box, "View shared cameras", "#cameras");
+  link(box, "View shared outputs", "#press");
 }
+// Stage has two public request slots. Load one frame at a time so the other
+// remains available for normal stage activity during a gallery refresh.
+let frameQueue = Promise.resolve();
 function updatePhoto(row, feed) {
   const caption = row.querySelector(".frame-time") || add(row, "p", "", "meta frame-time");
+  const change = row.querySelector(".change-time") || add(row, "span", "", "change-time");
+  change.textContent = feed.lively ? "Last change · " + stamp(feed.lively) : "No change recorded";
   caption.textContent = feed.captured_epoch
     ? "Frame · " + stamp(feed.captured_epoch)
     : "No frame captured.";
-  if (!feed.url || !/^\/api\/(?:agent\/\d+\/media\?|cameras\/\d+\/\d+\.jpg$)/.test(feed.url))
+  if (!feed.url || !/^\/api\/(?:agent\/\d+\/media\?|cameras\/\d+\/\d+\.jpg$)/.test(feed.url)) {
+    row.querySelector("img")?.remove();
     return;
+  }
   const im = row.querySelector("img") || add(row, "img", "", "media-item");
   if (im.dataset.capture === String(feed.captured_epoch) && !im.hidden) return;
-  im.loading = "lazy";
   im.alt = feed.title || "Latest frame from feed " + feed.feed;
   im.onerror = () => {
     im.hidden = true;
@@ -774,23 +784,103 @@ function updatePhoto(row, feed) {
   };
   im.hidden = false;
   im.dataset.capture = String(feed.captured_epoch);
-  im.src = feed.url;
+  im.dataset.pending = feed.url;
 }
-async function pollCameraTiles(grid, signal) {
-  if (signal.aborted || !grid.isConnected) return;
-  try {
-    if (!document.hidden) {
-      const data = await get("/api/cameras", signal);
-      const feeds = new Map(data.feeds.map((f) => [f.feed, f]));
-      for (const row of grid.querySelectorAll("[data-camera]")) {
-        const f = feeds.get(row.dataset.camera);
-        if (f) updatePhoto(row, f);
+
+function loadFrames(view) {
+  for (const im of view.querySelectorAll(".camera-grid img[data-pending]")) {
+    const { capture, pending } = im.dataset;
+    delete im.dataset.pending;
+    frameQueue = frameQueue.then(async () => {
+      if (!im.isConnected || im.dataset.capture !== capture) return;
+      im.src = pending;
+      try {
+        await im.decode();
+      } catch {
+        /* onerror supplies the failure state. */
       }
-    }
-  } catch {
-    /* Retain the last timestamped frames while the collector is unreachable. */
+    });
   }
-  if (!signal.aborted) setTimeout(() => pollCameraTiles(grid, signal), 60000);
+}
+
+function cameraRows(grid, feeds) {
+  const existing = new Map([...grid.children].map((row) => [row.dataset.camera, row]));
+  for (const f of feeds) {
+    let row = existing.get(String(f.feed));
+    if (!row) {
+      row = add(grid, "article", "", "article");
+      row.dataset.camera = f.feed;
+      add(row, "h3", f.title || "Feed " + f.feed);
+      if (f.credit && f.source?.startsWith("https://")) link(row, f.credit, f.source);
+      if (f.license_url?.startsWith("https://")) link(row, "Usage terms", f.license_url);
+    }
+    updatePhoto(row, f);
+    existing.delete(String(f.feed));
+  }
+  for (const old of existing.values()) old.remove();
+}
+
+function cameraPanel(view, data, full = false) {
+  const box = panel(view, full ? "All camera feeds" : "Recently lively cameras");
+  const feeds = data?.feeds || [];
+  const lively = feeds
+    .filter((f) => f.url && f.captured_epoch && f.lively)
+    .sort((a, b) => b.lively - a.lively || b.captured_epoch - a.captured_epoch);
+  const visible = full ? feeds : lively.slice(0, 3);
+  if (!full)
+    link(
+      box,
+      feeds.length ? "View all " + feeds.length + " cameras →" : "Open cameras →",
+      "#cameras",
+      "panel-link",
+    );
+  if (!data) {
+    empty(box, "Camera status unavailable.");
+    return;
+  }
+  if (data.preview) meta(box, "Independent live preview during a paused experiment.");
+  if (!visible.length) {
+    empty(box, full ? "No sensor frames were captured." : "No scene changes recorded yet.");
+  } else {
+    const grid = add(box, "div", "", "camera-grid");
+    if (!full) grid.classList.add("featured");
+    cameraRows(grid, visible);
+    meta(box, "Changes are flagged by the liveliness sensor. Frames retain publisher overlays.");
+  }
+}
+
+async function cameraView(view, source, signal) {
+  const [data, roots] = await Promise.all([
+    get("/api/cameras", signal),
+    source ? get(endpoint(source.agent, "roots"), signal).catch(() => null) : null,
+  ]);
+  cameraPanel(view, data, true);
+  const nav = add(view, "div", "", "tools");
+  for (const root of ["sense", "video"])
+    if (roots?.roots?.includes(root))
+      link(nav, "Browse " + root + " files", href(source.agent, "files", { root }), "btn");
+  if (data.preview || fleet.mode === "live") {
+    const grid = view.querySelector(".camera-grid");
+    if (!grid) return;
+    const poll = async () => {
+      if (signal.aborted || !grid.isConnected) return;
+      try {
+        if (!document.hidden) {
+          const current = await get("/api/cameras", signal);
+          if (!signal.aborted) {
+            cameraRows(grid, current.feeds);
+            loadFrames(grid);
+            el("notice").textContent = "";
+          }
+        }
+      } catch {
+        if (!signal.aborted)
+          el("notice").textContent = "Camera update unavailable. Showing the last frames.";
+      }
+      if (!signal.aborted) setTimeout(poll, 60000);
+    };
+    setTimeout(poll, 60000);
+  }
 }
 async function pressEditions(agent, signal) {
   const folder = { root: "diode", path: "press" };
@@ -799,76 +889,59 @@ async function pressEditions(agent, signal) {
     .filter((e) => !e.is_dir && /\.(txt|md|png|jpe?g|gif|webp)$/i.test(e.name))
     .sort((a, b) => b.mtime - a.mtime)
     .slice(0, 6);
-  return Promise.all(latest.map(async (entry) => {
-    const path = "press/" + entry.name;
-    const item = { ...entry, path, href: href(agent, "files", { ...folder, file: path }) };
-    if (!/\.(txt|md)$/i.test(entry.name)) return { ...item, image: true };
-    try {
-      const file = await get(endpoint(agent, "file", { root: "diode", path }), signal);
-      if (!file.binary) {
-        const text = file.content || "";
-        item.preview = text.slice(0, 800) + (text.length > 800 || file.truncated ? "…" : "");
+  return Promise.all(
+    latest.map(async (entry) => {
+      const path = "press/" + entry.name;
+      const item = { ...entry, path, href: href(agent, "files", { ...folder, file: path }) };
+      if (!/\.(txt|md)$/i.test(entry.name)) return { ...item, image: true };
+      try {
+        const file = await get(endpoint(agent, "file", { root: "diode", path }), signal);
+        if (!file.binary) {
+          const text = file.content || "";
+          item.preview = text.slice(0, 800) + (text.length > 800 || file.truncated ? "…" : "");
+        }
+      } catch {
+        // A publication can disappear between the directory listing and the read.
       }
-    } catch {
-      // A publication can disappear between the directory listing and the read.
-    }
-    return item;
-  }));
+      return item;
+    }),
+  );
 }
-function sharedPress(view, agent, editions) {
+function sharedPress(view, agent, editions, full = false) {
   const box = panel(view, "Shared press");
   const folder = href(agent, "files", { root: "diode", path: "press" });
-  link(box, "Browse all publications", folder, "btn");
-  if (!editions.length) {
-    empty(box, "No text or images have been placed in /press yet.");
+  box.classList.add("press");
+  if (!editions?.length) box.classList.add("quiet");
+  link(box, full ? "Browse files →" : "All publications →", full ? folder : "#press", "panel-link");
+  if (!editions?.length) {
+    empty(box, editions ? "No text or images published yet." : "Publications unavailable.");
     return;
   }
   const grid = add(box, "div", "", "press-grid");
-  for (const item of editions) {
+  for (const item of editions.slice(0, full ? 6 : 3)) {
     const sheet = add(grid, "article");
     link(add(sheet, "h3"), item.name, item.href);
     meta(sheet, stamp(item.mtime) + " · " + bytes(item.size));
-    if (item.image) mediaElement(sheet, agent, "diode", item.path);
+    if (item.image) mediaElement(link(sheet, "", item.href), agent, "diode", item.path);
     else add(sheet, "p", item.preview ?? "Preview unavailable.");
   }
 }
 async function sharedMedia(view, s, signal, stage) {
-  const [sensors, blog, roots, press] = await Promise.allSettled([
-    get("/api/cameras", signal),
+  const full = s.page === "press";
+  const [sensors, blog] = await Promise.allSettled([
+    full ? null : get("/api/cameras", signal),
     get(endpoint(s.agent, "blog", { page: s.q.blogPage }), signal),
-    get(endpoint(s.agent, "roots"), signal),
-    pressEditions(s.agent, signal),
   ]);
   if (signal.aborted) return;
-  if (press.status === "fulfilled") sharedPress(view, s.agent, press.value);
-  const cameras = panel(view, "Shared cameras");
-  if (sensors.status !== "fulfilled") empty(cameras, "Sensor records are unavailable.");
-  else {
-    meta(
-      cameras,
-      sensors.value.preview
-        ? "These cameras continue to update while the experiment is paused. All agents share the same feeds."
-        : "All agents share these camera feeds.",
-    );
-    const grid = add(cameras, "div", "", "camera-grid");
-    for (const f of sensors.value.feeds || []) {
-      const row = add(grid, "article", "", "article");
-      add(row, "h3", f.title || "Feed " + f.feed);
-      if (f.credit && f.source?.startsWith("https://")) link(row, f.credit, f.source);
-      if (f.license_url?.startsWith("https://")) link(row, "Usage terms", f.license_url);
-      row.dataset.camera = f.feed;
-      updatePhoto(row, f);
-    }
-    if (sensors.value.preview || fleet.mode === "live")
-      setTimeout(() => pollCameraTiles(grid, signal), 60000);
-    if (!sensors.value.feeds?.length) empty(cameras, "No sensor frames were captured.");
-    else meta(cameras, "Frames are resized for display. Publisher overlays are retained.");
-  }
-  if (roots.status === "fulfilled") {
-    const nav = add(cameras, "div", "", "tools");
-    for (const r of ["sense", "video"])
-      if (roots.value.roots.includes(r))
-        link(nav, "Browse " + r + " files", href(s.agent, "files", { root: r }), "btn");
+  if (!full) cameraPanel(view, sensors.value);
+  if (!full) {
+    const compact = add(view, "div", "", "shared-links");
+    link(compact, "Shared diode, audio and blog →", "#press");
+    if (stage?.diode?.outputs?.length)
+      meta(compact, "Latest diode output · " + stamp(stage.diode.outputs[0].epoch));
+    if (blog.value?.posts?.length)
+      link(compact, "Latest post · " + blog.value.posts[0].title, "#press?blogPage=1");
+    return;
   }
   const d = stage?.diode || {};
   const p = panel(view, "Shared diode");
@@ -929,9 +1002,9 @@ async function sharedMedia(view, s, signal, stage) {
         );
     }
     const paging = add(b, "div", "", "tools");
-    if (result.page > 1) link(paging, "Previous posts", "#fleet?blogPage=" + (result.page - 1));
+    if (result.page > 1) link(paging, "Previous posts", "#press?blogPage=" + (result.page - 1));
     if (result.page < result.pages)
-      link(paging, "More posts", "#fleet?blogPage=" + (result.page + 1));
+      link(paging, "More posts", "#press?blogPage=" + (result.page + 1));
   }
 }
 async function telemetry(view, s, signal, stage) {
@@ -943,6 +1016,7 @@ async function telemetry(view, s, signal, stage) {
     ["Tokens", number(pulse.tokens_window), "10-minute window"],
     ["In flight", number(pulse.in_flight?.length), "At capture"],
   ]);
+  meta(p, "Tokens per 30 seconds · agent scale");
   spark(p, pulse.buckets);
   const b = table(p, ["Stream", "Requests / h", "Tokens / h", "Errors / h", "In flight"]);
   for (const lane of stage.lanes || []) {
@@ -955,6 +1029,24 @@ async function telemetry(view, s, signal, stage) {
     ]);
     link(c[0], lane.name, href(s.agent, "activity", { stream: lane.name }));
   }
+  const usage = (await req("recent").catch(() => null))?.cache;
+  if (signal.aborted) return;
+  const cache = panel(view, "Prompt cache");
+  if (usage?.measured) {
+    metrics(cache, [
+      ["Cached share", cacheRate(usage), "Indexed core requests"],
+      ["Input tokens", number(usage.prompt)],
+      ["Cached tokens", number(usage.cached)],
+      ["Uncached tokens", number(usage.prompt - usage.cached)],
+    ]);
+    meta(
+      cache,
+      number(usage.measured) +
+        " core requests with usage · " +
+        number(usage.missing) +
+        " missing or invalid · Cached share uses total cached input divided by total measured input.",
+    );
+  } else empty(cache, "No indexed core requests with cache usage.");
   const code = panel(view, "Source changes");
   if (stage.code?.available)
     meta(
@@ -1063,97 +1155,216 @@ function reading(view) {
   return (
     document.hidden ||
     view.contains(document.activeElement) ||
-    (document.activeElement !== el("review-link") &&
-      !!document.activeElement?.closest("aside, #sections, header")) ||
+    el("updates").contains(document.activeElement) ||
     !!view.querySelector("details[open]") ||
     window.getSelection()?.isCollapsed === false ||
     window.scrollY > 100
   );
 }
+
+function canFollow(state) {
+  return state.page === "fleet" || (state.page === "agent" && state.section === "overview");
+}
+
+function status(text) {
+  if (el("status").textContent !== text) el("status").textContent = text;
+}
+
+function showReading() {
+  if (!fleet || fleet.mode !== "live" || !canFollow(localState()) || el("notice").textContent)
+    return;
+  const held = reading(el("view"));
+  status(held ? "Reading" : "Live");
+  const updates = el("updates");
+  if (held && !updates.children.length)
+    button(updates, "Refresh", () => {
+      window.scrollTo(0, 0);
+      refresh();
+    });
+  else if (!held && updates.children.length) updates.replaceChildren();
+}
+
+function watchEdition(issue, signal) {
+  const newest = issue.editions?.at(-1);
+  const poll = async () => {
+    if (signal.aborted) return;
+    try {
+      if (!document.hidden) {
+        const current = await get("/api/review", signal);
+        if (signal.aborted) return;
+        el("notice").textContent = "";
+        if (current.report && !issue.report) {
+          refresh();
+          return;
+        }
+        if (current.report?.cutoff > issue.report?.cutoff && current.selected !== newest) {
+          const updates = el("updates");
+          const target = issueLink(current.selected);
+          if (updates.firstChild?.hash !== target) {
+            updates.replaceChildren();
+            link(updates, "New edition →", target);
+            const label = el("issue-state");
+            if (label) label.textContent = "Archive edition";
+            const schedule = el("issue-schedule");
+            if (schedule) schedule.textContent = "A newer edition is available above.";
+          }
+        }
+      }
+    } catch {
+      if (!signal.aborted)
+        el("notice").textContent =
+          "Could not check for a new edition. The displayed issue is saved.";
+    }
+    if (!signal.aborted) timer = setTimeout(poll, 60000);
+  };
+  timer = setTimeout(poll, 60000);
+}
+
+async function agentView(content, s, data, signal) {
+  const a = data.agents.find((r) => r.agent === s.agent);
+  if (!a) throw new Error("This agent is outside the captured run.");
+  switch (s.section) {
+    case "overview":
+      overview(content, a);
+      break;
+    case "activity":
+      await activity(content, s, signal);
+      break;
+    case "history":
+      await historyView(content, s, signal);
+      break;
+    case "files":
+      await files(content, s, signal);
+      break;
+    case "media":
+      await mediaView(content, s, signal);
+      break;
+    case "telemetry":
+      await telemetry(content, s, signal, a.stage || {});
+      break;
+  }
+  return a;
+}
+
 async function refresh(background = false) {
   clearTimeout(timer);
   controller?.abort();
   const own = new AbortController();
+  const { signal } = own;
   controller = own;
   const s = localState(),
     view = el("view");
-  el("notice").textContent = "";
   view.setAttribute("aria-busy", "true");
   if (!background) {
+    document.body.dataset.page = s.page;
+    document.body.dataset.section = s.page === "agent" ? s.section : "";
+    el("notice").textContent = "";
+    el("updates").replaceChildren();
+    el("editions").hidden = true;
+    status("Loading");
     view.replaceChildren();
     add(view, "p", "Reading records…", "load");
   }
   try {
-    if (!fleet || fleet.mode === "live") fleet = await get("/api/fleet", own.signal);
-    if (own.signal.aborted || (background && reading(view))) return;
-    el("status").textContent =
-      fleet.mode === "paused" ? "Paused" : fleet.mode === "live" ? "Live" : "Snapshot";
-    names(s);
+    const next = fleet?.mode === "paused" ? fleet : await get("/api/fleet", signal);
+    if (signal.aborted || (background && reading(view))) return;
+    const previous = fleet;
+    fleet = next;
     const content = document.createDocumentFragment();
-    if (s.page === "fleet") {
-      fleetView(content);
-      const source = fleet.agents.find((a) => a.stage?.stats);
-      if (source)
-        await sharedMedia(content, { agent: source.agent, q: s.q }, own.signal, source.stage);
-    } else if (s.page === "review") await reviewView(content, own.signal);
-    else {
-      const a = fleet.agents.find((r) => r.agent === s.agent);
-      if (!a) throw new Error("This agent is outside the captured run.");
-      intro(
-        "Agent " + a.agent,
-        sectionLabels[s.section],
-        [modelLabel(a), capture()].filter(Boolean).join(" · "),
-      );
-      switch (s.section) {
-        case "overview":
-          overview(content, a);
-          break;
-        case "activity":
-          await activity(content, s, own.signal);
-          break;
-        case "history":
-          await historyView(content, s, own.signal);
-          break;
-        case "files":
-          await files(content, s, own.signal);
-          break;
-        case "media":
-          await mediaView(content, s, own.signal);
-          break;
-        case "telemetry":
-          await telemetry(content, s, own.signal, a.stage || {});
-          break;
-      }
+    const source = fleet.agents.find((a) => a.stage?.stats) || fleet.agents[0];
+    let selected = null,
+      issue = null;
+    if (s.page === "fleet") await fleetView(content, s, signal);
+    if (s.page === "review")
+      issue = await get("/api/review" + params({ edition: s.q.edition }), signal);
+    if (s.page === "agent") selected = await agentView(content, s, next, signal);
+    if (s.page === "cameras") await cameraView(content, source, signal);
+    if (s.page === "press" && source) {
+      const items = await pressEditions(source.agent, signal).catch(() => null);
+      sharedPress(content, source.agent, items, true);
+      await sharedMedia(content, { ...s, agent: source.agent }, signal, source.stage);
     }
-    if (!own.signal.aborted && !(background && reading(view))) view.replaceChildren(content);
+    if (signal.aborted) return;
+    if (background && reading(view)) {
+      fleet = previous;
+      return;
+    }
+    el("notice").textContent = "";
+    names(s);
+    if (s.page === "review") {
+      if (issue.selected && !s.q.edition) history.replaceState(null, "", issueLink(issue.selected));
+      reviewView(content, issue);
+    } else if (selected)
+      intro(
+        identity(selected),
+        sectionLabels[s.section],
+        [modelLabel(selected), capture()].filter(Boolean).join(" · "),
+      );
+    else
+      intro(
+        "Experiment",
+        { fleet: "Fleet overview", cameras: "Cameras", press: "Shared press" }[s.page],
+        capture(),
+      );
+    view.replaceChildren(content);
+    loadFrames(view);
+    if (s.page === "fleet") rememberVisit();
+    if (fleet.mode === "live") {
+      if (issue) {
+        status(issue.report ? "Saved edition" : "Waiting");
+        watchEdition(issue, signal);
+      } else if (canFollow(s)) showReading();
+      else {
+        status(s.page === "cameras" ? "Camera feed" : "Reading");
+        button(el("updates"), "Refresh", () => refresh());
+      }
+    } else status(fleet.mode === "paused" ? "Paused" : "Snapshot");
   } catch (err) {
-    if (own.signal.aborted) return;
-    if (!background) view.replaceChildren();
-    el("notice").textContent = err.message || "Unable to read experiment records.";
-    if (!background) button(view, "Try again", () => refresh());
+    if (signal.aborted) return;
+    status("Unavailable");
+    el("notice").textContent =
+      err instanceof TypeError
+        ? "Unable to reach the observer. Check the connection and try again."
+        : err.message || "Unable to read experiment records.";
+    if (!background) {
+      intro("Experiment", "Records unavailable", "");
+      view.replaceChildren();
+      const actions = add(view, "div", "", "tools");
+      button(actions, "Try again", () => refresh());
+      if (s.page === "review" && s.q.edition) link(actions, "Latest edition", "#review");
+      link(actions, "Fleet overview", "#fleet");
+    }
   } finally {
-    if (!own.signal.aborted) {
+    if (!signal.aborted) {
       view.setAttribute("aria-busy", "false");
-      if (
-        fleet?.mode === "live" &&
-        (s.page === "fleet" ||
-          s.page === "review" ||
-          (s.page === "agent" && s.section === "overview"))
-      ) {
+      if (fleet?.mode === "live" && canFollow(s)) {
         const poll = () => {
+          if (signal.aborted) return;
           if (reading(view)) {
-            timer = setTimeout(poll, 10000);
+            timer = setTimeout(poll, 5000);
             return;
           }
           refresh(true);
         };
-        timer = setTimeout(poll, s.page === "review" ? 60000 : 20000);
+        timer = setTimeout(poll, 20000);
       }
     }
   }
 }
+for (const event of [
+  "scroll",
+  "focusin",
+  "focusout",
+  "selectionchange",
+  "visibilitychange",
+  "toggle",
+])
+  document.addEventListener(event, () => requestAnimationFrame(showReading), {
+    passive: true,
+    capture: true,
+  });
 window.addEventListener("hashchange", () => {
-  refresh();
   window.scrollTo(0, 0);
+  refresh();
 });
 refresh();

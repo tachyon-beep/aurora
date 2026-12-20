@@ -4,18 +4,19 @@ import argparse
 import json
 import os
 import re
-import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-try:
-    from scripts import overview
-except ModuleNotFoundError:  # Invoked as python scripts/capture_observer.py.
-    import overview
+if __package__ in (None, ""):  # Invoked as python scripts/capture_observer.py.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from review import editions
+from scripts import overview
 
 
 def docker(*args):
@@ -111,6 +112,7 @@ def capture(destination):
         return {
             "agent": n,
             "model": overview.configured_model(n),
+            "effort": overview.configured_effort(n),
             "stage": observation["data"],
             "blog_enabled": publish.lower() not in {"0", "no", "off", "false"},
         }
@@ -123,7 +125,7 @@ def capture(destination):
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     cache = state / "aurora-observer" / "live" / project / "review.json"
     if cache.is_file():
-        shutil.copyfile(cache, temp / "review.json")
+        editions.copy_to(cache, temp / "review.json")
     write_json(
         temp / "fleet.json",
         {"mode": "paused", "captured_at": started, "project": project, "agents": rows},

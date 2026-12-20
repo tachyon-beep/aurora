@@ -4,8 +4,11 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light" />
-    <link rel="icon" href="data:," />
+    <link rel="icon" href="/mark.svg" />
     <link rel="stylesheet" href="/ui.css" />
+    <link rel="stylesheet" href="/paper.css" />
+    <script defer src="/paper.js"></script>
+    <script defer src="/fleet.js"></script>
     <script defer src="/ui.js"></script>
     <title>Aurora · Experiment console</title>
   </head>
@@ -16,6 +19,8 @@
         ><span class="brandmark" aria-hidden="true">A</span>Aurora</a
       >
       <span class="mast-title">Experiment console</span>
+      <div id="editions" hidden></div>
+      <div id="updates" role="status"></div>
       <span id="status" role="status">Connecting</span>
     </header>
     <div class="layout">
@@ -24,13 +29,17 @@
           <h2 class="rail-heading">Experiment</h2>
           <nav aria-label="Experiment">
             <a id="fleet-link" href="#fleet">Fleet overview</a
-            ><a id="review-link" href="#review">Astra review</a>
+            ><a id="review-link" href="#review">The Astra Review</a
+            ><a id="press-link" href="#press">Shared press</a
+            ><a id="cameras-link" href="#cameras">Cameras</a>
           </nav>
           <label class="mobile-picker" for="scope"
             >Browse
             <select id="scope">
               <option value="fleet">Fleet overview</option>
-              <option value="review">Astra review</option>
+              <option value="review">The Astra Review</option>
+              <option value="press">Shared press</option>
+              <option value="cameras">Cameras</option>
             </select>
           </label>
           <div class="agent-nav">
@@ -46,6 +55,10 @@
           <p id="subtitle"></p>
         </div>
         <nav id="sections" aria-label="Agent sections" hidden></nav>
+        <label class="mobile-picker" id="section-picker" hidden
+          >Section
+          <select id="section-scope"></select>
+        </label>
         <div id="notice" role="status"></div>
         <div id="view" aria-busy="true"></div>
       </main>

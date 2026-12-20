@@ -222,6 +222,7 @@ def _posts(agent, params):
 class LiveRecords:
     def __init__(self, state_dir, agent_count):
         self.count = agent_count
+        self.run_id = state_dir.name
         self.history = Records(state_dir, state_dir, agent_count, source_factory=_source)
         self._lock = threading.Lock()
         self._poller = None
@@ -262,7 +263,12 @@ class LiveRecords:
                 return self._last_fleet
             with ThreadPoolExecutor(max_workers=min(self.count, 10)) as pool:
                 rows = list(pool.map(load, range(1, self.count + 1)))
-            self._last_fleet = {"mode": "live", "captured_at": time.time(), "agents": rows}
+            self._last_fleet = {
+                "mode": "live",
+                "run_id": self.run_id,
+                "captured_at": time.time(),
+                "agents": rows,
+            }
             self._fleet_time = time.monotonic()
             return self._last_fleet
 

@@ -26,6 +26,7 @@ def gallery(records, fleet, preview):
                     "feed": feed,
                     "captured_epoch": frame.get("captured_epoch"),
                     "state": statuses.get(feed, {}).get("state"),
+                    "lively": statuses.get(feed, {}).get("lively"),
                     "url": f"/api/cameras/{feed}/{name}" if name else None,
                 }
             )
