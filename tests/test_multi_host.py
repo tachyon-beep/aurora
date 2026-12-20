@@ -92,8 +92,9 @@ def test_an_empty_host_count_is_one(tmp_path: Path) -> None:
     assert build_compose.host_count(_write_env(tmp_path, "AURORA_HOSTS=\n")) == 1
 
 
-def test_the_host_count_is_read_from_the_environment_file(tmp_path: Path) -> None:
-    assert build_compose.host_count(_write_env(tmp_path, "AURORA_HOSTS=3\n")) == 3
+@pytest.mark.parametrize("count", [3, 20])
+def test_the_host_count_is_read_from_the_environment_file(tmp_path: Path, count: int) -> None:
+    assert build_compose.host_count(_write_env(tmp_path, f"AURORA_HOSTS={count}\n")) == count
 
 
 def test_a_commented_host_count_is_not_an_assignment(tmp_path: Path) -> None:

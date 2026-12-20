@@ -399,13 +399,13 @@ def test_config_only_hands_compose_only_the_verifier_environment(harness):
     for name in DISABLED_INPUTS:
         assert f"{name}=" in lines, name
 
-    assert env["HOST2_VIEWER_HOST_PORT"] == "8193"
-    assert env["HOST2_STAGE_STREAM_PORT"] == "8194"
-    assert env["HOST2_STAGE_CONSOLE_PORT"] == "8195"
+    assert env["HOST2_VIEWER_HOST_PORT"] == "8293"
+    assert env["HOST2_STAGE_STREAM_PORT"] == "8294"
+    assert env["HOST2_STAGE_CONSOLE_PORT"] == "8295"
     assert not list(tree.glob(".verify-*")), "the scratch root outlived the run"
 
 
-@pytest.mark.parametrize("hosts", [1, 3])
+@pytest.mark.parametrize("hosts", [1, 3, 20])
 def test_the_host_count_sets_the_override_and_each_further_hosts_ports(harness, hosts):
     tree, run, calls = harness
 
@@ -417,7 +417,7 @@ def test_the_host_count_sets_the_override_and_each_further_hosts_ports(harness, 
     override = env["COMPOSE_FILE"].split(":", 1)[1]
     assert call["files"][override] == build_compose.build_text(hosts)
     for n in range(2, hosts + 1):
-        base = 8193 + 3 * (n - 2)
+        base = 8293 + 3 * (n - 2)
         assert env[f"HOST{n}_VIEWER_HOST_PORT"] == str(base)
         assert env[f"HOST{n}_STAGE_STREAM_PORT"] == str(base + 1)
         assert env[f"HOST{n}_STAGE_CONSOLE_PORT"] == str(base + 2)
@@ -454,7 +454,7 @@ def test_a_hand_set_marker_does_not_skip_the_sanitizing(harness):
     "extra, args",
     [
         ({"VERIFY_HOSTS": "0"}, ("--config-only",)),
-        ({"VERIFY_HOSTS": "11"}, ("--config-only",)),
+        ({"VERIFY_HOSTS": "21"}, ("--config-only",)),
         ({"VERIFY_HOSTS": "02"}, ("--config-only",)),
         ({"VERIFY_HOSTS": "two"}, ("--config-only",)),
         ({}, ("--config",)),

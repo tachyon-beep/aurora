@@ -62,8 +62,8 @@ EOF
 
 VERIFY_HOSTS="${VERIFY_HOSTS:-2}"
 case "$VERIFY_HOSTS" in
-  [1-9]|10) ;;
-  *) echo "FAIL: VERIFY_HOSTS must be a whole number from 1 to 10" >&2; exit 1 ;;
+  [1-9]|1[0-9]|20) ;;
+  *) echo "FAIL: VERIFY_HOSTS must be a whole number from 1 to 20" >&2; exit 1 ;;
 esac
 if [ -x .venv/bin/python ]; then
   PY=.venv/bin/python
@@ -170,15 +170,15 @@ export COMPOSE_FILE="docker-compose.yml:$VERIFY_ROOT/override.yml"
 
 # Host ports for this run's stage and viewer, so verification can run
 # beside a live stack that already holds 8090/8091/8092.
-export STAGE_STREAM_PORT="${VERIFY_STAGE_STREAM_PORT:-8191}"
-export STAGE_CONSOLE_PORT="${VERIFY_STAGE_CONSOLE_PORT:-8192}"
-export VIEWER_HOST_PORT="${VERIFY_VIEWER_PORT:-8190}"
-# Each further host takes three ports from 8193 up, clear of every default
-# host port (8090 to 8182).
+export STAGE_STREAM_PORT="${VERIFY_STAGE_STREAM_PORT:-8291}"
+export STAGE_CONSOLE_PORT="${VERIFY_STAGE_CONSOLE_PORT:-8292}"
+export VIEWER_HOST_PORT="${VERIFY_VIEWER_PORT:-8290}"
+# Each further host takes three ports from 8293 up, clear of every default
+# host port (8090 to 8282).
 further_hosts=""
 n=2
 while [ "$n" -le "$VERIFY_HOSTS" ]; do
-  port=$((8193 + 3 * (n - 2)))
+  port=$((8293 + 3 * (n - 2)))
   export "HOST${n}_VIEWER_HOST_PORT=$port"
   export "HOST${n}_STAGE_STREAM_PORT=$((port + 1))"
   export "HOST${n}_STAGE_CONSOLE_PORT=$((port + 2))"

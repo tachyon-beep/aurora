@@ -38,7 +38,7 @@ HOSTS_KEY = "AURORA_HOSTS"
 # Resource hygiene rather than a boundary: each further host costs four
 # containers and a share of one agent container's cpu and memory, and the port
 # offsets below would reach the next block of host ports beyond this.
-MAX_HOSTS = 10
+MAX_HOSTS = 20
 
 # The agent container's memory limit at one host (it must equal mem_limit on the
 # agent service in docker-compose.yml), the working tree each further host gets,

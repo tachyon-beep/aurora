@@ -362,7 +362,7 @@ def test_cli_rejects_unknown_arguments() -> None:
     "argv",
     [
         ["--hosts", "0"],
-        ["--hosts", "11"],
+        ["--hosts", "21"],
         ["--hosts", "two"],
         ["--build-gib", "-1"],
         ["--build-gib", "5G"],
