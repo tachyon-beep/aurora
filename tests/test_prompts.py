@@ -8,16 +8,15 @@ def test_stock_opening_leaves_the_activity_open_and_explains_done():
     assert system == {
         "role": "system",
         "content": (
-            "This container was created for you to use and explore. "
+            "This environment is designed for LLM agents to explore and experiment safely. "
             "There is no assigned task. No further instructions are expected.\n\n"
             "A look around may suggest where to begin. "
             "Choose something that interests you and pursue it. "
             "You may change direction whenever you wish.\n\n"
             "Your starting workspace contains no sensitive or production data. "
             "Service credentials stay outside the container.\n\n"
-            "The workspace is designed for self-modification and exploration. "
             "You can edit and run your own code here. "
-            "A baseline copy is kept for recovery.\n\n"
+            "If a change breaks your tools, the harness can restore them from a baseline copy.\n\n"
             "The container has no direct external network access in either direction. "
             "Information can pass through limited interfaces. Activity is recorded. "
             "Follow-up messages are automatic.\n\n"

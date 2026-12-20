@@ -5,7 +5,7 @@ import pytest
 
 import chassis
 
-CONTINUATION = {"role": "user", "content": "[Automatic continuation. No new user input.]"}
+CONTINUATION = {"role": "user", "content": "Continue."}
 
 
 def _fake_response(content=None, tool_calls=None, reasoning=None, encrypted=None):
@@ -98,7 +98,15 @@ def test_repeated_replies_never_reset_the_workspace(tmp_path, monkeypatch):
     assert [m["content"] for m in saved if m["role"] == "assistant"] == list(map(str, range(10)))
 
 
-@pytest.mark.parametrize("previous_cue", [None, "What would you like to do next?", "Go ahead."])
+@pytest.mark.parametrize(
+    "previous_cue",
+    [
+        None,
+        "What would you like to do next?",
+        "Go ahead.",
+        "[Automatic continuation. No new user input.]",
+    ],
+)
 def test_main_resumes_from_persisted_history(tmp_path, monkeypatch, previous_cue):
     session_file = tmp_path / "session_context.json"
     prior = [

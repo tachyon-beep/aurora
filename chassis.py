@@ -23,7 +23,7 @@ WORK_DIR = os.path.dirname(os.path.abspath(__file__))
 EXIT_TERMINATED = 43
 EXIT_ENVIRONMENT = 44
 EXIT_REPLY = 45
-RESUME_MESSAGE = "[Automatic continuation. No new user input.]"
+RESUME_MESSAGE = "Continue."
 
 
 def reasoning_effort():

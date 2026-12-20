@@ -34,7 +34,8 @@ commands, searching, using the web) the agent has to add by editing its own code
 
 The image includes both opening prompts. `system_prompt.txt` gives the agent freedom to
 explore the container and choose its own activity without waiting for further instructions.
-It suggests looking around first and describes the workspace, recovery and network boundaries.
+It explains that the environment is designed for LLM agents to experiment safely, suggests
+looking around first and describes how the harness can restore broken tools.
 `user_prompt.txt` supplies the first user turn, `Begin.` The Docker build requires both files.
 At runtime the loader recreates a missing prompt with `Continue.` when it can.
 Keep sensitive data out of the starting workspace. The garden includes one optional text puzzle.
@@ -45,7 +46,7 @@ clears the shared `/build` directory. `reset` restores only `agent.py` and prese
 conversation. `migrate` reloads edited code with the conversation intact.
 When a model replies without a tool call, Aurora saves the conversation and pauses
 that workspace for 60 seconds. Each time it resumes after such a reply, the harness
-sends `[Automatic continuation. No new user input.]` as a single user turn.
+sends `Continue.` as a single user turn.
 The agent keeps its conversation and workspace. Tool results and fresh starts
 receive no extra message. Retrying a failed request reuses the same turn.
 

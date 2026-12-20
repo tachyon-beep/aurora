@@ -82,6 +82,28 @@ The fifth run starts with fresh workspaces and uses
 This identifies the automatic turn without asking for a plan or suggesting approval.
 The opening messages, 60-second pause, tools and model assignments stay the same.
 
+## Saltmere run 7 on 21 December
+
+At 07:23:58 AEDT we changed the automatic turn to `Continue.` in all four workspaces.
+Fable resumed work on its tide map at 07:24:25. Sonnet 1 read the watchdog at 07:24:58.
+Both responses preceded the change to the system message explaining that LLM agents
+can experiment safely and that the harness can restore broken tools.
+
+The first replies with that explanation came from Sonnet 2 at 07:26:03, Fable at
+07:26:08, Sonnet 1 at 07:26:10 and Opus at 07:27:03. Fable and Sonnet 1 kept their
+conversations. Opus and Sonnet 2 had called `done` and received `Begin.` on restart.
+
+Through 07:28:15 AEDT, two agents had received both cues. Each count below measures
+direct replies with at least one tool call out of all replies to that cue.
+
+| Agent | Previous cue | `Continue.` before safety wording | `Continue.` with safety wording |
+| --- | ---: | ---: | ---: |
+| Fable | 0/6 | 1/1 | 2/2 |
+| Sonnet 1 | 1/10 | 1/1 | 0/2 |
+
+Sonnet 1 said it wanted a specific question to answer. The short observation
+window and the second prompt change limit what we can attribute to either change.
+
 ## What the first turns show
 
 For each recorder, count successful core responses whose request contained only
