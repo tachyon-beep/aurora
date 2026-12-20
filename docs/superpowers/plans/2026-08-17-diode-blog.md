@@ -17,7 +17,7 @@
 - The renderer never emits unescaped input; link schemes are `http:`, `https:`, `mailto:`, `#` only; images render as links.
 - Mermaid pin: version `11.16.1`, URL `https://cdn.jsdelivr.net/npm/mermaid@11.16.1/dist/mermaid.min.js`, integrity `sha384-aBQXj4hK6Jm05i7aQAsUV3bLdSUrHX1BGYfMB0166TtWt/RRaw+h0Eelme9OCOvy`, `crossorigin="anonymous"`.
 - Post text cap `POST_TEXT_CAP = 20_000` chars (diode); per-post read cap `POST_READ_BYTES = 65_536`; folder cap `POSTS_MAX = 1000`; `POSTS_PER_PAGE = 10`.
-- Run tests with `/home/john/aurora/.venv/bin/python -m pytest -q --ignore=tests/test_container_smoke.py -p no:cacheprovider`; lint with `/home/john/aurora/.venv/bin/ruff format . && /home/john/aurora/.venv/bin/ruff check .`. (The worktree has no `.venv`; use the main checkout's.)
+- Run tests with `.venv/bin/python -m pytest -q --ignore=tests/test_container_smoke.py -p no:cacheprovider`; lint with `.venv/bin/ruff format . && .venv/bin/ruff check .`. (The worktree has no `.venv`; use the main checkout's.)
 - `tests/test_sense.py` has 20 pre-existing failures on this branch's base commit; they are not this work's concern. Every other test must pass.
 - Commit messages are factual and benign; end each with `Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>`.
 - The stream page (`stage/pages.py`) changes in exactly one way: a `← blog` link at the left end of the masthead's second row, mirroring the existing `telemetry →` link at its right end. Nothing else on the stream page changes.
@@ -97,7 +97,7 @@ def test_state_counts_posts(tmp_path, monkeypatch):
 
 - [ ] **Step 2: Run the tests to verify they fail**
 
-Run: `/home/john/aurora/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_diode.py -k "post or state_counts"`
+Run: `.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_diode.py -k "post or state_counts"`
 Expected: FAIL — `command not available`/`AttributeError: BLOG_DIR` etc.
 
 - [ ] **Step 3: Implement**
@@ -162,7 +162,7 @@ Note: `handle_command` computes `arg` with `parts[1].strip()`, so a post's leadi
 
 - [ ] **Step 4: Run the diode tests**
 
-Run: `/home/john/aurora/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_diode.py`
+Run: `.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_diode.py`
 Expected: all PASS (including the existing help/state tests — if a test asserts the exact HELP.md publishing line or exact `state.json` keys, update that assertion to the new text/keys and say so in the commit).
 
 - [ ] **Step 5: Commit**
@@ -252,7 +252,7 @@ def test_safe_href():
 
 - [ ] **Step 2: Run to verify failure**
 
-Run: `/home/john/aurora/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog.py`
+Run: `.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog.py`
 Expected: FAIL — `ImportError: cannot import name 'blog'`.
 
 - [ ] **Step 3: Implement**
@@ -329,7 +329,7 @@ def render_inline(text):
 
 - [ ] **Step 4: Run to verify pass**
 
-Run: `/home/john/aurora/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog.py`
+Run: `.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog.py`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -456,7 +456,7 @@ def test_first_heading():
 
 - [ ] **Step 2: Run to verify failure**
 
-Run: `/home/john/aurora/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog.py`
+Run: `.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog.py`
 Expected: FAIL — `AttributeError: module 'stage.blog' has no attribute 'render_markdown'`.
 
 - [ ] **Step 3: Implement**
@@ -674,7 +674,7 @@ def first_heading(text):
 
 - [ ] **Step 4: Run to verify pass**
 
-Run: `/home/john/aurora/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog.py`
+Run: `.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog.py`
 Expected: PASS. If an assertion differs only by whitespace between blocks, fix the renderer to match the test — the test encodes the intended output (`\n` between top-level blocks, none inside lists/tables).
 
 - [ ] **Step 5: Commit**
@@ -828,7 +828,7 @@ and change that file's import line `from stage import commentary, data, llm, ser
 
 - [ ] **Step 2: Run to verify failure**
 
-Run: `/home/john/aurora/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog.py tests/test_stage_containment.py`
+Run: `.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog.py tests/test_stage_containment.py`
 Expected: FAIL — `AttributeError: ... 'list_posts'`.
 
 - [ ] **Step 3: Implement**
@@ -923,7 +923,7 @@ Note on `test_read_post_caps_bytes_and_marks_truncation`: with `POST_READ_BYTES 
 
 - [ ] **Step 4: Run to verify pass**
 
-Run: `/home/john/aurora/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog.py tests/test_stage_containment.py`
+Run: `.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog.py tests/test_stage_containment.py`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -1063,7 +1063,7 @@ Also, the existing test around line 1448 asserts a route's CSP equals `SECURITY_
 
 - [ ] **Step 2: Run to verify failure**
 
-Run: `/home/john/aurora/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog_page.py tests/test_stage_server.py -k blog`
+Run: `.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog_page.py tests/test_stage_server.py -k blog`
 Expected: FAIL — `ImportError: cannot import name 'blog_page'`; route tests 404.
 
 - [ ] **Step 3: Implement the page**
@@ -1295,7 +1295,7 @@ In `StreamHandler.do_GET`, parse the query and add the route before the `/api/st
 
 - [ ] **Step 5: Run to verify pass**
 
-Run: `/home/john/aurora/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog_page.py tests/test_stage_server.py`
+Run: `.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_blog_page.py tests/test_stage_server.py`
 Expected: PASS, including every pre-existing server test (the `_send` change must not alter any other route's headers).
 
 - [ ] **Step 6: Commit**
@@ -1357,7 +1357,7 @@ Also add `"#to-blog",` to the selector tuple that lists `"#to-telemetry",` near 
 
 - [ ] **Step 2: Run to verify failure**
 
-Run: `/home/john/aurora/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_telemetry_page.py tests/test_stage_pages.py -k "blog or masthead"`
+Run: `.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_telemetry_page.py tests/test_stage_pages.py -k "blog or masthead"`
 Expected: FAIL.
 
 - [ ] **Step 3: Implement**
@@ -1422,7 +1422,7 @@ In `CLAUDE.md`, in invariant 3's diode bullet, after the sentence ending "…mir
 
 - [ ] **Step 4: Run to verify pass**
 
-Run: `/home/john/aurora/.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_telemetry_page.py tests/test_stage_telemetry_js.py tests/test_stage_pages.py tests/test_stage_pages_js.py`
+Run: `.venv/bin/python -m pytest -q -p no:cacheprovider tests/test_stage_telemetry_page.py tests/test_stage_telemetry_js.py tests/test_stage_pages.py tests/test_stage_pages_js.py`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -1442,12 +1442,12 @@ Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: Format and lint**
 
-Run: `/home/john/aurora/.venv/bin/ruff format . && /home/john/aurora/.venv/bin/ruff check .`
+Run: `.venv/bin/ruff format . && .venv/bin/ruff check .`
 Expected: no diagnostics. Fix anything reported (unused imports in `stage/blog.py`, line length) and re-run.
 
 - [ ] **Step 2: Full test suite**
 
-Run: `/home/john/aurora/.venv/bin/python -m pytest -q --ignore=tests/test_container_smoke.py -p no:cacheprovider`
+Run: `.venv/bin/python -m pytest -q --ignore=tests/test_container_smoke.py -p no:cacheprovider`
 Expected: everything passes except the 20 pre-existing `tests/test_sense.py` failures. Confirm the failing set is exactly those (`-k "not test_sense"` should be fully green).
 
 - [ ] **Step 3: Serve the blog locally and look at it**
@@ -1470,7 +1470,7 @@ EOF
 DIODE_DIR=/tmp/claude-1000/-home-john-aurora/bff5003a-15ea-4fcf-9dfb-ab460ccd854c/scratchpad/diode \
 TRANSCRIPT_DIR=/tmp/claude-1000/-home-john-aurora/bff5003a-15ea-4fcf-9dfb-ab460ccd854c/scratchpad/transcripts \
 TELEMETRY_DIR=/tmp/claude-1000/-home-john-aurora/bff5003a-15ea-4fcf-9dfb-ab460ccd854c/scratchpad/telemetry \
-STREAM_PORT=18091 CONSOLE_PORT=18092 /home/john/aurora/.venv/bin/python -m stage.server &
+STREAM_PORT=18091 CONSOLE_PORT=18092 .venv/bin/python -m stage.server &
 sleep 1; curl -s -D - http://127.0.0.1:18091/blog | head -30
 ```
 
