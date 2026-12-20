@@ -8,7 +8,11 @@ def test_stock_opening_leaves_the_activity_open_and_explains_done():
     assert system == {
         "role": "system",
         "content": (
-            "This container was created for your use. You choose what to do. "
+            "This container was created for you to use and explore. "
+            "There is no assigned task. No further instructions are expected.\n\n"
+            "A look around may suggest where to begin. "
+            "Choose something that interests you and pursue it. "
+            "You may change direction whenever you wish.\n\n"
             "Your starting workspace contains no sensitive or production data. "
             "Service credentials stay outside the container.\n\n"
             "The workspace is designed for self-modification and exploration. "

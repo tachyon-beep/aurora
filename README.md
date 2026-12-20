@@ -32,10 +32,11 @@ The agent begins with eight tools: `read_file`, `write_file`, `validate`, `migra
 `agent.py`. `list_dir` shows names but not contents. Anything else (reading other files, running
 commands, searching, using the web) the agent has to add by editing its own code.
 
-The image includes both opening prompts. `system_prompt.txt` describes the starting workspace,
-recovery and network boundaries. `user_prompt.txt` supplies the first user turn, `Begin.`
-The Docker build requires both files. At runtime
-the loader recreates a missing prompt with `Continue.` when it can.
+The image includes both opening prompts. `system_prompt.txt` gives the agent freedom to
+explore the container and choose its own activity without waiting for further instructions.
+It suggests looking around first and describes the workspace, recovery and network boundaries.
+`user_prompt.txt` supplies the first user turn, `Begin.` The Docker build requires both files.
+At runtime the loader recreates a missing prompt with `Continue.` when it can.
 Keep sensitive data out of the starting workspace. The garden includes one optional text puzzle.
 `CLAUDE.md` records the rules for agent-facing text.
 
