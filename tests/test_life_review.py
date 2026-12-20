@@ -3,6 +3,9 @@ import gzip
 import io
 import json
 import os
+import shlex
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -11,6 +14,39 @@ from review import model, report
 from review.evidence import host_window
 
 BASE = datetime.datetime(2026, 11, 1, tzinfo=datetime.UTC).timestamp()
+
+
+@pytest.mark.parametrize(
+    "project, running, eligible",
+    [
+        ("retired", "agent recorder", False),
+        ("live", "", False),
+        ("live", "recorder", False),
+        ("live", "agent", False),
+        ("live", "agent recorder", True),
+        ("live", "agent recorder_3", True),
+    ],
+)
+def test_scheduled_review_requires_matching_live_project(tmp_path, project, running, eligible):
+    unit = Path(__file__).resolve().parents[1] / "review/deploy/aurora-fleet-review.service"
+    (tmp_path / ".env").write_text("COMPOSE_PROJECT_NAME=live\n")
+    docker = tmp_path / "docker"
+    docker.write_text(
+        '#!/bin/sh\n[ "$*" = "compose -p $PROJECT ps --status running --services" ] || exit 1\n'
+        "printf '%s\\n' $RUNNING\n"
+    )
+    docker.chmod(0o700)
+    conditions = []
+    for line in unit.read_text().splitlines():
+        if line.startswith("ExecCondition="):
+            command = line.removeprefix("ExecCondition=").replace("/usr/bin/docker", "./docker")
+            args = [
+                arg.replace("${AURORA_REVIEW_PROJECT}", project) for arg in shlex.split(command)
+            ]
+            env = {"PROJECT": project, "RUNNING": running}
+            conditions.append(subprocess.run(args, cwd=tmp_path, env=env, check=False).returncode)
+    assert all(code in (0, 1) for code in conditions)
+    assert all(code == 0 for code in conditions) is eligible
 
 
 def exchange(seconds, *, text="", tools=(), stream="core"):
@@ -147,7 +183,8 @@ def test_one_medium_astra_responses_call_contains_all_agent_windows(monkeypatch)
     assert req.full_url == "https://api.openai.com/v1/responses"
     assert req.get_method() == "POST" and req.get_header("Authorization") == "Bearer fixture-key"
     body = json.loads(req.data)
-    assert body["model"] == "gpt-6.2-astra" and body["reasoning"] == {"effort": "medium"}
+    assert body["model"] == "gpt-6.3-astra" and body["reasoning"] == {"effort": "medium"}
+    assert "preceding_tool_results" in body["instructions"]
     assert body["store"] is False and "tools" not in body
     assert body["text"]["format"]["strict"] is True
     assert json.loads(body["input"]) == windows
@@ -194,6 +231,7 @@ def test_snapshot_report_uses_manifest_cutoff_and_keeps_unavailable_agents(tmp_p
         {"number": 1, "status": "current", "turns": 2, "sampled": 2}
     ]
     assert data["cutoff"] == BASE + 2
+    assert (data["model"], data["effort"]) == ("gpt-6.3-astra", "medium")
 
 
 def test_no_paid_request_when_no_evidence_is_available(tmp_path, monkeypatch):

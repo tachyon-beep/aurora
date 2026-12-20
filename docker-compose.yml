@@ -102,6 +102,7 @@ services:
       OPENROUTER_API_KEY: "sk-dummy"
       LLM_MODEL: ${LLM_MODEL:-}
       HOST1_LLM_MODEL: ${HOST1_LLM_MODEL:-}
+      AURORA_COLLECTION: ${AURORA_COLLECTION:-}
       CONTEXT_WINDOW_TOKENS: ${CONTEXT_WINDOW_TOKENS:-120000}
       CONTEXT_WINDOW_EVICTION_TOKENS: ${CONTEXT_WINDOW_EVICTION_TOKENS:-}
       REASONING_EFFORT: ${REASONING_EFFORT:-}
@@ -209,7 +210,9 @@ services:
       context: .
       dockerfile: Dockerfile.diode
     image: aurora-diode
+    init: true
     environment:
+      SENSE_FEEDS: '${SENSE_FEEDS:-[]}'
       DIODE_DIR: /diode
       # Speech credential. Lives only here: the agent has no network interface,
       # so it can cause spend through the shared /diode volume's closed command
@@ -236,14 +239,29 @@ services:
         target: /diode
         bind:
           create_host_path: false
-    networks: [egress]
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/diode_camera
+        target: /diode_camera
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/diode_video
+        target: /diode_video
+        bind:
+          create_host_path: false
+    networks: [diode_egress]
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /diode_video/media.sock && test -S /diode_camera/media.sock"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
     read_only: true
     tmpfs:
       - /tmp
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    pids_limit: 128
-    mem_limit: 512m
+    pids_limit: 384
+    mem_limit: 1536m
     restart: unless-stopped
     logging:
       driver: json-file
@@ -256,8 +274,6 @@ services:
       context: .
       dockerfile: Dockerfile.sense
     image: aurora-sense
-    # docker-init as PID 1: python installs no SIGTERM handler, and without
-    # an init a stop would wait out the kill grace period mid-capture.
     init: true
     environment:
       SENSE_DIR: /sense
@@ -271,10 +287,9 @@ services:
       # Public video feeds, a JSON list read from .env (see .env.example);
       # unset captures nothing. No credential of any kind is present in this
       # service's environment. The list is read once at start: after editing
-      # it, `docker compose up -d sense` recreates this service alone.
+      # it, recreate both diode and sense.
       SENSE_FEEDS: '${SENSE_FEEDS:-[]}'
-      # yt-dlp cache lands on the tmpfs rather than the read-only rootfs.
-      XDG_CACHE_HOME: /tmp
+      DIODE_CAMERA_SOCKET: /diode_camera/media.sock
     volumes:
       # Host directory created by scripts/create_sense_volume.sh so it is
       # owned by uid 65532 (senseuser); a missing bind source would be
@@ -284,10 +299,16 @@ services:
         target: /sense
         bind:
           create_host_path: false
-    # Egress for public feed capture, on a network of its own: sense shares
-    # a network with no other service, and the viewer stays alone on the
-    # default network.
-    networks: [sense_egress]
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/diode_camera
+        target: /diode_camera
+        read_only: true
+        bind:
+          create_host_path: false
+    network_mode: none
+    depends_on:
+      diode:
+        condition: service_healthy
     read_only: true
     tmpfs:
       - /tmp
@@ -328,9 +349,16 @@ services:
         target: /video
         bind:
           create_host_path: false
-    # Egress on a network of its own. No credential of any kind is present in
-    # this service's environment.
-    networks: [video_egress]
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/diode_video
+        target: /diode_video
+        read_only: true
+        bind:
+          create_host_path: false
+    network_mode: none
+    depends_on:
+      diode:
+        condition: service_healthy
     read_only: true
     tmpfs:
       - /tmp
@@ -531,5 +559,4 @@ networks:
   egress: {}
   stream: {}
   console: {}
-  sense_egress: {}
-  video_egress: {}
+  diode_egress: {}

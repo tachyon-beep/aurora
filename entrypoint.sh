@@ -1,7 +1,13 @@
 #!/bin/sh
 set -eu
 seed_workspace() {
-    cp -r /opt/agent/. "$1/"
+    cp -r /opt/agent/. "$1/" || return 1
+    if [ "${AURORA_COLLECTION:-}" = saltmere ]; then
+        cp "/usr/local/share/aurora/saltmere/${1##*/}.md" "$1/saltmere.md" &&
+            git -C "$1" add -- saltmere.md &&
+            git -C "$1" commit -qm "Add Saltmere folio" &&
+            git -C "$1" tag -f baseline >/dev/null
+    fi
 }
 set_primary_model() {
     slot_model=$(printenv "HOST${1}_LLM_MODEL" || true)
@@ -17,6 +23,14 @@ done
 if [ -d /build ]; then
     chmod -R u+rwX /build 2>/dev/null || true
     find /build -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+fi
+if [ "${AURORA_COLLECTION:-}" = saltmere ] && [ "${AURORA_HOSTS:-1}" != 4 ]; then
+    echo "Saltmere requires four workspaces" >&2
+    exit 1
+fi
+mkdir -p /diode/press
+if [ ! -e /diode/press/ABOUT ]; then
+    cp /usr/local/share/aurora/press.md /diode/press/ABOUT
 fi
 seed_workspace /work
 [ -e /llm/console/console.json ] || cp /usr/local/share/aurora/llm_console_seed.json /llm/console/console.json || echo "warning: could not seed the llm console" >&2

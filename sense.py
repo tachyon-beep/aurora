@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -31,6 +32,8 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from PIL import Image
+
+import media_link
 
 SENSE_DIR = os.environ.get("SENSE_DIR", "/sense")
 
@@ -368,6 +371,19 @@ def grab_still(url, path):
         return False
 
 
+def capture_source(feed, tmp):
+    """Resolve one operator-defined source inside the diode."""
+    if "lta_camera" in feed:
+        url = singapore_image(feed["lta_camera"])
+        captured = bool(url) and grab_still(url, tmp)
+    elif "image_url" in feed:
+        captured = grab_still(feed["image_url"], tmp)
+    else:
+        manifest = resolve_manifest(feed["id"])
+        captured = manifest is not None and grab_frame(manifest, tmp, feed.get("vf"))
+    return captured
+
+
 def grab_feed(
     feed: dict,
     root,
@@ -382,14 +398,17 @@ def grab_feed(
     # Clear any temporary a hard kill left behind, even when this attempt
     # fails before writing one.
     tmp.unlink(missing_ok=True)
-    if "lta_camera" in feed:
-        url = singapore_image(feed["lta_camera"])
-        captured = bool(url) and grab_still(url, tmp)
-    elif "image_url" in feed:
-        captured = grab_still(feed["image_url"], tmp)
-    else:
-        manifest = resolve_manifest(feed["id"])
-        captured = manifest is not None and grab_frame(manifest, tmp, feed.get("vf"))
+    try:
+        if os.getenv("DIODE_CAMERA_SOCKET"):
+            data = media_link.request(os.environ["DIODE_CAMERA_SOCKET"], feed["dir"])
+            (stamp,) = struct.unpack("!d", data[:8])
+            tmp.write_bytes(data[8:])
+            os.utime(tmp, (stamp, stamp))
+            captured = True
+        else:
+            captured = capture_source(feed, tmp)
+    except (OSError, ValueError, struct.error):
+        captured = False
     if not captured:
         tmp.unlink(missing_ok=True)
         return None

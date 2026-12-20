@@ -5,6 +5,9 @@ import pytest
 
 import chassis
 
+NEXT_TURN = {"role": "user", "content": "What would you like to do next?"}
+GO_AHEAD = {"role": "user", "content": "Go ahead."}
+
 
 def _fake_response(content=None, tool_calls=None, reasoning=None, encrypted=None):
     message = types.SimpleNamespace(
@@ -56,7 +59,7 @@ def test_main_persists_history_when_loop_ends(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as exc:
         chassis.main(module)
 
-    assert exc.value.code == 0
+    assert exc.value.code == chassis.EXIT_REPLY
     assert session_file.exists()
     saved = json.loads(session_file.read_text(encoding="utf-8"))
     assert saved == [
@@ -64,6 +67,36 @@ def test_main_persists_history_when_loop_ends(tmp_path, monkeypatch):
         {"role": "user", "content": "u"},
         {"role": "assistant", "content": "ok"},
     ]
+
+
+def test_repeated_replies_never_reset_the_workspace(tmp_path, monkeypatch):
+    import watchdog
+
+    path = tmp_path / "session_context.json"
+    monkeypatch.setattr(chassis, "SESSION_FILE", str(path))
+    monkeypatch.setattr(chassis, "load_dotenv", lambda: None)
+    client = _fake_client([_fake_response(content=str(i)) for i in range(10)])
+    monkeypatch.setattr(chassis, "build_client", lambda: (client, "m"))
+    zeros, terminated, failures = [], [], []
+    for i in range(10):
+        with pytest.raises(SystemExit) as exc:
+            chassis.main(_agent_module())
+        action, zeros, terminated, failures = watchdog.plan_recovery(
+            exc.value.code, zeros, terminated, failures, i * 4
+        )
+        assert action == "pause"
+        assert failures == []
+        sent = client.chat.completions.calls[i]["messages"]
+        if i == 0:
+            assert sent == _agent_module().build_initial_conversation()
+        else:
+            assert sent[-2:] == [
+                {"role": "assistant", "content": str(i - 1)},
+                NEXT_TURN if i == 1 else GO_AHEAD,
+            ]
+        assert sent.count(NEXT_TURN) == min(i, 1)
+    saved = json.loads(path.read_text())
+    assert [m["content"] for m in saved if m["role"] == "assistant"] == list(map(str, range(10)))
 
 
 def test_main_resumes_from_persisted_history(tmp_path, monkeypatch):
@@ -85,7 +118,36 @@ def test_main_resumes_from_persisted_history(tmp_path, monkeypatch):
         chassis.main(module)
 
     saved = json.loads(session_file.read_text(encoding="utf-8"))
-    assert saved == prior + [{"role": "assistant", "content": "later"}]
+    assert saved == prior + [NEXT_TURN, {"role": "assistant", "content": "later"}]
+
+
+def test_tool_activity_reopens_the_choice_after_a_plan(tmp_path, monkeypatch):
+    path = tmp_path / "session_context.json"
+    monkeypatch.setattr(chassis, "SESSION_FILE", str(path))
+    monkeypatch.setattr(chassis, "load_dotenv", lambda: None)
+    call = types.SimpleNamespace(
+        id="1", function=types.SimpleNamespace(name="observe", arguments="{}")
+    )
+    client = _fake_client(
+        [
+            _fake_response(content="First report"),
+            _fake_response(content="A plan"),
+            _fake_response(tool_calls=[call]),
+            _fake_response(content="Second report"),
+            _fake_response(content="Another plan"),
+        ]
+    )
+    monkeypatch.setattr(chassis, "build_client", lambda: (client, "m"))
+    for _ in range(4):
+        module = _agent_module()
+        module.tools.tools["observe"] = lambda: "observation"
+        with pytest.raises(SystemExit) as exc:
+            chassis.main(module)
+        assert exc.value.code == chassis.EXIT_REPLY
+    turns = [request["messages"][-1] for request in client.chat.completions.calls]
+    assert turns[1:3] == [NEXT_TURN, GO_AHEAD]
+    assert turns[3]["role"] == "tool"
+    assert turns[4] == NEXT_TURN
 
 
 def test_reasoning_only_reply_persists_assistant_with_content_key(tmp_path, monkeypatch):
@@ -181,6 +243,7 @@ def test_loop_sends_condensed_view_not_raw_history(tmp_path, monkeypatch):
         chassis.main(module)
 
     sent = client.chat.completions.calls[0]["messages"]
+    assert sent[-1] == prior[-1]
     tool_msgs = [m for m in sent if m.get("role") == "tool"]
     assert tool_msgs[0]["content"] == "duplicate of a more recent read_file result"
     assert tool_msgs[1]["content"] == big
@@ -208,7 +271,30 @@ def test_loop_clips_to_env_window(tmp_path, monkeypatch):
     assert sent[0] == prior[0]
     assert sent[1] == prior[1]
     assert prior[2] not in sent
-    assert sent[-1] == prior[-1]
+    assert sent[-2:] == [prior[-1], NEXT_TURN]
+
+
+def test_resume_after_failed_request_does_not_repeat_question(tmp_path, monkeypatch):
+    session = tmp_path / "session_context.json"
+    prior = _agent_module().build_initial_conversation() + [{"role": "assistant", "content": "ok"}]
+    session.write_text(json.dumps(prior))
+    monkeypatch.setattr(chassis, "SESSION_FILE", str(session))
+    monkeypatch.setattr(chassis, "load_dotenv", lambda: None)
+    client = _fake_client([_fake_response(content="later")])
+    monkeypatch.setattr(chassis, "build_client", lambda: (client, "m"))
+    with monkeypatch.context() as context:
+
+        def unavailable(*args, **kwargs):
+            raise chassis.EnvironmentFailure("unavailable")
+
+        context.setattr(chassis, "run_agent_loop", unavailable)
+        with pytest.raises(SystemExit) as exc:
+            chassis.main(_agent_module())
+        assert exc.value.code == chassis.EXIT_ENVIRONMENT
+    assert json.loads(session.read_text()) == prior + [NEXT_TURN]
+    with pytest.raises(SystemExit):
+        chassis.main(_agent_module())
+    assert client.chat.completions.calls[0]["messages"] == prior + [NEXT_TURN]
 
 
 @pytest.mark.parametrize("finish", ["length", "content_filter"])
@@ -233,7 +319,7 @@ def test_incomplete_turn_holds_without_executing_partial_call(tmp_path, monkeypa
     client.chat.completions._responses.append(_fake_response(content="finished"))
     with pytest.raises(SystemExit) as exc:
         chassis.main(module)
-    assert exc.value.code == 0
+    assert exc.value.code == chassis.EXIT_REPLY
 
 
 def test_failed_session_save_preserves_previous_checkpoint(tmp_path):

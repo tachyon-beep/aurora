@@ -1,3 +1,5 @@
+import json
+
 import chassis
 
 
@@ -82,6 +84,19 @@ def test_reasoning_effort_levels_match_the_recorder():
 
     assert chassis.REASONING_EFFORT_LEVELS == recorder_streams.REASONING_EFFORT_LEVELS
     assert "minimal" in chassis.REASONING_EFFORT_LEVELS
+
+
+def test_terra_xhigh_reaches_responses_api(monkeypatch):
+    import recorder_responses
+
+    monkeypatch.setenv("REASONING_EFFORT", "xhigh")
+    request = {
+        "model": "gpt-6.1-terra",
+        "tools": [{"type": "function", "function": {"name": "read"}}],
+        "messages": [{"role": "user", "content": "fixture"}],
+        "reasoning_effort": chassis.reasoning_effort(),
+    }
+    assert json.loads(recorder_responses.request_body(request))["reasoning"]["effort"] == "xhigh"
 
 
 def test_reasoning_effort_rejects_unlisted_values(monkeypatch):

@@ -105,7 +105,9 @@ done <"$WORK/list"
 [ -n "$BUILD_IMG" ] || fatal "the volume list names no build image"
 
 ROOT=$("$PYTHON" "$VOLUMES" root) || fatal "the volume root could not be resolved"
-volume_helper sense env AURORA_SENSE_DIR="$ROOT/sense" sh "$REPO_DIR/scripts/create_sense_volume.sh"
+for dir in sense diode_camera diode_video; do
+    volume_helper "$dir" env AURORA_SENSE_DIR="$ROOT/$dir" sh "$REPO_DIR/scripts/create_sense_volume.sh"
+done
 
 if vendor_ready; then
     echo "vendor assets ready: $REPO_DIR/volumes/vendor"

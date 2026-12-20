@@ -1,5 +1,5 @@
 [Unit]
-Description=Aurora LAN access for the three-agent experiment
+Description=Aurora LAN access for the four-agent experiment
 After=network-online.target aurora-observer.service
 Wants=aurora-observer.service
 

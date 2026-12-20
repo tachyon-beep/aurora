@@ -35,8 +35,10 @@ def test_video_dockerfile_runs_as_a_non_root_user():
     assert "USER videouser" in text
 
 
-def test_video_dockerfile_carries_the_toolchain():
-    text = read("Dockerfile.video")
+def test_diode_carries_the_capture_toolchain():
+    assert "ffmpeg" not in read("Dockerfile.video")
+    assert "ffmpeg" not in read("Dockerfile.sense")
+    text = read("Dockerfile.diode")
     assert "ffmpeg" in text
     assert "yt-dlp" in text
     assert "deno" in text
@@ -334,17 +336,16 @@ def test_the_video_service_holds_no_credential():
         assert not re.search(r"(KEY|TOKEN|SECRET|PASSWORD)", key.upper()), line
 
 
-def test_the_video_service_is_alone_on_its_network():
-    occupants = {name for name in SERVICE_NAMES if "video_egress" in service_block(name)}
-    assert occupants == {"video"}
-    assert "video_egress: {}" in read("docker-compose.yml")
-
-
-def test_the_video_service_shares_no_network_with_its_peers():
+def test_the_video_service_is_offline():
     block = service_block("video")
-    assert "networks: [video_egress]" in block
-    for other in ("egress", "stream", "sense_egress"):
-        assert f"networks: [{other}]" not in block
+    assert "network_mode: none" in block
+    assert "networks:" not in block
+    assert "video_egress" not in read("docker-compose.yml")
+
+
+def test_only_diode_joins_the_diode_network():
+    occupants = {name for name in SERVICE_NAMES if "diode_egress" in service_block(name)}
+    assert occupants == {"diode"}
 
 
 def test_the_video_service_is_hardened_like_its_peers():
@@ -449,25 +450,12 @@ def test_verify_script_video_stage_mount_check_inspects_the_running_container():
     assert 'echo "FAIL: stage_console mounts /video"; exit 1' in block
 
 
-def test_verify_script_video_network_check_is_checked_from_both_sides():
-    block = _verify_script_video_block()
-    # Readable liveness guards on both sides: `docker inspect ""` on an empty
-    # container id does abort the script under `set -eu` (a top-level
-    # assignment), but with no FAIL line -- these guards turn that abrupt
-    # exit into an explained one.
-    assert "video_cid=$(docker compose ps -q video)" in block
-    assert '[ -n "$video_cid" ] || { echo "FAIL: video container not running"; exit 1; }' in block
-    assert 'docker inspect "$video_cid"' in block
-    assert "*_default*)" in block
-    assert 'echo "FAIL: video is attached to the default network"; exit 1' in block
-    # One-sided (video not on the default network) is not the whole
-    # guarantee: moving the viewer onto video_egress instead of touching
-    # video's own networks must not evade the check.
-    assert "viewer_cid=$(docker compose ps -q viewer)" in block
-    assert '[ -n "$viewer_cid" ] || { echo "FAIL: viewer container not running"; exit 1; }' in block
-    assert 'docker inspect "$viewer_cid"' in block
-    assert "*video_egress*)" in block
-    assert 'echo "FAIL: viewer is attached to video_egress"; exit 1' in block
+def test_verify_script_checks_both_media_services_are_offline():
+    script = read("scripts/verify_container.sh")
+    assert "for pair in sense:camera video:video" in script
+    assert ".HostConfig.NetworkMode" in script
+    assert 'test -S "$socket_dir/media.sock"' in script
+    assert 'agent test ! -e "$socket_dir"' in script
 
 
 def test_verify_script_video_state_json_poll_has_an_explicit_failure_path():

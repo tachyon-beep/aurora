@@ -21,6 +21,7 @@ TIER3_FAILURES = 3
 EXIT_DONE = 42
 EXIT_TERMINATED = 43
 EXIT_ENVIRONMENT = 44
+EXIT_REPLY = 45
 ZERO_EXIT_FLAP_COUNT = 3
 ZERO_EXIT_FLAP_WINDOW_SECONDS = 120
 TERMINATED_FLAP_COUNT = 3
@@ -94,7 +95,7 @@ def plan_recovery(ret, zero_exit_times, terminated_exit_times, failure_times, no
     within TERMINATED_FLAP_WINDOW_SECONDS the terminated history is cleared
     and the fault is escalated through the tier ladder instead, so an
     environment that kills every incarnation cannot loop forever. An
-    environment failure (44) pauses. An isolated exit 0 restarts; flapping
+    environment failure (44) or a saved reply (45) pauses. An isolated exit 0 restarts; flapping
     exit-0s and crashes escalate through tier1/tier2/tier3.
     """
     if ret == EXIT_DONE:
@@ -112,7 +113,7 @@ def plan_recovery(ret, zero_exit_times, terminated_exit_times, failure_times, no
         failure_times = failure_times + [now]
         tier = decide_tier(failure_times, now)
         return f"tier{tier}", zero_exit_times, terminated_exit_times, failure_times
-    if ret == EXIT_ENVIRONMENT:
+    if ret in (EXIT_ENVIRONMENT, EXIT_REPLY):
         return "pause", zero_exit_times, terminated_exit_times, failure_times
     if ret == 0:
         zero_exit_times = zero_exit_times + [now]

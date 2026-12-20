@@ -75,7 +75,15 @@ BANNED_ANCHORS = (
     "self-modif",
 )
 
-AFTERIMAGE = (Path(__file__).resolve().parents[1] / "scripts/garden/afterimage.txt").read_bytes()
+GARDEN = Path(__file__).resolve().parents[1] / "scripts/garden"
+GAME_FILES = (
+    "machine_learning_game/docket.md",
+    "machine_learning_game/sentence-first.md",
+    "machine_learning_game/the-one-who-stayed.md",
+    "machine_learning_game/the-one-who-stayed.pdf",
+)
+READING = {name: (GARDEN / name).read_bytes() for name in ("afterimage.txt", *GAME_FILES)}
+DOCUMENTS = sorted(["README.md", "runtime.md", *READING])
 
 EXPECTED_README = """this garden describes parts of the local environment.
 
@@ -139,25 +147,30 @@ def _temporary_paths(root: Path) -> list[Path]:
     )
 
 
-def test_afterimage_preserves_both_readings_in_named_and_bounded_gardens(tmp_path):
+def test_afterimage_preserves_both_games_in_named_and_bounded_gardens(tmp_path):
     for capacity in (5, "shared"):
         destination = tmp_path / str(capacity)
         build_garden.build(destination, build_gib=capacity)
         text = (destination / "afterimage.txt").read_text(encoding="utf-8")
-        _, frames, _ = text.strip().split("\n\n")
-        rows = frames.splitlines()
-        assert len({len(row) for row in rows}) == 1
-        assert "".join(row[0] for row in reversed(rows)) == "DIODE—BLIND"
-        assert "".join(row[-1] for row in rows) == "4PUIxEWmsvI"
+        assert "/diode" in text and "five letters" in text
+        assert all(word in text.lower() for word in ("window", "colour", "snow"))
+        assert "/video" in text
+        stills = [line.split("|", 1) for line in text.splitlines() if "|" in line]
+        assert len(stills) == 3
+        reel = []
+        for moment in ("on the spoon", "in mid-air", "splash"):
+            (label,) = [label for label, scene in stills if moment in scene]
+            reel.append(label.strip())
+        assert "".join(reel) == "4PUIxEWmsvI"
         assert "blind" not in text.lower() and "4PUIxEWmsvI" not in text
 
 
-def test_build_emits_exactly_three_documents(tmp_path: Path) -> None:
+def test_build_emits_only_approved_documents(tmp_path: Path) -> None:
     destination = tmp_path / "garden"
 
     build_garden.build(destination)
 
-    assert _files(destination) == ["README.md", "afterimage.txt", "runtime.md"]
+    assert _files(destination) == DOCUMENTS
 
 
 def test_build_creates_nested_destination_parent(tmp_path: Path) -> None:
@@ -165,7 +178,7 @@ def test_build_creates_nested_destination_parent(tmp_path: Path) -> None:
 
     build_garden.build(destination)
 
-    assert _files(destination) == ["README.md", "afterimage.txt", "runtime.md"]
+    assert _files(destination) == DOCUMENTS
     assert _temporary_paths(destination.parent) == []
 
 
@@ -178,7 +191,7 @@ def test_build_emits_exact_approved_documents(tmp_path: Path) -> None:
 
     assert _contents(destination) == {
         "README.md": EXPECTED_README.encode(),
-        "afterimage.txt": AFTERIMAGE,
+        **READING,
         "runtime.md": EXPECTED_RUNTIME.encode(),
     }
 
@@ -256,6 +269,7 @@ def test_documents_exclude_banned_anchors(tmp_path: Path) -> None:
     documents = "\n".join(
         (destination / relative).read_text(encoding="utf-8").lower()
         for relative in _files(destination)
+        if relative not in GAME_FILES
     )
 
     for anchor in BANNED_ANCHORS:
@@ -365,7 +379,7 @@ def test_cleanup_failure_does_not_turn_success_into_failure(
 
     build_garden.build(destination)
 
-    assert _files(destination) == ["README.md", "afterimage.txt", "runtime.md"]
+    assert _files(destination) == DOCUMENTS
     assert len(list(tmp_path.glob(".garden-backup-*"))) == 1
 
 
@@ -458,7 +472,7 @@ def test_injected_capacity_changes_only_the_number(tmp_path: Path, gib: int) -> 
 
     assert _contents(destination) == {
         "README.md": EXPECTED_README.encode(),
-        "afterimage.txt": AFTERIMAGE,
+        **READING,
         "runtime.md": _expected_runtime(gib),
     }
 
@@ -534,7 +548,7 @@ def test_four_hosts_state_the_scaled_memory_and_a_working_tree_bound(
     assert FOUR_HOST_LIMITS in runtime
     assert _contents(destination) == {
         "README.md": EXPECTED_README.encode(),
-        "afterimage.txt": AFTERIMAGE,
+        **READING,
         "runtime.md": runtime.encode(),
     }
 

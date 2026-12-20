@@ -25,7 +25,12 @@ def test_empty_private_run_grants_only_the_service_user_access(tmp_path):
     run = tmp_path / "run"
     prepare_external_storage.create_run(run, 3, system_disk=Path("/proc"))
     assert run.stat().st_mode & 0o777 == 0o700
-    for path in [run / "sense", *(run / name / "data" for name in volume_images.names(3))]:
+    for path in [
+        run / "sense",
+        run / "diode_camera",
+        run / "diode_video",
+        *(run / name / "data" for name in volume_images.names(3)),
+    ]:
         assert not list(path.iterdir())
         acl = subprocess.check_output(["getfacl", "-cn", str(path)], text=True)
         assert "user:65532:rwx" in acl

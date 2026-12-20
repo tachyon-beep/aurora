@@ -485,13 +485,14 @@ def test_main_refuses_a_source_that_does_not_exist(tmp_path, monkeypatch):
     assert not (tmp_path / "seed.json").exists()
 
 
-def test_seed_sets_reasoning_effort_for_text_and_vision(tmp_path):
+@pytest.mark.parametrize("effort", ["high", "xhigh"])
+def test_seed_sets_reasoning_effort_for_text_and_vision(tmp_path, effort):
     source = _write_env(tmp_path, "gpt-6.2-sol,gpt-6.2-astra", "gpt-6.1-terra")
     with source.open("a") as f:
-        f.write("\nSTREAM_REASONING_EFFORT=high\n")
+        f.write(f"\nSTREAM_REASONING_EFFORT={effort}\n")
     seed = build_console_seed.build(dest=tmp_path / "seed.json", source=source)
     assert {name: (v["model"], v["reasoning_effort"]) for name, v in seed["streams"].items()} == {
-        "text_1": ("gpt-6.2-sol", "high"),
-        "text_2": ("gpt-6.2-astra", "high"),
-        "vision_1": ("gpt-6.1-terra", "high"),
+        "text_1": ("gpt-6.2-sol", effort),
+        "text_2": ("gpt-6.2-astra", effort),
+        "vision_1": ("gpt-6.1-terra", effort),
     }

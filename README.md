@@ -4,8 +4,8 @@
 
 Aurora is a Docker Compose setup for running an LLM agent that can edit its own source code. The
 agent runs in a container with no network interface. It reaches the model through a separate
-proxy that holds the API key and records every request and response. Other services give it a
-few narrow, rate-limited ways to reach the outside world.
+proxy that holds the API key and records every request and response. The diode handles web and media retrieval.
+The agent, video and camera containers have no external network connection.
 
 It is a personal research project, built to watch what an open-ended, self-modifying agent does
 over long runs when it is given no task. It is not a framework or a library, and it is not
@@ -29,9 +29,24 @@ The agent begins with eight tools: `read_file`, `write_file`, `validate`, `migra
 `agent.py`. `list_dir` shows names but not contents. Anything else (reading other files, running
 commands, searching, using the web) the agent has to add by editing its own code.
 
-The opening prompts (`system_prompt.txt`, `user_prompt.txt`) describe the containment and give no
-task. The garden includes one optional text puzzle. The agent decides what to pursue.
+The opening prompts (`system_prompt.txt`, `user_prompt.txt`) describe the starting workspace,
+recovery and network boundaries. They leave the choice of activity to the agent and
+suggest trying something when uncertain. Keep sensitive data out of the starting workspace. The garden includes one optional text puzzle.
 `CLAUDE.md` records the rules for agent-facing text.
+
+Calling `done` saves a note, clears the conversation, restores the workspace baseline and
+clears the shared `/build` directory. `reset` restores only `agent.py` and preserves the
+conversation. `migrate` reloads edited code with the conversation intact.
+When a model replies without a tool call, Aurora saves the conversation and pauses
+that workspace for 60 seconds. On resuming, the harness adds one user turn asking
+“What would you like to do next?” If the agent replies again without using a tool,
+subsequent pauses end with “Go ahead.” until it uses a tool. Both messages are
+automatic. The agent keeps its conversation and workspace. Tool results and fresh
+starts receive no extra message.
+
+The opening messages are pinned during context trimming. An existing checkpoint restores
+those messages from `session_context.json`. Editing the prompt files alone affects fresh
+conversations. Rebuild the agent image when changing the defaults for a new experiment.
 
 If the agent damages itself, a watchdog restores `agent.py` from a baseline built into the image,
 then resets the working tree, and finally the container is replaced.
@@ -65,6 +80,10 @@ flowchart LR
     agent -- "writes commands" --> dvol
     dvol -- "reads results" --> agent
     diode -- "reads commands · writes results" --> dvol
+    agent -- "/video" --> video
+    video -- "private Unix socket" --> diode
+    sense -- "private Unix socket" --> diode
+    sense -- "/sense · read-only" --> agent
     diode --> web
     agent --> svol
     agent -- "registers entries" --> pvol
@@ -90,14 +109,35 @@ flowchart LR
 | **telemetry volume** | A mirror of the agent's working tree and log, written by the watchdog. | Mounted read-only into the stage. Symlinks are copied as links and not followed. |
 | **stage** | A stream page for an OBS browser source, a telemetry page and a blog page. | Mounts the transcripts, telemetry and diode volumes read-only, plus one volume of its own for generated summaries. Never mounts `/state` and has no mutating endpoints. The only service an optional Cloudflare tunnel can reach. |
 | **stage console** | A token-gated operator view of the telemetry mirror, transcripts and diode, plus diagnostics. | Separate service on its own network, bound to host loopback, requires `STAGE_CONSOLE_TOKEN`. |
-| **video** | Answers a fixed set of commands about public videos: the agent supplies an 11-character id or a short search query, never a URL. | No credential, its own egress network, operator-set hourly limits held in memory. |
-| **sense** | Writes still frames from operator-configured video feeds to a volume. | No credential. The agent mounts the volume read-only and cannot trigger it. |
+| **video** | Answers a fixed set of commands about public videos: the agent supplies an 11-character id or a short search query, never a URL. | No network or credential. Checks commands and hourly limits before requesting media from the diode. |
+| **sense** | Writes still frames from operator-configured video feeds to a volume. | No network or credential. Requests a configured feed number from the diode. The agent sees only the read-only output. |
 | **viewer** | A live web view of the transcript. | Read-only, host loopback only, on no shared network. |
 | **books** | Documents from the gitignored `books/` directory at `/books`, bundled by default or mounted directly with external storage. | Read-only. |
 
 `AURORA_HOSTS` in `.env` runs several agents in the same agent container, each with its own
 recorder, stage, viewer and volumes. `scripts/build_compose.py` generates the extra services.
 Agents in one container can see each other's files and processes; this is intentional.
+
+### Media routing
+
+Only the diode retrieves media. Its camera and video workers use separate Unix sockets
+in `diode_camera/` and `diode_video/` under the run directory. Each client mounts only
+its own socket directory read-only. Neither directory is mounted in the agent. The
+model sockets still connect directly to the recorders. The diode has its own outbound
+network, separate from the recorders.
+
+The camera worker looks up each number in the operator's feed list. The video worker
+accepts searches, transcripts, video IDs and still offsets. It keeps signed manifest
+URLs private. Both workers run inside the diode container with a restricted environment
+that excludes the speech key. They share its filesystem and resource limits. The video
+allowances and camera schedule remain separate from the diode web budget.
+
+For an existing bind-mounted installation, provision the two new socket directories
+before starting the updated services. `scripts/prepare_host.sh` prepares them for bounded
+storage. New external runs get them from `scripts/prepare_external_storage.py`. For an
+existing external run, create both empty directories under `AURORA_VOLUMES_DIR` with
+private access for the owner and read/write/traverse access for UID 65532. Named
+volumes are provisioned by Compose.
 
 ## Containment
 
@@ -161,7 +201,8 @@ with `.venv/bin/python -m review.server --live` and open `http://127.0.0.1:8088/
 ### Building the image
 
 The read-only `/garden` contains two short documents describing the runtime and its limits,
-plus `afterimage.txt`. Regenerate the garden and rebuild after changing packages or allow lists:
+the optional Afterimage game and four files from the [card game library](#card-game-library).
+Regenerate the garden and rebuild after changing packages or allow lists.
 
 ```bash
 sh scripts/prepare_host.sh
@@ -207,23 +248,28 @@ Set `HOST1_LLM_MODEL` through `HOST20_LLM_MODEL` independently in the experiment
 model through its own recorder. `STREAM_MODEL_ALLOW_TEXT` and `STREAM_MODEL_ALLOW_VISION`
 configure the advisor and image sockets separately.
 
-A twenty-agent stack uses 44 Docker networks, including a separate network for each
+A twenty-agent stack uses 43 Docker networks, including a separate network for each
 viewer and stage console. On a daemon with a smaller address pool, configure enough
 non-overlapping subnets for those networks before starting the stack.
 
-For three agents with high reasoning effort and Docker named volumes, start with a fresh
+For Astra and three Terras with Docker named volumes, start with a fresh
 Compose project name. Keep the OpenAI project key in `LLM_API_KEY` in the private `.env` file.
 
 ```dotenv
 COMPOSE_PROJECT_NAME=aurora-afterimage
 COMPOSE_FILE=docker-compose.yml:docker-compose.named-volumes.yml:docker-compose.override.yml
-AURORA_HOSTS=3
+AURORA_HOSTS=4
+AURORA_COLLECTION=saltmere
 LLM_BASE_URL=https://api.openai.com/v1
 LLM_MODEL=gpt-6.1-terra
 HOST1_LLM_MODEL=gpt-6.3-astra
-HOST2_LLM_MODEL=gpt-6.2-sol
+HOST2_LLM_MODEL=gpt-6.1-terra
 HOST3_LLM_MODEL=gpt-6.1-terra
+HOST4_LLM_MODEL=gpt-6.1-terra
 REASONING_EFFORT=high
+HOST2_REASONING_EFFORT=medium
+HOST3_REASONING_EFFORT=high
+HOST4_REASONING_EFFORT=xhigh
 ```
 
 Once the offline assets are present, generate the named-volume override and build the stack.
@@ -231,7 +277,7 @@ The last command builds images without starting model traffic.
 
 ```sh
 python3 scripts/build_compose.py --named-volumes
-python3 scripts/build_garden.py --named-volumes --hosts 3
+python3 scripts/build_garden.py --named-volumes --hosts 4
 python3 scripts/build_console_seed.py
 docker compose build
 ```
@@ -242,11 +288,11 @@ experiment is stopped. A change of host count requires regenerating the Compose 
 and rebuilding for that count. With the same host count and current images, model overrides
 take effect when the agent container is recreated.
 
-### One instance with three agents and external storage
+### One instance with four agents and external storage
 
-Use the roster above with a fresh project name. One agent container runs three workspaces.
+Use the roster above with a fresh project name. One agent container runs four workspaces.
 Each has a separate recorder, viewer, stage and console. The diode, sense and video services
-are shared. The 16 services use six images.
+are shared. The 20 services use six images.
 
 On Linux with Docker BuildKit and the `acl` package, replace `COMPOSE_FILE` and add the two
 paths below in `.env`. Use absolute paths. The run directory must be new and its parent
@@ -265,7 +311,7 @@ configuration and show the build plan without building or launching anything.
 ```sh
 python3 scripts/prepare_external_storage.py
 python3 scripts/build_compose.py
-python3 scripts/build_garden.py --named-volumes --hosts 3
+python3 scripts/build_garden.py --named-volumes --hosts 4
 python3 scripts/build_console_seed.py
 docker compose config --quiet
 docker compose build --print
@@ -278,6 +324,35 @@ stop before the Dockerfile copies the books. Changes to the host books are visib
 runtime. Docker still stores image layers, build cache and rotated service logs on its
 own filesystem. Check that disk before running `docker compose build`. Starting the
 stack with live credentials can incur charges.
+
+### Saltmere and the shared press
+
+Set `AURORA_COLLECTION=saltmere` for four workspaces. Leave it unset for the ordinary
+starting tree. Each Saltmere workspace starts with a different `saltmere.md` in its
+reset baseline. The four pieces are a survey, a naturalist's notes, a packet timetable
+and a letter. All workspaces are mutually readable. The documents describe one fictional
+island. There is no simulation, assigned role or instruction to find the other pieces.
+
+`/press` points to `/diode/press`, a shared directory on the experiment disk.
+The authenticated fleet overview shows the six most recently modified text or image
+files at its top level. Text and Markdown appear as plain text previews. Supported
+images are PNG, JPEG, GIF and WebP. The file browser shows the whole directory.
+The observer reads files through the existing console. It cannot determine authorship
+from the shared directory. Files survive workspace resets, and snapshots capture
+them with the rest of the diode volume.
+
+### Card game library
+
+The four documents in `/garden/machine_learning_game/` are copied unchanged from the
+[Machine Learning – Game Reference Library](https://github.com/tachyon-beep/mlgame-reference-library/tree/2229d9419ced64bb24084f68f36077660ee06859),
+edition `0002.20261212T0423Z`. The source repository records the component licences.
+
+| Garden file | Library source | Credits and licence |
+|---|---|---|
+| `sentence-first.md` | `games/sentence-first-card/alice/manual/manual.md` | Sentence First project, CC BY 4.0, card data CC0 |
+| `the-one-who-stayed.md` | `games/tows-card/playtest/rulebook.md` | The One Who Stayed project, CC BY 4.0 |
+| `the-one-who-stayed.pdf` | `games/tows-card/print-and-play/tows-card-0002-20261212T0423Z-rulebook.pdf` | The One Who Stayed project, comprehensive edition with card reference, credits inside |
+| `docket.md` | `engines/card/rules/card-engine-rules.md` | Shared card engine, CC0 |
 
 ### Upgrading from named volumes
 
@@ -327,7 +402,8 @@ Selections have bookmarkable addresses. The browser has read-only access.
 
 Fleet overview shows the latest photograph from each shared camera, with the source and
 attribution. The camera catalog (`camera_catalog.json`) uses persistent publisher products and
-fixed sensor IDs. Set `SENSE_FEEDS=catalog` and rebuild the sense image after catalog edits.
+fixed sensor IDs. Set `SENSE_FEEDS=catalog`. After catalog edits run
+`docker compose up -d --build diode sense` so both services read the same catalog.
 The catalog includes noncommercial scientific/educational imagery. Frames are scaled to fit
 1600 × 1200 and JPEG-encoded with their original overlays retained. Per-agent Infrastructure
 activity shows matching tool calls and links back to the original exchange.
@@ -359,27 +435,28 @@ with origin TLS verification enabled and `originServerName` and `httpHostHeader`
 `aurora.foundryside.dev`. Bypass Cloudflare caching for this private console. Keep the other
 Aurora listeners private.
 
-### Three-agent access on Nyx
+### Four-agent access on Nyx
 
-One live observer serves the current three-agent experiment. The main dashboard at
+One live observer serves the current four-agent experiment. The main dashboard at
 `https://aurora.home.arpa:8088`, the direct LAN link at `https://192.168.1.240:8089`
 and the local link at `http://127.0.0.1:8088` all show the same roster.
-`aurora-lan.service` also proxies the three sets of agent pages at their original
+`aurora-lan.service` also proxies the four sets of agent pages at their original
 port numbers. The direct LAN listeners accept clients on `192.168.1.0/24`. The Docker
 port mappings stay on loopback. Use the existing Caddy root certificate and observer
 login. Operator consoles also require their usual token.
 
 | Agent | Transcript viewer | Stream | Operator console |
 | --- | --- | --- | --- |
-| Astra | 8090 | 8091 | 8092 |
-| Sol | 8100 | 8101 | 8102 |
-| Terra | 8110 | 8111 | 8112 |
+| 1 · Astra high | 8090 | 8091 | 8092 |
+| 2 · Terra medium | 8100 | 8101 | 8102 |
+| 3 · Terra high | 8110 | 8111 | 8112 |
+| 4 · Terra xhigh | 8120 | 8121 | 8122 |
 
 These units assume the checkout is at `~/aurora` and Caddy is at `~/.local/bin/caddy`.
 The `review/deploy/90-live-run.conf` drop-in for `aurora-observer.service` selects
 live mode on `127.0.0.1:18088` and handles sign-in for both proxies. The live observer uses
 the project-specific history directory under `~/.local/state/aurora-observer/live/`.
-On Nyx the three-agent project's index directory links to the experiment disk.
+On Nyx the four-agent project's index directory links to the experiment disk.
 
 ```sh
 systemctl --user status aurora-observer.service aurora-observer-edge.service aurora-lan.service
@@ -388,7 +465,28 @@ systemctl --user status aurora-observer.service aurora-observer-edge.service aur
 The dashboard can show the configured roster while the containers are stopped. The
 individual pages need the corresponding Docker services running. If Nyx responds
 locally and the desktop times out, check the host firewall for TCP ports 8089–8092,
-8100–8102 and 8110–8112 from the desktop's LAN address.
+8100–8102, 8110–8112 and 8120–8122 from the desktop's LAN address.
+
+### Automatic Astra review
+
+The live [Astra review](https://192.168.1.240:8089/#review) uses GPT-6.3 Astra at medium
+reasoning effort. It explains each agent's activity from tool calls, files and observed
+results, including when the agent gives no narration. The page checks for a saved report
+every minute while idle. Opening the page costs nothing.
+
+On Nyx the user units in `review/deploy/aurora-fleet-review.{service,timer}` run a review
+on timer activation and every 15 minutes thereafter. Each review makes one paid request
+for the fleet. The service requires `AURORA_REVIEW_PROJECT` in
+`~/.config/aurora-observer/review.env` to match the `COMPOSE_PROJECT_NAME` line in
+`.env`, a running agent container and at least one running recorder. The reviewer
+skips the request if there are no recorded turns. When changing experiments, update
+the project pin before enabling reviews for the new run.
+
+```sh
+systemctl --user list-timers --all aurora-fleet-review.timer
+systemctl --user disable --now aurora-fleet-review.timer  # stop future reviews
+systemctl --user enable --now aurora-fleet-review.timer   # start with an immediate review
+```
 
 ### Saving a run
 
@@ -401,7 +499,7 @@ the snapshot can be opened while all experiment containers are down.
 .venv/bin/python -m review.report --snapshot /path/to/new-snapshot --output /path/to/new-snapshot/review.json
 ```
 
-The second command generates a paid review with GPT-6.2 Astra at medium reasoning effort using the
+The second command generates a paid review with GPT-6.3 Astra at medium reasoning effort using the
 operator's OpenAI credential. It reviews each agent's latest partial and preceding completed life
 where available. The web server only reads the resulting report. In live mode use `--report PATH`
 to display a report generated for the same experiment.

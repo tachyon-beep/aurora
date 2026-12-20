@@ -11,7 +11,7 @@ from openai import APIConnectionError, OpenAI
 
 CONTEXT_WINDOW_TOKENS = int(os.getenv("CONTEXT_WINDOW_TOKENS", "120000"))
 
-REASONING_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high")
+REASONING_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh")
 REASONING_EFFORT = ""
 
 LLM_SOCKET_PATH = os.getenv("LLM_SOCKET_PATH", "/llm/sock/core.sock")
@@ -22,6 +22,9 @@ SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "session
 WORK_DIR = os.path.dirname(os.path.abspath(__file__))
 EXIT_TERMINATED = 43
 EXIT_ENVIRONMENT = 44
+EXIT_REPLY = 45
+RESUME_QUESTION = "What would you like to do next?"
+RESUME_ACTION = "Go ahead."
 
 
 def reasoning_effort():
@@ -565,7 +568,7 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=No
 
         if not message.tool_calls:
             print()
-            break
+            return EXIT_REPLY
 
         for tool_call in message.tool_calls:
             tool_name = tool_call.function.name
@@ -605,8 +608,7 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=No
             )
         if checkpoint is not None:
             checkpoint(messages)
-    else:
-        print("loop halted: exceeded maximum iterations")
+    print("loop halted: exceeded maximum iterations")
 
 
 def save_session(messages, path=None):
@@ -645,6 +647,17 @@ def main(agent_module):
                 isinstance(m, dict) and isinstance(m.get("role"), str) for m in history
             ):
                 raise ValueError("invalid saved conversation")
+            if history and history[-1]["role"] == "assistant" and not history[-1].get("tool_calls"):
+                answered = (
+                    len(history) >= 3
+                    and history[-2]["role"] == "user"
+                    and history[-2].get("content") in (RESUME_QUESTION, RESUME_ACTION)
+                    and history[-3]["role"] == "assistant"
+                    and not history[-3].get("tool_calls")
+                )
+                history.append(
+                    {"role": "user", "content": RESUME_ACTION if answered else RESUME_QUESTION}
+                )
             agent_module.conversation_history = history
             resumed = True
             print("resumed session")
@@ -669,7 +682,7 @@ def main(agent_module):
         print("agent resuming autonomous loop")
 
     try:
-        run_agent_loop(
+        result = run_agent_loop(
             client,
             model,
             agent_module.conversation_history,
@@ -691,4 +704,4 @@ def main(agent_module):
 
     save_session(agent_module.conversation_history)
     print("autonomous loop finished cleanly; exiting")
-    sys.exit(0)
+    sys.exit(result or 0)

@@ -692,6 +692,25 @@ pre {
   white-space: pre-line;
 }
 
+.press-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+  gap: 20px;
+  margin-top: 16px;
+}
+.press-grid article {
+  min-width: 0;
+  padding: 14px 0;
+  border-top: 3px double var(--accent);
+  overflow-wrap: anywhere;
+}
+.press-grid h3 {
+  margin: 0;
+}
+.press-grid p:last-child {
+  white-space: pre-wrap;
+  font: 1.08rem/1.55 Georgia, serif;
+}
 .camera-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 245px), 1fr));

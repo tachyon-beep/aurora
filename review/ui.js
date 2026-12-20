@@ -201,6 +201,9 @@ document.querySelector(".skip").onclick = (e) => {
   e.preventDefault();
   el("content").focus();
 };
+function modelLabel(a) {
+  return [a.model || a.stage?.stats?.model, a.effort].filter(Boolean).join(" · ");
+}
 function fleetView(view) {
   intro("Experiment", "Fleet overview", capture());
   const stages = fleet.agents.map((a) => a.stage).filter((s) => s?.stats);
@@ -231,7 +234,7 @@ function fleetView(view) {
       stats = s.stats || {};
     const c = cells(body, [
       "",
-      a.model || stats.model,
+      modelLabel(a),
       number(stats.incarnation),
       stats.turns_this_life == null
         ? "—"
@@ -300,9 +303,9 @@ function overview(view, a) {
   for (const t of turns) turnCard(p, t);
 }
 async function reviewView(view, signal) {
-  intro("Experiment", "Astra review", "GPT-6.2 Astra · Medium reasoning");
   const s = await get("/api/review", signal);
   if (!s.report) {
+    intro("Experiment", "Astra review", "GPT-6.3 Astra · Medium reasoning");
     empty(
       view,
       s.error ||
@@ -789,13 +792,55 @@ async function pollCameraTiles(grid, signal) {
   }
   if (!signal.aborted) setTimeout(() => pollCameraTiles(grid, signal), 60000);
 }
+async function pressEditions(agent, signal) {
+  const folder = { root: "diode", path: "press" };
+  const { entries } = await get(endpoint(agent, "browse", folder), signal);
+  const latest = entries
+    .filter((e) => !e.is_dir && /\.(txt|md|png|jpe?g|gif|webp)$/i.test(e.name))
+    .sort((a, b) => b.mtime - a.mtime)
+    .slice(0, 6);
+  return Promise.all(latest.map(async (entry) => {
+    const path = "press/" + entry.name;
+    const item = { ...entry, path, href: href(agent, "files", { ...folder, file: path }) };
+    if (!/\.(txt|md)$/i.test(entry.name)) return { ...item, image: true };
+    try {
+      const file = await get(endpoint(agent, "file", { root: "diode", path }), signal);
+      if (!file.binary) {
+        const text = file.content || "";
+        item.preview = text.slice(0, 800) + (text.length > 800 || file.truncated ? "…" : "");
+      }
+    } catch {
+      // A publication can disappear between the directory listing and the read.
+    }
+    return item;
+  }));
+}
+function sharedPress(view, agent, editions) {
+  const box = panel(view, "Shared press");
+  const folder = href(agent, "files", { root: "diode", path: "press" });
+  link(box, "Browse all publications", folder, "btn");
+  if (!editions.length) {
+    empty(box, "No text or images have been placed in /press yet.");
+    return;
+  }
+  const grid = add(box, "div", "", "press-grid");
+  for (const item of editions) {
+    const sheet = add(grid, "article");
+    link(add(sheet, "h3"), item.name, item.href);
+    meta(sheet, stamp(item.mtime) + " · " + bytes(item.size));
+    if (item.image) mediaElement(sheet, agent, "diode", item.path);
+    else add(sheet, "p", item.preview ?? "Preview unavailable.");
+  }
+}
 async function sharedMedia(view, s, signal, stage) {
-  const [sensors, blog, roots] = await Promise.allSettled([
+  const [sensors, blog, roots, press] = await Promise.allSettled([
     get("/api/cameras", signal),
     get(endpoint(s.agent, "blog", { page: s.q.blogPage }), signal),
     get(endpoint(s.agent, "roots"), signal),
+    pressEditions(s.agent, signal),
   ]);
   if (signal.aborted) return;
+  if (press.status === "fulfilled") sharedPress(view, s.agent, press.value);
   const cameras = panel(view, "Shared cameras");
   if (sensors.status !== "fulfilled") empty(cameras, "Sensor records are unavailable.");
   else {
@@ -1018,7 +1063,8 @@ function reading(view) {
   return (
     document.hidden ||
     view.contains(document.activeElement) ||
-    !!document.activeElement?.closest("aside, #sections, header") ||
+    (document.activeElement !== el("review-link") &&
+      !!document.activeElement?.closest("aside, #sections, header")) ||
     !!view.querySelector("details[open]") ||
     window.getSelection()?.isCollapsed === false ||
     window.scrollY > 100
@@ -1056,7 +1102,7 @@ async function refresh(background = false) {
       intro(
         "Agent " + a.agent,
         sectionLabels[s.section],
-        [a.model || a.stage?.stats?.model, capture()].filter(Boolean).join(" · "),
+        [modelLabel(a), capture()].filter(Boolean).join(" · "),
       );
       switch (s.section) {
         case "overview":
@@ -1090,7 +1136,9 @@ async function refresh(background = false) {
       view.setAttribute("aria-busy", "false");
       if (
         fleet?.mode === "live" &&
-        (s.page === "fleet" || (s.page === "agent" && s.section === "overview"))
+        (s.page === "fleet" ||
+          s.page === "review" ||
+          (s.page === "agent" && s.section === "overview"))
       ) {
         const poll = () => {
           if (reading(view)) {
@@ -1099,7 +1147,7 @@ async function refresh(background = false) {
           }
           refresh(true);
         };
-        timer = setTimeout(poll, 20000);
+        timer = setTimeout(poll, s.page === "review" ? 60000 : 20000);
       }
     }
   }

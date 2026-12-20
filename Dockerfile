@@ -41,6 +41,9 @@ COPY --chown=appuser:appuser pump.py /usr/local/bin/pump.py
 # in one directory because proxy.py imports recorder_streams from its own.
 COPY --chown=appuser:appuser proxy.py recorder_streams.py recorder_responses.py /usr/local/lib/aurora/
 COPY --chown=appuser:appuser garden_export/ /garden/
+COPY seeds/saltmere/ /usr/local/share/aurora/saltmere/
+COPY seeds/press.md /usr/local/share/aurora/press.md
+RUN ln -s /diode/press /press
 
 # Pre-create the mountpoints that volumes bind onto, owned by uid 65532. The
 # ownership an agent sees on a bound volume comes from the bound data/

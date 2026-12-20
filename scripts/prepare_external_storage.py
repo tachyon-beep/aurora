@@ -23,7 +23,11 @@ def create_run(run: Path, hosts: int, *, system_disk: Path = Path("/")) -> None:
         raise SystemExit(f"Refusing to reuse an existing directory {run}")
     if not shutil.which("setfacl"):
         raise SystemExit("Install the Linux acl package to grant the container user access")
-    paths = [run / name / "data" for name in volume_images.names(hosts)] + [run / "sense"]
+    paths = [run / name / "data" for name in volume_images.names(hosts)] + [
+        run / "sense",
+        run / "diode_camera",
+        run / "diode_video",
+    ]
     # Never grant access to an existing tree. In particular, /build is cleared at startup.
     run.mkdir(mode=0o700)
     for path in paths:

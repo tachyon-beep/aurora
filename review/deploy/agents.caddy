@@ -59,6 +59,9 @@ import agent 8102
 import agent 8110
 import agent 8111
 import agent 8112
+import agent 8120
+import agent 8121
+import agent 8122
 
 # The main HTTPS edge and both direct dashboard links use one live observer.
 (live_dashboard) {

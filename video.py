@@ -33,6 +33,8 @@ from urllib.parse import urlparse
 
 from PIL import Image
 
+import media_link
+
 VIDEO_DIR = os.environ.get("VIDEO_DIR", "/video")
 CONSOLE_FILE = os.path.join(VIDEO_DIR, "console.json")
 STATE_FILE = os.path.join(VIDEO_DIR, "state.json")
@@ -1226,6 +1228,7 @@ class ServiceState:
     video_history: list = field(default_factory=list)
     still_history: list = field(default_factory=list)
     text_history: list = field(default_factory=list)
+    media_socket: str | None = None
 
 
 COMMANDS = {
@@ -1471,6 +1474,8 @@ def handle_command(command, variables, state, now=None):
         state.text_history = history
         if not allowed:
             return rate_limited_message("text", limit, history, now, BUDGET_WINDOW), state
+        if state.media_socket:
+            return media_link.request(state.media_socket, "search", query).decode(), state
         return search(query), state
 
     if name == "transcript":
@@ -1492,6 +1497,9 @@ def handle_command(command, variables, state, now=None):
         state.text_history = history
         if not allowed:
             return rate_limited_message("text", limit, history, now, BUDGET_WINDOW), state
+        if state.media_socket:
+            result = media_link.request(state.media_socket, "transcript", vid, start, end)
+            return result.decode(), state
         return transcript(vid, start, end), state
 
     if name == "watch":
@@ -1506,7 +1514,11 @@ def handle_command(command, variables, state, now=None):
         state.video_history = history
         if not allowed:
             return rate_limited_message("video", limit, history, now, BUDGET_WINDOW), state
-        binding = resolve_binding(vid)
+        if state.media_socket:
+            duration = json.loads(media_link.request(state.media_socket, "watch", vid))
+            binding = Binding(vid, _valid_duration(duration), None, now)
+        else:
+            binding = resolve_binding(vid)
         if binding is None:
             return "video unavailable", state
         state.binding = binding
@@ -1526,8 +1538,13 @@ def handle_command(command, variables, state, now=None):
         state.still_history = history
         if not allowed:
             return rate_limited_message("still", limit, history, now, BUDGET_WINDOW), state
-        path, binding = capture_still(state.binding, seconds, now)
-        state.binding = binding
+        if state.media_socket:
+            vid = state.binding.video_id
+            frame = media_link.request(state.media_socket, "still", vid, seconds)
+            path = still_path(vid, seconds)
+            _replace_bytes(path, frame)
+        else:
+            path, state.binding = capture_still(state.binding, seconds, now)
         if path is None:
             return "frame unavailable", state
         return f"frame written to stills/{os.path.basename(path)}", state
@@ -1630,7 +1647,7 @@ def run_video():
             )
         except Exception:
             pass
-    state = ServiceState()
+    state = ServiceState(media_socket=media_link.VIDEO_SOCKET)
     while True:
         try:
             state = run_cycle(state)

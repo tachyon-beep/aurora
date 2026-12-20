@@ -1,14 +1,5 @@
 FROM python:3.13-slim
 
-# yt-dlp needs a JavaScript runtime for YouTube extraction; deno is the one
-# it enables by default. Taken from the official image rather than fetched
-# by an install script.
-COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
-
 # The yt-dlp and pillow dependency closure is versioned and hash checked.
 COPY requirements-media.lock /tmp/requirements-media.lock
 RUN pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/requirements-media.lock \
@@ -17,11 +8,12 @@ RUN pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/requ
 RUN groupadd --gid 65532 senseuser \
     && useradd --create-home --uid 65532 --gid 65532 senseuser
 
-COPY --chown=senseuser:senseuser sense.py camera_catalog.json /opt/sense/
+COPY --chown=senseuser:senseuser media_link.py sense.py camera_catalog.json /opt/sense/
 
 # Pre-create the /sense mountpoint. The bind-mounted host directory supplies
 # runtime ownership; senseuser (uid 65532) must own it so the service can
 # write frames with cap_drop:[ALL] and no-new-privileges.
+RUN mkdir -p /diode_camera && chown senseuser:senseuser /diode_camera
 RUN mkdir -p /sense && chown senseuser:senseuser /sense
 
 USER senseuser

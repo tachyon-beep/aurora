@@ -105,10 +105,17 @@ def test_live_fleet_preserves_unavailable_hosts_and_caches_burst_reads(tmp_path,
 
     monkeypatch.setattr(live, "_read", read)
     monkeypatch.setattr(live.overview, "configured_model", lambda n: "fixture model")
+    settings = {
+        "REASONING_EFFORT": "high",
+        "HOST2_REASONING_EFFORT": "medium",
+        "HOST4_REASONING_EFFORT": "xhigh",
+    }
+    monkeypatch.setattr(live.overview, "_env", lambda key: settings.get(key, ""))
     monkeypatch.setattr(live.overview, "console_token", lambda n: "")
     store = live.LiveRecords(tmp_path, 10)
     fleet = store.fleet()
     assert fleet["mode"] == "live" and len(fleet["agents"]) == 10
+    assert [a["effort"] for a in fleet["agents"][:4]] == ["high", "medium", "high", "xhigh"]
     assert fleet["agents"][1]["stage"] is None and fleet["agents"][1]["error"]
     assert fleet["agents"][9]["stage"]["stats"]["incarnation"] == 10
     assert store.fleet() == fleet and len(calls) == 10

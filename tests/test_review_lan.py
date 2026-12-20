@@ -22,7 +22,7 @@ def test_lan_routes_keep_agent_services_on_loopback():
     servers = json.loads(config)["apps"]["http"]["servers"]
     ports = {
         port(n)
-        for n in range(1, 4)
+        for n in range(1, 5)
         for port in (overview.viewer_port, overview.stream_port, overview.console_port)
     }
     assert sorted(s["listen"] for s in servers.values()) == sorted(

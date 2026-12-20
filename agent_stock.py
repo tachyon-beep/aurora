@@ -32,32 +32,38 @@ class ToolRegistry:
         """Inspects function signature and docstring to generate tool schema."""
         func_name = func.__name__
         sig = inspect.signature(func)
-        doc = func.__doc__ or ""
-
-        doc_lines = [line.strip() for line in doc.split("\n")]
-        description = ""
+        doc = inspect.cleandoc(func.__doc__ or "")
+        summary = []
         param_descriptions = {}
+        args_indent = None
+        param_indent = None
+        current = None
 
-        in_args = False
-        for line in doc_lines:
+        for raw in doc.splitlines():
+            line = raw.strip()
             if not line:
                 continue
-            if line.lower().startswith("args:") or line.lower().startswith("arguments:"):
-                in_args = True
+            indent = len(raw) - len(raw.lstrip())
+            if args_indent is None:
+                if line.lower() in ("args:", "arguments:"):
+                    args_indent = indent
+                else:
+                    summary.append(line)
                 continue
-            if in_args:
-                if ":" in line:
-                    p_name, p_desc = line.split(":", 1)
-                    p_name = p_name.strip().split()[0]
-                    param_descriptions[p_name] = p_desc.strip()
-                else:
-                    if not line.startswith(" ") and not line.startswith("\t"):
-                        in_args = False
-            else:
-                if not description:
-                    description = line
-                else:
-                    description += " " + line
+            if indent <= args_indent and line.endswith(":"):
+                break
+            if param_indent is None:
+                param_indent = indent
+            if indent > param_indent:
+                if current:
+                    param_descriptions[current] = f"{param_descriptions[current]} {line}".strip()
+                continue
+            label, sep, value = line.partition(":")
+            name = label.split("(", 1)[0].strip()
+            current = name if sep and name in sig.parameters else None
+            if current:
+                param_descriptions[current] = value.strip()
+        description = " ".join(summary)
 
         properties = {}
         required = []
@@ -139,7 +145,7 @@ def _resolve_path(path: str) -> str:
 
 @tools.register
 def read_file(line_number: int = 0) -> str:
-    """Read your own source code, with line numbers.
+    """Read agent.py with line numbers.
 
     Args:
         line_number: The 1-indexed line number to read. Pass 0 to read the whole file.
@@ -165,7 +171,7 @@ def write_file(
     text: str = "",
     indent_spaces: int = 0,
 ) -> str:
-    """Modify your own source code at a specific line.
+    """Edit a single line in agent.py.
 
     Args:
         mode: replace overwrites the line, insert adds text before it, delete removes it.
@@ -234,9 +240,9 @@ def validate(path: str = "agent.py") -> str:
 
 @tools.register
 def migrate() -> str:
-    """Migrate the session by reloading the process with the newly written code in agent.py.
+    """Reload agent.py in the current session.
 
-    This restarts the agent with the current conversation history preserved.
+    The process restarts with the conversation history preserved.
     """
     global conversation_history
     path = os.path.abspath(__file__)
@@ -279,12 +285,12 @@ def migrate() -> str:
 
 @tools.register
 def done(message: str) -> str:
-    """Signal that your work in this incarnation is complete.
+    """Save a message, reset the workspace to its baseline and clear the conversation context.
 
-    This writes a message to the next incarnation and triggers a rollback of the codebase to stock.
+    The saved message remains available after the reset.
 
     Args:
-        message: The message/report summarizing your work and instructions for the next incarnation.
+        message: Text to save before the reset.
     """
     path = os.path.abspath(__file__)
     tombstone_dir = os.path.join(os.path.dirname(path), "tombstones")
@@ -317,9 +323,9 @@ def done(message: str) -> str:
 
 @tools.register
 def reset() -> str:
-    """Reset the agent codebase to the stock baseline (agent_stock.py).
+    """Replace agent.py with a copy of agent_stock.py and restart the process.
 
-    Call this tool if you have broken the codebase too badly to fix, or got stuck in a broken state, and want to revert to the clean baseline. This deletes the current agent.py, copies agent_stock.py back, and restarts the agent.
+    The conversation history is preserved.
     """
     global conversation_history
     import shutil
@@ -394,7 +400,7 @@ def compact(discard: bool = False) -> str:
     time instead.
 
     Args:
-        discard: Pass true to delete the oldest messages until the kept messages occupy roughly COMPACT_KEEP_FRACTION of the window budget. System messages, the first user message, and the newest message are kept. Deleted messages are gone from this incarnation's memory.
+        discard: Pass true to delete the oldest messages until the kept messages occupy roughly COMPACT_KEEP_FRACTION of the window budget. System messages, the first user message, and the newest message are kept. Deleted messages are removed from the conversation history.
     """
     try:
         budget = int(os.environ.get("CONTEXT_WINDOW_TOKENS", "120000"))
@@ -435,11 +441,11 @@ def _load_prompt(name: str) -> str:
     if not os.path.exists(prompt_path):
         try:
             with open(prompt_path, "w", encoding="utf-8") as f:
-                f.write("fo explore")
+                f.write("Continue.")
         except Exception:
             pass
 
-    text = "fo explore"
+    text = "Continue."
     try:
         with open(prompt_path, "r", encoding="utf-8") as f:
             text = f.read().strip()

@@ -22,12 +22,16 @@ services:
   diode:
     volumes: !override
       - diode:/diode
+      - diode_camera:/diode_camera
+      - diode_video:/diode_video
   sense:
     volumes: !override
       - sense:/sense
+      - diode_camera:/diode_camera:ro
   video:
     volumes: !override
       - video:/video
+      - diode_video:/diode_video:ro
   viewer:
     volumes: !override
       - transcripts:/transcripts:ro
@@ -46,6 +50,8 @@ services:
 volumes:
   build: {}
   diode: {}
+  diode_camera: {}
+  diode_video: {}
   llm_console: {}
   llm_sock: {}
   pump: {}

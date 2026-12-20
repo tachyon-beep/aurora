@@ -33,7 +33,7 @@ NAME_PATTERN = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,31}\Z")
 RESERVED_NAMES = ("core",)
 BUDGET_FIELDS = ("budget", "token_budget")
 COMPOSED_FIELDS = ("model", "reasoning_effort", "temperature", "top_p", "max_tokens")
-REASONING_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high")
+REASONING_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh")
 DEFAULT_REASONING_ALLOWANCE = 8192
 
 
@@ -158,7 +158,7 @@ def validate_declaration(name, declaration):
         settings["model"] = model
     if "reasoning_effort" in declaration:
         if declaration["reasoning_effort"] not in REASONING_EFFORT_LEVELS:
-            return None, "reasoning_effort must be one of none, minimal, low, medium, high"
+            return None, "reasoning_effort must be one of " + ", ".join(REASONING_EFFORT_LEVELS)
         settings["reasoning_effort"] = declaration["reasoning_effort"]
     if "temperature" in declaration:
         if not _number(declaration["temperature"], 0, 2):
@@ -538,7 +538,7 @@ each accepted declaration is served at <name>.sock. configuration fields:
   hourly allowance when it has no max_tokens. the usage then replaces that
   count, so the hour's spend can go down as well as up.
   model: string
-  reasoning_effort: one of none, minimal, low, medium, high
+  reasoning_effort: one of none, minimal, low, medium, high, xhigh
   temperature: number from 0 to 2
   top_p: number from 0 to 1
   max_tokens: positive integer. it bounds the response; reasoning does not

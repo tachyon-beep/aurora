@@ -246,7 +246,11 @@ class LiveRecords:
 
     def fleet(self):
         def load(agent):
-            row = {"agent": agent, "model": overview.configured_model(agent)}
+            row = {
+                "agent": agent,
+                "model": overview.configured_model(agent),
+                "effort": overview.configured_effort(agent),
+            }
             try:
                 row["stage"] = _read(agent, "/api/stream", private=False)
             except (StageError, OSError, http.client.HTTPException, ValueError):

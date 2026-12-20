@@ -1011,6 +1011,8 @@ def test_prepare_host_creates_every_image_before_the_garden(tmp_path) -> None:
         f"create_volume_image.sh state 4G {root}/state.img {root}/state",
         "volume_images.py root",
         f"create_sense_volume.sh AURORA_SENSE_DIR={root}/sense",
+        f"create_sense_volume.sh AURORA_SENSE_DIR={root}/diode_camera",
+        f"create_sense_volume.sh AURORA_SENSE_DIR={root}/diode_video",
         "build_vendor.sh",
         "build_garden.py",
         "build_console_seed.py",

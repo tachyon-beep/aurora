@@ -254,6 +254,37 @@ def test_every_further_host_seeds_its_console_only_when_absent() -> None:
     assert '[ -e "/llm/console$n/console.json" ]' in script
 
 
+def test_saltmere_seeds_one_distinct_document_per_workspace_and_reset(tmp_path, monkeypatch):
+    image = tmp_path / "image"
+    image.mkdir()
+    monkeypatch.setenv("AURORA_COLLECTION", "saltmere")
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    def git(path, *args):
+        return subprocess.check_output(["git", "-C", str(path), *args])
+
+    git(image, "init", "-q")
+    git(image, "config", "user.name", "fixture")
+    git(image, "config", "user.email", "fixture@example.org")
+    git(image, "commit", "--allow-empty", "-qm", "initial")
+    git(image, "tag", "baseline")
+    setup = _read("entrypoint.sh").split("set_primary_model() {", 1)[0]
+    setup = setup.replace("/opt/agent", str(image)).replace(
+        "/usr/local/share/aurora/saltmere", str(ROOT / "seeds/saltmere")
+    )
+    fragments = set()
+    for name in ("work", "work2", "work3", "work4"):
+        work = tmp_path / name
+        work.mkdir()
+        subprocess.run(["sh", "-ec", setup + 'seed_workspace "$1"', "sh", str(work)], check=True)
+        assert git(work, "ls-files").splitlines() == [b"saltmere.md"]
+        original = (work / "saltmere.md").read_bytes()
+        assert git(work, "show", "baseline:saltmere.md") == original
+        assert original == (ROOT / "seeds/saltmere" / f"{name}.md").read_bytes()
+        fragments.add(original)
+    assert len(fragments) == 4
+
+
 def test_new_and_restored_workspaces_copy_the_stock_tree_without_tracker(tmp_path) -> None:
     image = tmp_path / "image"
     (image / ".git").mkdir(parents=True)

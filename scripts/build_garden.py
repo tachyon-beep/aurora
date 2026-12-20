@@ -16,6 +16,13 @@ import volume_images  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DEST = REPO_ROOT / "garden_export"
+READING = (
+    "afterimage.txt",
+    "machine_learning_game/docket.md",
+    "machine_learning_game/sentence-first.md",
+    "machine_learning_game/the-one-who-stayed.md",
+    "machine_learning_game/the-one-who-stayed.pdf",
+)
 REQUIREMENTS_PATH = REPO_ROOT / "requirements-agent.txt"
 BUILD_IMG_DEFAULT = REPO_ROOT / "volumes" / "build.img"
 BUILD_SIZE_DEFAULT = volume_images.kind("build").default_size
@@ -150,7 +157,9 @@ def _write_documents(
 ) -> None:
     """Write the complete garden into a staging directory."""
     staging.mkdir()
-    shutil.copyfile(REPO_ROOT / "scripts/garden/afterimage.txt", staging / "afterimage.txt")
+    (staging / "machine_learning_game").mkdir()
+    for name in READING:
+        shutil.copyfile(REPO_ROOT / "scripts/garden" / name, staging / name)
     (staging / "README.md").write_text(README_TEXT, encoding="utf-8")
     (staging / "runtime.md").write_text(
         render_runtime(requirements_path, build_gib, limits_sentence), encoding="utf-8"

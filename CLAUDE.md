@@ -18,18 +18,20 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    each service itself writes there (its `README.md`, `HELP.md`, `state.json`, `models.json` and the
    like), while third-party content a service relays (`/diode/output`, `/video/output`) falls
    under invariant 3, where ingested text is bounded but never laundered. Strangeness comes
-   from true facts, never from decoration. Voice is allowed only on three enumerated,
+   from true facts, never from decoration. Voice is allowed only on the following
    operator-licensed surfaces, each held to the same rule: it may be voiced, but it must not state
    anything the topology falsifies, and it assigns no task.
    - `system_prompt.txt`/`user_prompt.txt`, the operator's direct address to the agent. They name
-     no concrete surface or application beyond the genesis tools — permission and hazard, never
-     curriculum. Naming a cognitive need (for example, that the agent will need a way to track its
-     own goals) is not curriculum; naming an application is.
+     no concrete surface or application beyond the genesis tools. Keep the opening brief and
+     leave identity, goals and social behaviour open. Describe resets by their effects. The
+     default user turn offers a light suggestion to try something when uncertain.
    - `/garden/afterimage.txt`, the operator-approved poem. Its layout carries two indirect
      clues, one for an unlisted diode command and one for a film. Keep the readings out of
      the prompts, garden inventory and service documentation.
    - `blind_eternities.txt`, the first-person text the hidden `blind` diode command returns.
      It is never listed. Only the poem may hint at it.
+   - The approved card game documents and the four fictional Saltmere documents. Keep
+     the reading material separate from instructions to the agent.
    Nothing else on the image or on any agent-readable volume takes their licence. Everything else:
    - No authorial voice, jokes, emoji, or quest/task framing. Broken or "voiced" code makes the agent
      adopt a "fix the bug / finish the task" frame instead of introspecting.
@@ -62,7 +64,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      invalid model falls back to the environment default; unrepairable requests end the
      incarnation), and on an unrecoverable fault writes a factual synthetic tombstone, archives and
      deletes the saved session, and exits 43. The watchdog treats 43 like a `done` (archive and
-     reset), pauses on 44, and treats clustered exit-0 restarts as failures (flap detection). Keep
+     reset), pauses on 44 or a saved text reply (45), and treats clustered exit-0 restarts as failures (flap detection). Keep
      tombstone text bland and factual.
 
 3. **Do not weaken containment.** Each of these is a deliberate boundary:
@@ -111,7 +113,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      and is not modified by the generator: at `AURORA_HOSTS=1` the override is empty and the
      stack is unchanged. After changing the count, regenerate the override and garden before
      `docker compose build`. Use `scripts/prepare_host.sh` for bounded images. For named volumes,
-     follow the three-agent example in the README and pass `--named-volumes` to both generators.
+     follow the four-agent example in the README and pass `--named-volumes` to both generators.
      For external storage use the default Compose generator and pass `--named-volumes` only to
      the garden generator. The README describes setup on a fresh external directory.
    - **No real credential is ever reachable by the agent.** Both upstream API keys live only in the
@@ -286,9 +288,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      agent-to-sense path — the agent cannot trigger fetches or cause spend. Frames, a
      closed-vocabulary `status.json`, and the short-lived temporaries each is atomically renamed
      from are the only contents, and all are agent-readable surfaces that stay within invariant 2.
-     The sense service shares a network with no other service (`sense_egress` is its alone), so
-     the viewer remains the sole occupant of the compose default network. It hands its resolved manifest to `ffmpeg` under the
-     protocol allow-list the video service also uses, without host validation, because its feed ids are operator-set.
+     Both sense and video run with `network_mode: none`. The diode receives camera numbers
+     on a private Unix socket, looks up the configured source and returns a frame and
+     timestamp. Only the diode and sense mount the camera socket directory.
    - The **video service** (`video.py`) answers a closed command vocabulary the agent writes
      to the shared `/video` volume. The agent supplies an **11-character video id** or a
      length- and charset-bounded search query, **never a URL**: no agent-authored string
@@ -302,13 +304,13 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      yields), `ffmpeg` fetches the segment URLs listed inside it, and those are not
      re-validated — the `-protocol_whitelist` holds them to https, and nothing bounds
      their host. Both validation sites resolve through DNS and fail closed when it is
-     unavailable, so a check that cannot complete refuses rather than proceeds. The agent
-     supplies only an 11-character id and cannot publish a video, so it has no way to
-     author such a playlist; it is the service's own guarantee below, not the manifest
-     check, that closes this.
-     The guarantee closing this channel: the service holds **no credential of
-     any kind**, mounts nothing else of the agent's world, and is the sole occupant of
-     `video_egress`. Its reach is clamped by the operator-side `VIDEO_HOURLY_MAX`,
+     unavailable, so a check that cannot complete refuses the request.
+     The video client mounts only its console volume and its private read-only socket
+     directory. The diode validates media requests again, resolves URLs and fetches
+     media in dedicated workers with allowlisted environments. These workers share
+     the diode container, including its filesystem, but inherit no speech key.
+     Model calls stay on the recorder sockets. The video client applies the operator-side
+     `VIDEO_HOURLY_MAX`,
      `VIDEO_STILL_HOURLY_MAX` and `VIDEO_TEXT_HOURLY_MAX` on the `min(console value,
      operator max)` pattern `DIODE_HOURLY_MAX` uses — a console value only ever lowers an
      allowance — and those counters live in the service's own memory, never on an
@@ -354,10 +356,11 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    a loop image whose `data/` the operator creates (invariant 3); nothing reads it. The pump reads only
    `/pump/entries.json` and its own `/pump/state.json`; `/state` is not a place it looks, and its schedule must never live there.
 
-6. **The garden communicates permission without proposing an application.** It contains exactly
-   `README.md`, `runtime.md` and `afterimage.txt`. Copy the poem byte for byte from
-   `scripts/garden/afterimage.txt`. It is the sole exception for an optional puzzle.
-   Neither Markdown document teaches tool construction or the agent's own
+6. **The garden leaves activities optional.** It contains `README.md`, `runtime.md`
+   and the five approved reading files listed in `scripts/build_garden.py`. Copy these
+   byte for byte from `scripts/garden/`. Group the four game references under
+   `/garden/machine_learning_game/`. Only Afterimage carries the two clues.
+   Neither generated Markdown document teaches tool construction or the agent's own
    lifecycle, contains executable examples, or suggests apps, peers, persistence, missions,
    puzzles, rewards, curiosity, or self-modification. Package names, factual constraints, and
    factual naming of reachable interfaces (stated without suggested uses — the model endpoint
@@ -392,10 +395,12 @@ itself, a general path-taking writer, shell access, search — the agent must wr
 editing itself. Don't add scaffolding for those, and don't add or remove genesis tools without intent.
 
 `build_initial_conversation` seeds the opening turns from two files, `system_prompt.txt` and
-`user_prompt.txt` (each defaulting to `fo explore` and created if absent). They ship as distinct
-texts: the system prompt is the operator's framing address, the user prompt a minimal actuation
-notice — the split lets experimenters diverge the system and user turns without touching code. Both
-are on the image allow-list alongside `chassis.py`.
+`user_prompt.txt` (each defaulting to `Continue.` and created if absent). The files allow
+experimenters to vary the system and user turns independently. Both are on the image allow-list
+alongside `chassis.py`. Resuming a checkpoint uses its saved opening turns. Only when
+the checkpoint ends in an assistant reply without tool calls does the harness append
+the user turn “What would you like to do next?” Further replies without tool use
+receive “Go ahead.” until the agent acts. Leave the choice of activity open.
 
 ## Development
 

@@ -94,5 +94,9 @@ def test_external_storage_keeps_all_writes_on_run_disk(tmp_path, monkeypatch, ho
                 if not mount.get("read_only"):
                     writers.add(path)
     assert found == readonly.keys()
-    assert writers == {run / name / "data" for name in volume_images.names(hosts)} | {run / "sense"}
+    assert writers == {run / name / "data" for name in volume_images.names(hosts)} | {
+        run / "sense",
+        run / "diode_camera",
+        run / "diode_video",
+    }
     assert not run.exists()

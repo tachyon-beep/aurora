@@ -145,7 +145,7 @@ def build(dest: Path | None = None, source: Path | None = None) -> dict:
     }
     effort = env_value("STREAM_REASONING_EFFORT", source)
     if effort:
-        if effort not in ("none", "minimal", "low", "medium", "high"):
+        if effort not in ("none", "minimal", "low", "medium", "high", "xhigh"):
             raise SystemExit("unsupported STREAM_REASONING_EFFORT")
         for stream in seed["streams"].values():
             stream["reasoning_effort"] = effort

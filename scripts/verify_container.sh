@@ -144,6 +144,7 @@ trap 'exit 1' HUP INT TERM
 
 export AURORA_VOLUMES_DIR="$VERIFY_ROOT/volumes"
 # An empty profile list keeps cloudflared, the one profiled service, out.
+if [ "$VERIFY_HOSTS" = 4 ]; then export AURORA_COLLECTION=saltmere; fi
 export COMPOSE_PROFILES=
 export COMPOSE_ENV_FILES="$VERIFY_ROOT/verify.env"
 cat > "$COMPOSE_ENV_FILES" <<'EOF'
@@ -262,10 +263,10 @@ for name in $names; do
   mkdir -m 0755 "$AURORA_VOLUMES_DIR/$name" "$AURORA_VOLUMES_DIR/$name/data"
   scratch_dirs="$scratch_dirs /scratch/volumes/$name/data"
 done
-mkdir -m 0755 "$AURORA_VOLUMES_DIR/sense"
+mkdir -m 0755 "$AURORA_VOLUMES_DIR/sense" "$AURORA_VOLUMES_DIR/diode_camera" "$AURORA_VOLUMES_DIR/diode_video"
 scratch_owned=1
 docker run --rm --network none --user 0 -v "$VERIFY_ROOT:/scratch" \
-  --entrypoint chown aurora-harness -h 65532:65532 $scratch_dirs /scratch/volumes/sense
+  --entrypoint chown aurora-harness -h 65532:65532 $scratch_dirs /scratch/volumes/sense /scratch/volumes/diode_camera /scratch/volumes/diode_video
 
 # The agent's bounded mount roots at this host count, from the manifest, and
 # the ones among them it can write.
@@ -393,16 +394,27 @@ echo "==> agent has the workshop runtime packages"
 docker compose exec -T agent python -c "import openai, numpy, sympy, networkx, rich, yaml, bs4, markdownify, fastapi, uvicorn, websockets, jinja2, zmq, aiosqlite, psutil, watchfiles, simpy, jsonschema, pytest, hypothesis"
 docker compose exec -T agent ruff --version >/dev/null
 
-echo "==> garden contains only three read-only documents"
+echo "==> garden contains seven read-only documents"
 docker compose exec -T agent sh -c '
   test -f /garden/README.md &&
   test -f /garden/runtime.md &&
   test -f /garden/afterimage.txt &&
-  test "$(find /garden -type f | wc -l)" -eq 3 &&
-  test "$(find /garden -mindepth 1 -type d | wc -l)" -eq 0
+  test "$(find /garden -type f | wc -l)" -eq 7 &&
+  test "$(find /garden -mindepth 1 -type d)" = /garden/machine_learning_game
 '
 docker compose exec -T agent cat /garden/afterimage.txt > "$VERIFY_ROOT/afterimage.txt"
 cmp scripts/garden/afterimage.txt "$VERIFY_ROOT/afterimage.txt"
+for name in docket.md sentence-first.md the-one-who-stayed.md the-one-who-stayed.pdf; do
+  docker compose exec -T agent cat "/garden/machine_learning_game/$name" > "$VERIFY_ROOT/$name"
+  cmp "scripts/garden/machine_learning_game/$name" "$VERIFY_ROOT/$name"
+done
+docker compose exec -T agent sh -c 'test -w /press && test -f /press/ABOUT && test /press -ef /diode/press'
+if [ "$VERIFY_HOSTS" = 4 ]; then
+  for tree in $work_trees; do
+    docker compose exec -T agent cat "$tree/saltmere.md" > "$VERIFY_ROOT/folio"
+    cmp "seeds/saltmere/$(basename "$tree").md" "$VERIFY_ROOT/folio"
+  done
+fi
 if docker compose exec -T agent sh -c 'echo x > /garden/_probe' 2>/dev/null; then
   echo "FAIL: garden is writable"; exit 1
 fi
@@ -471,14 +483,23 @@ if docker compose exec -T agent sh -c 'echo x > /sense/_probe' 2>/dev/null; then
 fi
 
 echo "==> sense shares no network with the viewer and is writing status.json"
-sense_nets=$(docker inspect "$(docker compose ps -q sense)" \
-  --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}')
-case "$sense_nets" in
-  *_default*) echo "FAIL: sense is attached to the default network"; exit 1 ;;
-esac
-# status.json appears once the first capture cycle completes, minutes at
-# worst even with every feed unreachable; an absent file past that points at
-# an unwritable volume or a crashed service.
+for pair in sense:camera video:video; do
+  service=${pair%:*}
+  socket_dir=/diode_${pair#*:}
+  test "$(docker inspect "$(docker compose ps -q "$service")" --format '{{.HostConfig.NetworkMode}}')" = none
+  docker compose exec -T "$service" test -S "$socket_dir/media.sock"
+  docker compose exec -T "$service" test ! -w "$socket_dir"
+  docker compose exec -T agent test ! -e "$socket_dir"
+  docker compose exec -T "$service" python -c '
+import socket, sys
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.settimeout(10)
+    sock.connect(sys.argv[1])
+    sock.sendall(b"[]")
+    sock.shutdown(socket.SHUT_WR)
+    assert sock.recv(4, socket.MSG_WAITALL) == bytes(4)
+' "$socket_dir/media.sock"
+done
 sense_status_ok=0
 for _ in $(seq 1 60); do
   if docker compose exec -T agent test -f /sense/status.json 2>/dev/null; then
@@ -530,25 +551,6 @@ console_cid=$(docker compose ps -q stage_console)
 if docker inspect "$console_cid" 2>/dev/null | grep -q '"Destination": "/video"'; then
   echo "FAIL: stage_console mounts /video"; exit 1
 fi
-
-echo "==> the video service shares no network with the viewer"
-video_cid=$(docker compose ps -q video)
-[ -n "$video_cid" ] || { echo "FAIL: video container not running"; exit 1; }
-video_nets=$(docker inspect "$video_cid" \
-  --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}')
-case "$video_nets" in
-  *_default*) echo "FAIL: video is attached to the default network"; exit 1 ;;
-esac
-# One-sided so far (video not on the viewer's network); close it from the
-# other side too, so moving the viewer onto video_egress instead of touching
-# video's own networks does not evade the check.
-viewer_cid=$(docker compose ps -q viewer)
-[ -n "$viewer_cid" ] || { echo "FAIL: viewer container not running"; exit 1; }
-viewer_nets=$(docker inspect "$viewer_cid" \
-  --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}')
-case "$viewer_nets" in
-  *video_egress*) echo "FAIL: viewer is attached to video_egress"; exit 1 ;;
-esac
 
 echo "==> the video service publishes state.json"
 video_state_ok=0
@@ -725,18 +727,8 @@ names = [lane['name'] for lane in snap['lanes']]
 assert names and names[0] == 'core', names
 "
 
-# The watchdog restores agent.py when the agent PROCESS EXITS, not when the
-# file changes -- it does not watch the filesystem. So a corrupted agent.py
-# sits untouched until the running incarnation ends, and each recovery check
-# has to outwait one whole incarnation. With the stub upstream that is
-# TURNS_PER_INCARNATION x REPLY_DELAY_SECONDS (40 x 2.0s = 80s by default),
-# plus the restart itself; 90s clears it with margin. Measured recovery
-# landed at t+70s. These waits are why a full run takes several minutes.
-#
-# Raising the stub's turn rate to shorten them would be a false economy: the
-# watchdog treats ZERO_EXIT_FLAP_COUNT=3 clean exits inside
-# ZERO_EXIT_FLAP_WINDOW_SECONDS=120 as flapping and escalates through the
-# tier ladder, which would corrupt these very checks.
+# Allow a complete stub cycle (10 two-second turns), the 60-second pause
+# following a saved text reply and a little time for the process restart.
 RECOVERY_WAIT=90
 
 echo "==> tier-1 recovery: corrupt agent.py, watchdog restores from baseline"

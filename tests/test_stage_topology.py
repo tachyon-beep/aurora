@@ -200,8 +200,11 @@ def test_the_stage_mounts_sense_read_only():
     assert "SENSE_DIR: /sense" in stage
 
 
-def test_sense_mounts_only_its_own_volume():
-    assert _mounts("sense") == [(SENSE_SOURCE, "/sense", False)]
+def test_sense_mounts_only_its_ring_and_the_camera_socket():
+    assert _mounts("sense") == [
+        (SENSE_SOURCE, "/sense", False),
+        (SENSE_SOURCE.removesuffix("sense") + "diode_camera", "/diode_camera", True),
+    ]
 
 
 def test_sense_environment_holds_no_credential():
@@ -214,21 +217,12 @@ def test_sense_capture_tools_stay_out_of_the_agent_manifest():
     assert "yt-dlp" not in _read("requirements-agent.txt")
 
 
-def test_sense_shares_no_network_with_the_viewer():
-    # Without an explicit networks key, sense would join the implicit compose
-    # default network alongside the viewer; the viewer must stay its default
-    # network's sole occupant.
+def test_sense_is_offline():
     text = _read("docker-compose.yml")
     sense = _sense_block(text)
-    assert "networks: [sense_egress]" in sense
-    assert "network_mode" not in sense
-    assert "sense_egress: {}" in text
-    viewer = text.split("\n  viewer:\n")[1].split("\n  stage:\n")[0]
-    assert "networks" not in viewer
-    assert "sense_egress" not in viewer
-    # The only mentions of the sense network are its declaration and the
-    # sense service's own attachment: no other service joins it.
-    assert text.count("sense_egress") == 2
+    assert "network_mode: none" in sense
+    assert "networks:" not in sense
+    assert "sense_egress" not in text
 
 
 def test_sense_runs_under_an_init_process():
@@ -242,7 +236,7 @@ def test_verify_script_covers_sense_volume_network_and_liveness():
     assert "create_sense_volume.sh" not in text
     assert 'mkdir -m 0755 "$AURORA_VOLUMES_DIR/sense"' in text
     assert "status.json" in text
-    assert "_default" in text
+    assert ".HostConfig.NetworkMode" in text
 
 
 def test_the_agent_image_precreates_the_socket_mountpoints():

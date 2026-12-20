@@ -98,6 +98,12 @@ def configured_model(n):
     return primary_model(n, _env)
 
 
+def configured_effort(n):
+    """Match the global effort for host 1 and the entrypoint overrides for later hosts."""
+    override = _env(f"HOST{n}_REASONING_EFFORT") if n > 1 else ""
+    return (override or _env("REASONING_EFFORT")).lower()
+
+
 def _get_json(url, timeout=FETCH_TIMEOUT):
     with urllib.request.urlopen(url, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))

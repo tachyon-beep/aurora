@@ -24,13 +24,9 @@ SOURCE_ROOT = "${AURORA_VOLUMES_DIR:-./volumes}"
 COUNTS = (1, 2, 4, 8)
 
 # The mounts that are not bounded images: two operator-provisioned read-only
-# trees and the sense ring's host directory.
-UNBOUNDED_TARGETS = {"/vendor", "/corpus", "/sense"}
+# trees, the sense ring and the two private socket directories.
+UNBOUNDED_TARGETS = {"/vendor", "/corpus", "/sense", "/diode_camera", "/diode_video"}
 
-# Recorded from docker-compose.yml and build_compose.build_text at 9de852f,
-# before any mount moved to a bind: every (service, target, read_only) of the
-# base file, and what each further host n adds to the merged configuration.
-# Together they reproduce the recorded sets at 2, 4 and 8 hosts exactly.
 BASE_TOPOLOGY = {
     ("agent", "/build", False),
     ("agent", "/corpus", True),
@@ -44,6 +40,10 @@ BASE_TOPOLOGY = {
     ("agent", "/vendor", True),
     ("agent", "/video", False),
     ("diode", "/diode", False),
+    ("diode", "/diode_camera", False),
+    ("diode", "/diode_video", False),
+    ("sense", "/diode_camera", True),
+    ("video", "/diode_video", True),
     ("recorder", "/llm/console", True),
     ("recorder", "/llm/sock", False),
     ("recorder", "/transcripts", False),
