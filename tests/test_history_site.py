@@ -2212,7 +2212,7 @@ def test_header_space_is_released_at_a_short_viewport(tmp_path):
 
             driven.run(
                 """
-                await until(() => !document.getElementById("notice").hidden);
+                await until(() => document.getElementById("notice")?.hidden === false);
                 const insp = document.getElementById("insp");
                 await until(() => !insp.hidden && insp.textContent.includes("Changed line"));
                 await wait(600);
@@ -2271,7 +2271,7 @@ def test_header_space_is_released_at_a_short_viewport(tmp_path):
             wide = _Page(browser, url, 1920, 1080)
             wide.run(
                 """
-                await until(() => !document.getElementById("notice").hidden);
+                await until(() => document.getElementById("notice")?.hidden === false);
                 await until(() => document.querySelector(".tb"));
                 await wait(600);
                 return 1;
