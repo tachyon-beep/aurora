@@ -2122,7 +2122,9 @@ def test_a_full_volume_does_not_stop_a_rotation_of_either_file(
     assert "Error rotating transcript" in err
 
 
-@pytest.mark.parametrize("model", ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"])
+@pytest.mark.parametrize(
+    "model", ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"]
+)
 def test_direct_openai_tool_round_trip(model, core_server, upstream, monkeypatch, transcripts):
     import recorder_responses
 

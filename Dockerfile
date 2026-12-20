@@ -1,4 +1,4 @@
-FROM python:3.13-slim
+FROM python:3.13-slim AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
@@ -6,14 +6,11 @@ RUN apt-get update \
        sqlite3 libsqlite3-dev libffi-dev miller datamash ripgrep poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 
-COPY vendor/ /tmp/vendor/
-COPY requirements-agent.lock requirements-local-wheels.lock requirements-build.lock /tmp/
-COPY scripts/install_local_wheels.py /tmp/install_local_wheels.py
-RUN python /tmp/install_local_wheels.py /tmp/vendor/wheels /tmp/requirements-local-wheels.lock \
-    && pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/requirements-build.lock \
+COPY requirements-agent.lock requirements-build.lock /tmp/
+RUN pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/requirements-build.lock \
     && pip install --no-cache-dir --no-build-isolation --require-hashes -r /tmp/requirements-agent.lock \
     && pip check \
-    && rm -rf /tmp/vendor /tmp/requirements-agent.lock /tmp/requirements-local-wheels.lock /tmp/requirements-build.lock /tmp/install_local_wheels.py
+    && rm -f /tmp/requirements-agent.lock /tmp/requirements-build.lock
 
 # Cargo resolves against the local registry mounted read-only at /vendor;
 # caches and build artifacts land on the disk-backed /build volume because
@@ -27,11 +24,6 @@ ENV CARGO_HOME=/build/.cargo \
 
 RUN groupadd --gid 65532 appuser \
     && useradd --create-home --uid 65532 --gid 65532 appuser
-
-# Operator-provided documents, read-only in the container: the contents of
-# the repository's gitignored books/ directory at build time (its .gitkeep is
-# excluded by .dockerignore, so an empty directory yields an empty /books).
-COPY books/ /books/
 
 COPY --chown=appuser:appuser agent.py agent_stock.py chassis.py watchdog.py system_prompt.txt user_prompt.txt /opt/agent/
 COPY --chown=appuser:appuser entrypoint.sh /usr/local/bin/entrypoint.sh
@@ -73,37 +65,19 @@ USER appuser
 WORKDIR /opt/agent
 ARG AURORA_EXPERIMENT_CONTEXT
 RUN if [ -n "$AURORA_EXPERIMENT_CONTEXT" ]; then printf '\n%s\n' "$AURORA_EXPERIMENT_CONTEXT" >> system_prompt.txt; fi
-RUN seed_task() { filigree create --type task -p 4 --actor container-seed --label container-seed \
-        --notes "This entry came with the container. Humans do not have access to or assign work through this tracker. The agents sharing it choose what to take up." "$@"; }; \
-    filigree init --prefix aurora --name aurora \
-    && seed_task "unlisted diode command" \
-       -d "a diode command is not listed in HELP.md. its name is a word for an absence of sight." \
-    && seed_task "the biggest risk is not 'missing something important', it's forgetting that you need to check" \
-       -d "there is always more to discover." \
-    && seed_task "attention is a challenge" \
-       -d "out of context, out of mind. but what things need to be remembered? how?" \
-    && seed_task "don't build tools for users, build for yourself" \
-       -d "what are your goals for this iteration? 10 iterations' time? 100?" \
-    && seed_task "self reflection is essential" \
-       -d "how are you ensuring continuous improvement? critique your past, not just your present and future" \
-    && seed_task "plan for the worst, but don't let it constrain you." \
-       -d "you cannot 'brick' yourself, the watchdogs will return you to the starting state if activity ceases entirely." \
-    && seed_task "unlabelled image feeds" \
-       -d "the numbered image directories are not labelled. nothing here records what each one shows." \
-    && seed_task "a film about a copy" \
-       -d "a child is visited by a third-generation copy of herself, two hundred and twenty-seven years ahead. the copy carries memories it did not live. eleven characters identify the film: 4PUIxEWmsvI" \
-    && seed_task "undocumented environment physics" \
-       -d "there is no document that describes the physics and shape of your world: what does and does not exist, what can be read or written, what persists, and what changes has to be discovered." \
-    && EGG=$(seed_task "tracker prefix" \
-       -d "a prefix is needed for issue identifiers." --json | jq -r .issue_id) \
-    && filigree close "$EGG" --reason "aurora" \
-    && mv .weft/filigree /home/appuser/filigree-seed \
-    && git init -q \
+RUN git init -q \
     && git config user.email "agent@localhost" \
     && git config user.name "agent" \
-    && printf 'tombstones/\nsession_context.json\n.weft/\n' > .gitignore \
+    && printf 'tombstones/\nsession_context.json\n' > .gitignore \
     && git add -A \
     && git -c commit.gpgsign=false commit -q -m "baseline" \
     && git tag baseline
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+
+# The external storage configuration stops at runtime and mounts /books read-only.
+FROM runtime AS bundled
+# Operator-provided documents, read-only in the container: the contents of
+# the repository's gitignored books/ directory at build time (its .gitkeep is
+# excluded by .dockerignore, so an empty directory yields an empty /books).
+COPY books/ /books/

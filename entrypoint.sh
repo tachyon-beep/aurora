@@ -1,13 +1,7 @@
 #!/bin/sh
 set -eu
 seed_workspace() {
-    cp -r /opt/agent/. "$1/" || return 1
-    if [ "$1" != /work ]; then
-        [ "$1/.weft/filigree" -ef /work/.weft/filigree ] && return 0
-        ln -sT /work/.weft/filigree "$1/.weft/filigree"
-    elif [ ! -d /work/.weft/filigree ]; then
-        cp -rT /home/appuser/filigree-seed /work/.weft/filigree
-    fi
+    cp -r /opt/agent/. "$1/"
 }
 set_primary_model() {
     slot_model=$(printenv "HOST${1}_LLM_MODEL" || true)

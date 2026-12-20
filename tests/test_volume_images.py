@@ -1065,8 +1065,7 @@ def test_no_image_copies_the_host_volume_tooling() -> None:
         text = dockerfile.read_text(encoding="utf-8")
         for name in ("volume_images.py", "create_volume_image.sh"):
             assert name not in text, f"{dockerfile.name} names {name}"
-        allowed = "COPY scripts/install_local_wheels.py /tmp/install_local_wheels.py"
-        assert "scripts/" not in text.replace(allowed, ""), dockerfile.name
+        assert "scripts/" not in text, dockerfile.name
 
 
 @pytest.mark.parametrize("device", [GIB, GIB // 2])

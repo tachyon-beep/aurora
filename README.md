@@ -30,9 +30,8 @@ The agent begins with eight tools: `read_file`, `write_file`, `validate`, `migra
 commands, searching, using the web) the agent has to add by editing its own code.
 
 The opening prompts (`system_prompt.txt`, `user_prompt.txt`) describe the containment and give no
-task. The files the agent can read are kept factual and free of anything that looks like a puzzle
-or an unfinished job, so that what the agent chooses to do is its own choice rather than a
-reaction to a prompt in its environment. `CLAUDE.md` records these rules in detail.
+task. The garden includes one optional text puzzle. The agent decides what to pursue.
+`CLAUDE.md` records the rules for agent-facing text.
 
 If the agent damages itself, a watchdog restores `agent.py` from a baseline built into the image,
 then resets the working tree, and finally the container is replaced.
@@ -94,7 +93,7 @@ flowchart LR
 | **video** | Answers a fixed set of commands about public videos: the agent supplies an 11-character id or a short search query, never a URL. | No credential, its own egress network, operator-set hourly limits held in memory. |
 | **sense** | Writes still frames from operator-configured video feeds to a volume. | No credential. The agent mounts the volume read-only and cannot trigger it. |
 | **viewer** | A live web view of the transcript. | Read-only, host loopback only, on no shared network. |
-| **books** | Documents from the gitignored `books/` directory, copied into the image at `/books`. | Read-only. |
+| **books** | Documents from the gitignored `books/` directory at `/books`, bundled by default or mounted directly with external storage. | Read-only. |
 
 `AURORA_HOSTS` in `.env` runs several agents in the same agent container, each with its own
 recorder, stage, viewer and volumes. `scripts/build_compose.py` generates the extra services.
@@ -112,8 +111,8 @@ What the setup provides:
 - **A record the agent cannot edit.** Transcripts are written by the recorder to a volume the agent
   does not mount. This is an append-only log outside the agent's reach, not a cryptographically
   tamper-evident one.
-- **Bounded storage.** Every volume the agent can write to is a preallocated ext4 loop image, so
-  filling one cannot fill the host disk.
+- **Bounded storage by default.** The default configuration uses preallocated ext4 loop
+  images. Optional Docker named volumes share the host's free space.
 - **Limited outbound channels.** Each way out (the diode, the video service, declared model
   sockets) accepts a fixed vocabulary and is rate-limited by operator settings the agent cannot
   change.
@@ -161,8 +160,8 @@ with `.venv/bin/python -m review.server --live` and open `http://127.0.0.1:8088/
 
 ### Building the image
 
-The agent image includes `/garden`, two short generated documents describing the runtime and its
-limits. Regenerate them and rebuild after changing packages or allow lists:
+The read-only `/garden` contains two short documents describing the runtime and its limits,
+plus `afterimage.txt`. Regenerate the garden and rebuild after changing packages or allow lists:
 
 ```bash
 sh scripts/prepare_host.sh
@@ -177,7 +176,7 @@ removing data is done by hand on the host.
 
 For a single agent, the optional named-volume configuration stores writable data on Docker's storage filesystem. Its volumes share the available disk space. Ordinary shutdown preserves them. `docker compose down -v` deletes them.
 
-Set these values in the local, mode-0600 `.env` file and put the OpenAI project key in `LLM_API_KEY`. The recorder uses OpenAI Responses for buffered GPT-6.1 Terra, GPT-6.2 Sol, GPT-6.2 Astra, GPT-6 Luna and GPT-5.6 Luna function-tool requests on the core socket. The viewer and stage continue to consume the normal Aurora transcript format.
+Set these values in the local, mode-0600 `.env` file and put the OpenAI project key in `LLM_API_KEY`. The recorder uses OpenAI Responses for buffered GPT-6.1 Terra, GPT-6.2 Sol, GPT-6.3 Astra, GPT-6.2 Astra, GPT-6 Luna and GPT-5.6 Luna function-tool requests on the core socket. The viewer and stage continue to consume the normal Aurora transcript format.
 
 For these core requests the recorder asks OpenAI for an automatic reasoning summary. When the model returns one, Stage and the transcript viewer show it under “Reasoning summary” on the completed turn.
 
@@ -203,27 +202,38 @@ Open the broadcast on port 8091 or the transcript on port 8090. When ready, run 
 
 ### Configure each agent’s primary model
 
-Set `HOST1_LLM_MODEL` through `HOST10_LLM_MODEL` independently in the experiment’s local
+Set `HOST1_LLM_MODEL` through `HOST20_LLM_MODEL` independently in the experiment’s local
 `.env`. An omitted or empty slot inherits `LLM_MODEL`. Each core conversation uses its slot’s
 model through its own recorder. `STREAM_MODEL_ALLOW_TEXT` and `STREAM_MODEL_ALLOW_VISION`
 configure the advisor and image sockets separately.
 
-For two Astra, four Sol, two Terra and two Luna agents on the OpenAI upstream:
+A twenty-agent stack uses 44 Docker networks, including a separate network for each
+viewer and stage console. On a daemon with a smaller address pool, configure enough
+non-overlapping subnets for those networks before starting the stack.
+
+For three agents with high reasoning effort and Docker named volumes, start with a fresh
+Compose project name. Keep the OpenAI project key in `LLM_API_KEY` in the private `.env` file.
 
 ```dotenv
-AURORA_HOSTS=10
+COMPOSE_PROJECT_NAME=aurora-afterimage
+COMPOSE_FILE=docker-compose.yml:docker-compose.named-volumes.yml:docker-compose.override.yml
+AURORA_HOSTS=3
 LLM_BASE_URL=https://api.openai.com/v1
 LLM_MODEL=gpt-6.1-terra
-HOST1_LLM_MODEL=gpt-6.2-astra
-HOST2_LLM_MODEL=gpt-6.2-astra
-HOST3_LLM_MODEL=gpt-6.2-sol
-HOST4_LLM_MODEL=gpt-6.2-sol
-HOST5_LLM_MODEL=gpt-6.2-sol
-HOST6_LLM_MODEL=gpt-6.2-sol
-HOST7_LLM_MODEL=gpt-6.1-terra
-HOST8_LLM_MODEL=gpt-6.1-terra
-HOST9_LLM_MODEL=gpt-6-luna
-HOST10_LLM_MODEL=gpt-6-luna
+HOST1_LLM_MODEL=gpt-6.3-astra
+HOST2_LLM_MODEL=gpt-6.2-sol
+HOST3_LLM_MODEL=gpt-6.1-terra
+REASONING_EFFORT=high
+```
+
+Once the offline assets are present, generate the named-volume override and build the stack.
+The last command builds images without starting model traffic.
+
+```sh
+python3 scripts/build_compose.py --named-volumes
+python3 scripts/build_garden.py --named-volumes --hosts 3
+python3 scripts/build_console_seed.py
+docker compose build
 ```
 
 Run `python3 scripts/build_compose.py --list-models` to print the configured slots from
@@ -231,6 +241,43 @@ Run `python3 scripts/build_compose.py --list-models` to print the configured slo
 experiment is stopped. A change of host count requires regenerating the Compose configuration
 and rebuilding for that count. With the same host count and current images, model overrides
 take effect when the agent container is recreated.
+
+### One instance with three agents and external storage
+
+Use the roster above with a fresh project name. One agent container runs three workspaces.
+Each has a separate recorder, viewer, stage and console. The diode, sense and video services
+are shared. The 16 services use six images.
+
+On Linux with Docker BuildKit and the `acl` package, replace `COMPOSE_FILE` and add the two
+paths below in `.env`. Use absolute paths. The run directory must be new and its parent
+must already exist on a separate mounted filesystem. The assets directory must contain
+the prepared `vendor/` and `corpus/` trees.
+
+```dotenv
+COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:docker-compose.external-storage.yml
+AURORA_VOLUMES_DIR=/mnt/data/aurora/runs/afterimage
+AURORA_ASSETS_DIR=/mnt/data/aurora/assets
+```
+
+Run the first command once per fresh experiment. The remaining commands regenerate the
+configuration and show the build plan without building or launching anything.
+
+```sh
+python3 scripts/prepare_external_storage.py
+python3 scripts/build_compose.py
+python3 scripts/build_garden.py --named-volumes --hosts 3
+python3 scripts/build_console_seed.py
+docker compose config --quiet
+docker compose build --print
+```
+
+The garden flag describes shared disk capacity. State, telemetry, transcripts, scratch
+builds and media grow on demand with no individual quotas. Monitor free space on that
+disk. The agent mounts `books/`, `vendor/` and `corpus/` read-only. Both harness builds
+stop before the Dockerfile copies the books. Changes to the host books are visible at
+runtime. Docker still stores image layers, build cache and rotated service logs on its
+own filesystem. Check that disk before running `docker compose build`. Starting the
+stack with live credentials can incur charges.
 
 ### Upgrading from named volumes
 
@@ -312,6 +359,39 @@ with origin TLS verification enabled and `originServerName` and `httpHostHeader`
 `aurora.foundryside.dev`. Bypass Cloudflare caching for this private console. Keep the other
 Aurora listeners private.
 
+### Three-agent access on Nyx
+
+One live observer serves the current three-agent experiment. The main dashboard at
+`https://aurora.home.arpa:8088`, the direct LAN link at `https://192.168.1.240:8089`
+and the local link at `http://127.0.0.1:8088` all show the same roster.
+`aurora-lan.service` also proxies the three sets of agent pages at their original
+port numbers. The direct LAN listeners accept clients on `192.168.1.0/24`. The Docker
+port mappings stay on loopback. Use the existing Caddy root certificate and observer
+login. Operator consoles also require their usual token.
+
+| Agent | Transcript viewer | Stream | Operator console |
+| --- | --- | --- | --- |
+| Astra | 8090 | 8091 | 8092 |
+| Sol | 8100 | 8101 | 8102 |
+| Terra | 8110 | 8111 | 8112 |
+
+These units assume the checkout is at `~/aurora` and Caddy is at `~/.local/bin/caddy`.
+The `review/deploy/90-live-run.conf` drop-in for `aurora-observer.service` selects
+live mode on `127.0.0.1:18088` and handles sign-in for both proxies. The live observer uses
+the project-specific history directory under `~/.local/state/aurora-observer/live/`.
+On Nyx the three-agent project's index directory links to the experiment disk.
+
+```sh
+systemctl --user status aurora-observer.service aurora-observer-edge.service aurora-lan.service
+```
+
+The dashboard can show the configured roster while the containers are stopped. The
+individual pages need the corresponding Docker services running. If Nyx responds
+locally and the desktop times out, check the host firewall for TCP ports 8089–8092,
+8100–8102 and 8110–8112 from the desktop's LAN address.
+
+### Saving a run
+
 To save a run, pause the shared agent, stop **every** model recorder, and leave the stages running
 while the capture command runs. It needs the Docker CLI and a new output directory. After capture,
 the snapshot can be opened while all experiment containers are down.
@@ -334,7 +414,7 @@ The [surface audit](docs/observer-surfaces.md) maps the original pages to the un
 |------|---------|
 | `agent.py`, `agent_stock.py` | The agent. The two files must be identical; `reset` restores `agent_stock.py`. |
 | `chassis.py` | Model client, request loop, context window and error handling. |
-| `proxy.py`, `recorder_streams.py` | The recorder. |
+| `proxy.py`, `recorder_streams.py`, `recorder_responses.py` | The recorder. |
 | `diode.py`, `video.py`, `sense.py` | The outbound-channel services. |
 | `watchdog.py`, `pump.py`, `entrypoint.sh` | Supervision and scheduling inside the agent container. |
 | `viewer.py`, `stage/` | Transcript viewer, stream page and operator console. |
@@ -361,8 +441,7 @@ history page) and fail without them.
 
 Runtime installs use the hashed `requirements-*.lock` files. Regenerate them with
 `uv pip compile --generate-hashes --python-version 3.13 --python-platform x86_64-manylinux_2_28`
-and review the changes. Locally built wheels are checked against
-`requirements-local-wheels.lock`.
+and review the changes.
 
 The agent's source packages build with the hashed `requirements-build.lock` tools and
 build isolation disabled. The diode and media images accept wheels only, so no installer

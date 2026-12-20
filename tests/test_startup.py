@@ -254,40 +254,30 @@ def test_every_further_host_seeds_its_console_only_when_absent() -> None:
     assert '[ -e "/llm/console$n/console.json" ]' in script
 
 
-def test_restored_peer_sees_the_same_filigree_store(tmp_path) -> None:
+def test_new_and_restored_workspaces_copy_the_stock_tree_without_tracker(tmp_path) -> None:
     image = tmp_path / "image"
-    (image / ".weft").mkdir(parents=True)
-    primary = tmp_path / "work"
-    primary.mkdir()
-    seed = tmp_path / "filigree-seed"
-    seed.mkdir()
-    (seed / "record").write_text("stock")
-
+    (image / ".git").mkdir(parents=True)
+    (image / ".git/HEAD").write_text("baseline")
+    (image / "agent.py").write_text("stock")
     setup = _read("entrypoint.sh").split("set_primary_model() {", 1)[0]
-    setup = setup.replace("/work", str(primary))
-    setup = setup.replace("/opt/agent", str(image)).replace(
-        "/home/appuser/filigree-seed", str(seed)
-    )
+    setup = setup.replace("/work", str(tmp_path / "work")).replace("/opt/agent", str(image))
 
-    peer = tmp_path / "peer"
-    for expected in ("stock", "peer edit"):
-        peer.mkdir()
-        subprocess.run(
-            [
-                "sh",
-                "-ec",
-                setup + 'seed_workspace "$1"; seed_workspace "$2"',
-                "sh",
-                str(primary),
-                str(peer),
-            ],
-            check=True,
-        )
-        store = peer / ".weft" / "filigree"
-        assert store.samefile(primary / ".weft" / "filigree")
-        assert (store / "record").read_text() == expected
-        (store / "record").write_text("peer edit")
-        shutil.rmtree(peer)
+    def seed(work):
+        work.mkdir()
+        subprocess.run(["sh", "-ec", setup + 'seed_workspace "$1"', "sh", str(work)], check=True)
+        assert sorted(path.name for path in work.iterdir()) == [".git", "agent.py"]
+        assert (work / ".git/HEAD").read_text() == "baseline"
+        assert (work / "agent.py").read_text() == "stock"
+
+    primary = tmp_path / "work"
+    peer = tmp_path / "work2"
+    seed(primary)
+    (primary / "agent.py").write_text("primary edit")
+    seed(peer)
+    (peer / "agent.py").write_text("peer edit")
+    shutil.rmtree(peer)
+    seed(peer)
+    assert (primary / "agent.py").read_text() == "primary edit"
 
 
 def test_the_further_host_loops_run_before_the_handoff_to_host_one() -> None:

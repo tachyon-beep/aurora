@@ -114,7 +114,9 @@ done
         assert recorder["STREAM_MODEL_ALLOW_VISION"] == env["STREAM_MODEL_ALLOW_VISION"]
 
 
-@pytest.mark.parametrize("primary", ["gpt-6-luna", "gpt-5.6-luna", *sorted(set(ROSTER[:-2]))])
+@pytest.mark.parametrize(
+    "primary", ["gpt-6.3-astra", "gpt-6-luna", "gpt-5.6-luna", *sorted(set(ROSTER[:-2]))]
+)
 def test_mixed_roster_core_function_calls_preserve_primary_model_and_reasoning(primary):
     body = {
         "model": primary,

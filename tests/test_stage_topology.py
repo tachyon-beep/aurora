@@ -189,8 +189,6 @@ def _sense_block(text):
 
 
 def test_the_agent_mounts_sense_read_only():
-    text = _read("docker-compose.yml")
-    assert "- ${AURORA_VOLUMES_DIR:-./volumes}/sense:/sense:ro" in _agent_block(text)
     assert (SENSE_SOURCE, "/sense", True) in _mounts("agent")
     assert "/sense" in _read("Dockerfile")
 
@@ -198,7 +196,6 @@ def test_the_agent_mounts_sense_read_only():
 def test_the_stage_mounts_sense_read_only():
     text = _read("docker-compose.yml")
     stage = text.split("\n  stage:\n")[1].split("\n  cloudflared:\n")[0]
-    assert "- ${AURORA_VOLUMES_DIR:-./volumes}/sense:/sense:ro" in stage
     assert (SENSE_SOURCE, "/sense", True) in _mounts("stage")
     assert "SENSE_DIR: /sense" in stage
 

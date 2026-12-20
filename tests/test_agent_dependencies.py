@@ -1,13 +1,9 @@
-import subprocess
-import hashlib
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
 from packaging.requirements import Requirement
-
-from scripts.install_local_wheels import install
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -49,7 +45,6 @@ EXPECTED_PACKAGES = [
     "hy",
     "jplephem",
     "model2vec",
-    "filigree",
     "pypdf",
     "duckdb",
     "skyfield",
@@ -88,9 +83,11 @@ def test_agent_dependency_manifest_is_exact() -> None:
     assert _requirements() == EXPECTED_PACKAGES
 
 
-def test_agent_package_locks_exclude_loomweave_and_its_plugins():
-    for name in ("requirements-agent.lock", "requirements-local-wheels.lock"):
-        assert "loomweave" not in (ROOT / name).read_text().lower()
+def test_image_locks_exclude_retired_tools_and_plugins():
+    for lock in ROOT.glob("requirements-*.lock"):
+        contents = lock.read_text().lower()
+        for tool in ("loomweave", "filigree"):
+            assert tool not in contents, lock.name
 
 
 @pytest.mark.parametrize(
@@ -126,63 +123,15 @@ def test_every_runtime_pip_install_requires_hashes():
         text = (ROOT / name).read_text().replace("\\\n", " ")
         installs = [line for line in text.splitlines() if "pip install" in line]
         assert installs and all("--require-hashes" in line and ".lock" in line for line in installs)
-    text = (ROOT / "Dockerfile").read_text()
-    assert text.index("python /tmp/install_local_wheels.py") < text.index("pip install")
 
 
 def test_source_builds_cannot_resolve_an_unhashed_build_environment():
     text = (ROOT / "Dockerfile").read_text()
     assert "--only-binary=:all: --require-hashes -r /tmp/requirements-build.lock" in text
     assert text.index("requirements-build.lock \\\n") < text.index("--no-build-isolation")
-    assert '--no-build-isolation --require-hashes -r /tmp/requirements-agent.lock' in text
+    assert "--no-build-isolation --require-hashes -r /tmp/requirements-agent.lock" in text
     for name in ("Dockerfile.diode", "Dockerfile.sense", "Dockerfile.video"):
         assert "--only-binary=:all: --require-hashes" in (ROOT / name).read_text()
-
-
-def test_optional_local_wheels_are_skipped_when_absent(tmp_path, monkeypatch):
-    manifest = tmp_path / "manifest"
-    manifest.write_text("example-1-py3-none-any.whl " + "0" * 64 + "\n")
-    calls = []
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(a))
-    install(tmp_path / "missing", manifest)
-    assert not calls
-
-
-@pytest.mark.parametrize("kind", ["tampered", "unreviewed"])
-def test_invalid_local_wheel_refuses_before_any_installer(tmp_path, monkeypatch, kind):
-    wheel_dir = tmp_path / "wheels"
-    wheel_dir.mkdir()
-    name = "example-1-py3-none-any.whl"
-    (wheel_dir / (name if kind == "tampered" else "other-1-py3-none-any.whl")).write_bytes(b"bad")
-    manifest = tmp_path / "manifest"
-    manifest.write_text(name + " " + "0" * 64 + "\n")
-    calls = []
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(a))
-    with pytest.raises(ValueError):
-        install(wheel_dir, manifest)
-    assert not calls
-
-
-def test_reviewed_local_wheel_keeps_override_and_is_hash_checked(tmp_path, monkeypatch):
-    wheel_dir = tmp_path / "wheels"
-    wheel_dir.mkdir()
-    wheel = wheel_dir / "example-1-py3-none-any.whl"
-    wheel.write_bytes(b"reviewed local source")
-    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
-    manifest = tmp_path / "manifest"
-    manifest.write_text(wheel.name + " " + digest + "\n")
-    calls = []
-
-    def run(command, **kwargs):
-        calls.append(command)
-        assert kwargs["check"] is True
-        assert "--no-deps" in command and "--require-hashes" in command
-        lock = Path(command[-1]).read_text()
-        assert wheel.as_uri() in lock and f"--hash=sha256:{digest}" in lock
-
-    monkeypatch.setattr(subprocess, "run", run)
-    install(wheel_dir, manifest)
-    assert len(calls) == 1
 
 
 def test_failed_registry_install_fails_layer_and_does_not_hide_failure(tmp_path):
@@ -196,12 +145,3 @@ def test_failed_registry_install_fails_layer_and_does_not_hide_failure(tmp_path)
         path.chmod(0o755)
     result = subprocess.run(["sh", "-c", body], env={"PATH": str(bins) + ":/usr/bin:/bin"})
     assert result.returncode == 7
-
-
-def test_local_override_versions_match_registry_lock():
-    locked = (ROOT / "requirements-agent.lock").read_text()
-    for line in (ROOT / "requirements-local-wheels.lock").read_text().splitlines():
-        filename, digest = line.split()
-        name, version, *_parts = filename.split("-")
-        assert f"{name.replace('_', '-')}=={version}" in locked
-        assert re.fullmatch(r"[a-f0-9]{64}", digest)

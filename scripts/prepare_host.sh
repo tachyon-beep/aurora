@@ -14,6 +14,14 @@
 set -u
 
 REPO_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+# External runs already have ordinary directories at the image mountpoints.
+# Do not allocate loop images or rebuild the offline libraries for them.
+if printf '%s\n' "${COMPOSE_FILE:-}" | grep -Fq 'docker-compose.external-storage.yml' ||
+    { [ -f "$REPO_DIR/.env" ] &&
+      grep -Eq '^[[:space:]]*(export[[:space:]]+)?COMPOSE_FILE=.*docker-compose\.external-storage\.yml' "$REPO_DIR/.env"; }; then
+    echo "External storage selected. Use scripts/prepare_external_storage.py once for a fresh run." >&2
+    exit 1
+fi
 REGISTRY="$REPO_DIR/volumes/vendor/registry"
 LISP_BUNDLE="$REPO_DIR/volumes/vendor/lisp/bundle.lisp"
 MODEL_WEIGHTS="$REPO_DIR/volumes/vendor/models/potion-base-8m/model.safetensors"

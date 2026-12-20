@@ -399,7 +399,7 @@ def test_only_the_read_only_vendor_and_corpus_trees_sit_outside_the_volumes_root
 
 
 @pytest.mark.parametrize("count", COUNTS)
-def test_the_sense_directory_is_a_short_bind_under_the_volumes_root(count: int) -> None:
+def test_the_sense_directory_is_a_bind_under_the_volumes_root(count: int) -> None:
     sense = [
         (name, source, read_only)
         for name, body in _stack(count).items()
@@ -412,3 +412,11 @@ def test_the_sense_directory_is_a_short_bind_under_the_volumes_root(count: int) 
         [("sense", f"{SOURCE_ROOT}/sense", False), ("agent", f"{SOURCE_ROOT}/sense", True)]
         + [(name, f"{SOURCE_ROOT}/sense", True) for name in stages]
     )
+
+
+@pytest.mark.parametrize("count", (1, 3))
+def test_missing_sense_directory_cannot_be_created_on_the_wrong_disk(count):
+    for body in _stack(count).values():
+        for entry, (_, target, _) in zip(body.get("volumes") or [], compose_text.mount_flags(body)):
+            if target == "/sense":
+                assert entry["bind"] == {"create_host_path": "false"}

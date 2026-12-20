@@ -1,4 +1,5 @@
-# Single-host deployment with ordinary Docker named volumes.
+# Host 1 uses ordinary Docker named volumes. Generate additional hosts with
+# scripts/build_compose.py --named-volumes and load the override last.
 services:
   recorder:
     volumes: !override

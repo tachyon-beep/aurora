@@ -24,5 +24,7 @@ session_context.json
 volumes
 .verify-*
 vendor/kitchen/target
-vendor/wheels/loomweave*.whl
+.weft/
+.filigree/
+vendor/wheels/
 books/.gitkeep

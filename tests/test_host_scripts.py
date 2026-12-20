@@ -983,6 +983,20 @@ class PreparedTree:
         return self.log.read_text(encoding="utf-8").splitlines()
 
 
+def test_external_storage_skips_all_preallocation(tmp_path) -> None:
+    tree = PreparedTree(tmp_path)
+    (tree.repo / ".env").write_text(
+        "COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:"
+        "docker-compose.external-storage.yml\n"
+    )
+
+    result = tree.run()
+
+    assert result.returncode == 1
+    assert "prepare_external_storage.py" in result.stderr
+    assert tree.calls() == []
+
+
 def test_prepare_host_creates_every_image_before_the_garden(tmp_path) -> None:
     tree = PreparedTree(tmp_path)
 

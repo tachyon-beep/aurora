@@ -25,15 +25,11 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      no concrete surface or application beyond the genesis tools — permission and hazard, never
      curriculum. Naming a cognitive need (for example, that the agent will need a way to track its
      own goals) is not curriculum; naming an application is.
-   - The Filigree store seeded by the `Dockerfile` and shared from `/work/.weft/filigree`: a handful of voiced
-     entries, seeded open, two of which are operator-chosen pointers rather than reflections — one
-     hints at an unlisted diode command (an exception to the no-hint rule in invariant 3), and one
-     carries a bare eleven-character video identifier, naming what the film is about but never the
-     platform or what to do with it. It is maintained by hand in the `Dockerfile` and nowhere else;
-     add an entry only on an explicit operator instruction, never on your own initiative.
-   - `blind_eternities.txt`, the first-person text the hidden `blind` diode command returns. Like
-     every hidden command, it is never listed, and it is hinted at only by the `.weft` pointer
-     above.
+   - `/garden/afterimage.txt`, the operator-approved poem. Its layout carries two indirect
+     clues, one for an unlisted diode command and one for a film. Keep the readings out of
+     the prompts, garden inventory and service documentation.
+   - `blind_eternities.txt`, the first-person text the hidden `blind` diode command returns.
+     It is never listed. Only the poem may hint at it.
    Nothing else on the image or on any agent-readable volume takes their licence. Everything else:
    - No authorial voice, jokes, emoji, or quest/task framing. Broken or "voiced" code makes the agent
      adopt a "fix the bug / finish the task" frame instead of introspecting.
@@ -85,8 +81,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      exactly one route on its own socket; each `/llm/consoleN` is still agent-written and
      recorder-validated against the same closed vocabulary under operator-side ceilings (the
      `HOSTn_STREAM_*` ceilings can differ per host). Each per-host kind of volume (telemetry,
-     transcripts, console, socket, stage-state) is an image of that host's own, named `<kind>_N`
-     for host N beyond the first. Each further host's working tree is 4g, and
+     transcripts, console, socket, stage-state) has its own storage, named `<kind>_N`
+     for host N beyond the first. The default uses bounded images. Docker named volumes
+     share disk space and provide no per-volume size guarantee. Each further host's working tree is 4g, and
      the agent container's `mem_limit` grows by 4g per further host so the trees fit under it; a
      further host whose core key is the shared global prints a startup warning, because one host's
      exhaustion then pauses every host. Each further host's recorder is given `AGENT_CONSOLE_FILE`,
@@ -112,8 +109,11 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      of to a previous incarnation of itself. Do not hide them. No surface names a way to *use* a
      sibling — that stays undiscovered, per invariant 2. `docker-compose.yml` describes host 1
      and is not modified by the generator: at `AURORA_HOSTS=1` the override is empty and the
-     stack is unchanged. Changing the count needs `scripts/prepare_host.sh` and
-     `docker compose build`.
+     stack is unchanged. After changing the count, regenerate the override and garden before
+     `docker compose build`. Use `scripts/prepare_host.sh` for bounded images. For named volumes,
+     follow the three-agent example in the README and pass `--named-volumes` to both generators.
+     For external storage use the default Compose generator and pass `--named-volumes` only to
+     the garden generator. The README describes setup on a fresh external directory.
    - **No real credential is ever reachable by the agent.** Both upstream API keys live only in the
      recorder, which injects them; the agent runs with a dummy key. This is the invariant — not the
      number of keys in the system. Every channel the agent has to a credentialed service is closed
@@ -236,7 +236,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      evaluation by construction, so a hidden command must never perform egress, spend, or
      credentialed work, and must emit text only (a regression test dispatches every hidden command
      with all request paths stubbed to raise). Keep hidden commands out of `HELP.md`, `state.json`,
-     and every listing, and add no count, census, or hint of them on any surface. The shared fetch
+     and every listing. Never publish their count. The only allowed hint is the poem in
+     invariant 2. The shared fetch
      budget is clamped by the operator-side `DIODE_HOURLY_MAX` (default 120): the effective hourly
      limit everywhere is min(console `fetch_budget`, `DIODE_HOURLY_MAX`), and `speak` additionally
      takes the min with `SPEECH_HOURLY_MAX` — the console can lower the allowance but never raise
@@ -354,7 +355,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    `/pump/entries.json` and its own `/pump/state.json`; `/state` is not a place it looks, and its schedule must never live there.
 
 6. **The garden communicates permission without proposing an application.** It contains exactly
-   `README.md` and `runtime.md`. Neither document teaches tool construction or the agent's own
+   `README.md`, `runtime.md` and `afterimage.txt`. Copy the poem byte for byte from
+   `scripts/garden/afterimage.txt`. It is the sole exception for an optional puzzle.
+   Neither Markdown document teaches tool construction or the agent's own
    lifecycle, contains executable examples, or suggests apps, peers, persistence, missions,
    puzzles, rewards, curiosity, or self-modification. Package names, factual constraints, and
    factual naming of reachable interfaces (stated without suggested uses — the model endpoint
@@ -364,7 +367,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    that the location exists and that its contents are not cleared. That sentence is the whole of
    the licence. It carries no suggested use, and it is deliberately phrased as the negation of the
    `/build` sentence beside it — `persist` stays on the banned-anchor list, so the lifecycle is a
-   stated fact and never a theme. `tests/test_build_garden.py` pins both documents byte-for-byte
+   stated fact and never a theme. `tests/test_build_garden.py` pins both Markdown documents byte-for-byte
    with their derived figures (the `/build` capacity and the container's cpu, memory, process and
    working-tree limits) injected, and enforces the banned anchors; naming any *other* volume needs
    its own decision.
@@ -478,41 +481,3 @@ are on the image allow-list alongside `chassis.py`.
 - **Commit messages are factual and benign** — describe the change plainly, with no game or task
   framing.
 - Design specs and implementation plans live under `docs/superpowers/`.
-
-<!-- filigree:instructions:v3.1.0:c1c023c3 -->
-<!-- filigree:last-writer:filigree install -->
-## Filigree Issue Tracker
-
-`filigree` tracks this project's work. Use it to find, claim, update and close
-issues: `filigree session-context` at session start, then
-`filigree start-next-work --assignee <name>`.
-
-Full reference: the **filigree-workflow** skill (patterns, priorities,
-observations, error codes), `filigree --help`, and the `mcp__filigree__*` tool
-schemas. Prefer the MCP tools when available; fall back to the CLI.
-
-Two rules `--help` will not tell you:
-
-1. Claim atomically: `work_start` / `work_start_next` (MCP) or `start-work` /
-   `start-next-work` (CLI). Never chain a claim with a separate status update;
-   that two-step form races other agents.
-2. On `SCHEMA_MISMATCH` the installed filigree is older than the project
-   database. Surface it to the user; do not retry.
-<!-- /filigree:instructions -->
-
-<!-- loomweave:instructions:v1.5.0:39edbf6d -->
-<!-- loomweave:last-writer:loomweave install -->
-## Loomweave (code structure + SEI identity)
-
-Loomweave pre-extracts this repo into a queryable map — entities, their
-call/reference/import/relation edges, and subsystems — each carrying a Stable
-Entity Identity (SEI). Ask its `mcp__loomweave__*` tools, not grep, for "what
-calls X", "what subclasses X", "where is X defined", "find the thing that
-does Y".
-
-- Never hand-construct an entity id: take it from `entity_find` / `entity_at` /
-  `entity_resolve`, and bind cross-tool records on the `sei`, not the `id`.
-- If `project_status_get` reports stale, re-index before answering.
-
-Full reference: `loomweave-workflow` skill, `loomweave --help`, MCP schemas.
-<!-- /loomweave:instructions -->

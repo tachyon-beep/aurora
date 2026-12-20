@@ -1,0 +1,29 @@
+# Load last, after the generated bind mounts. All directories must already
+# exist, so Docker cannot create replacements on the root disk.
+x-run-directory: ${AURORA_VOLUMES_DIR:?Set AURORA_VOLUMES_DIR to the prepared run directory}
+services:
+  agent:
+    build:
+      target: runtime
+    volumes:
+      - type: bind
+        source: ./books
+        target: /books
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_ASSETS_DIR:?Set AURORA_ASSETS_DIR}/vendor
+        target: /vendor
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_ASSETS_DIR:?Set AURORA_ASSETS_DIR}/corpus
+        target: /corpus
+        read_only: true
+        bind:
+          create_host_path: false
+  recorder:
+    build:
+      target: runtime

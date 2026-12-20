@@ -4,7 +4,14 @@ import json
 
 CHAT_URL = "https://api.openai.com/v1/chat/completions"
 RESPONSES_URL = "https://api.openai.com/v1/responses"
-MODELS = ("gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna", "gpt-5.6-luna")
+MODELS = (
+    "gpt-6.3-astra",
+    "gpt-6.1-terra",
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+    "gpt-6-luna",
+    "gpt-5.6-luna",
+)
 
 
 def applies(stream, url, body):

@@ -62,7 +62,8 @@ def test_verifier_checks_the_workshop_and_state_contract():
     text = _script()
     for phrase in (
         "agent has the workshop runtime packages",
-        "garden contains only two read-only documents",
+        "garden contains only three read-only documents",
+        "retired tools and workspace metadata are absent",
         "agent state starts empty and is writable",
         "state survives tracked-code recovery",
         "state survives agent container recreation without executing stored code",

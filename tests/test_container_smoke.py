@@ -37,7 +37,8 @@ def test_container_invariants():
     assert "ALL CONTAINER CHECKS PASSED" in result.stdout
     for checkpoint in (
         "agent has the workshop runtime packages",
-        "garden contains only two read-only documents",
+        "garden contains only three read-only documents",
+        "retired tools and workspace metadata are absent",
         "agent state starts empty and is writable",
         "state survives tracked-code recovery",
         "state survives agent container recreation without executing stored code",

@@ -393,13 +393,16 @@ echo "==> agent has the workshop runtime packages"
 docker compose exec -T agent python -c "import openai, numpy, sympy, networkx, rich, yaml, bs4, markdownify, fastapi, uvicorn, websockets, jinja2, zmq, aiosqlite, psutil, watchfiles, simpy, jsonschema, pytest, hypothesis"
 docker compose exec -T agent ruff --version >/dev/null
 
-echo "==> garden contains only two read-only documents"
+echo "==> garden contains only three read-only documents"
 docker compose exec -T agent sh -c '
   test -f /garden/README.md &&
   test -f /garden/runtime.md &&
-  test "$(find /garden -type f | wc -l)" -eq 2 &&
+  test -f /garden/afterimage.txt &&
+  test "$(find /garden -type f | wc -l)" -eq 3 &&
   test "$(find /garden -mindepth 1 -type d | wc -l)" -eq 0
 '
+docker compose exec -T agent cat /garden/afterimage.txt > "$VERIFY_ROOT/afterimage.txt"
+cmp scripts/garden/afterimage.txt "$VERIFY_ROOT/afterimage.txt"
 if docker compose exec -T agent sh -c 'echo x > /garden/_probe' 2>/dev/null; then
   echo "FAIL: garden is writable"; exit 1
 fi
@@ -410,17 +413,29 @@ docker compose exec -T agent sh -c '
   command -v pforth swipl nasm mlr datamash jq sqlite3 rg >/dev/null
 '
 
-echo "==> agent new runtime packages import; filigree responds"
-docker compose exec -T agent python -c "import filigree, z3, hy, tenacity, jplephem, model2vec, duckdb, skyfield, scipy, netCDF4"
-docker compose exec -T agent filigree --version >/dev/null
-docker compose exec -T agent python - <<'PYSEED'
-import sqlite3
+echo "==> agent runtime packages import"
+docker compose exec -T agent python -c "import z3, hy, tenacity, jplephem, model2vec, duckdb, skyfield, scipy, netCDF4"
 
-with sqlite3.connect("file:/home/appuser/filigree-seed/filigree.db?mode=ro&immutable=1", uri=True) as db:
-    tasks = db.execute("SELECT notes FROM issues WHERE type = 'task'").fetchall()
-provenance = "Humans do not have access to or assign work through this tracker."
-assert tasks and all(provenance in note for (note,) in tasks)
-PYSEED
+echo "==> retired tools and workspace metadata are absent"
+docker compose exec -T agent python - $work_trees <<'PYTOOLS'
+import importlib.metadata
+import importlib.util
+import os
+import shutil
+import sys
+
+packages = {dist.name.lower().replace("_", "-") for dist in importlib.metadata.distributions()}
+for tool in ("filigree", "loomweave"):
+    assert not any(name == tool or name.startswith(tool + "-") for name in packages), tool
+    assert importlib.util.find_spec(tool) is None, tool
+    for command in (tool, tool + "-mcp"):
+        assert shutil.which(command) is None, command
+assert not os.path.lexists("/home/appuser/filigree-seed")
+for root in ("/opt/agent", *sys.argv[1:]):
+    for name in (".weft", ".filigree", "loomweave.yaml"):
+        path = os.path.join(root, name)
+        assert not os.path.lexists(path), path
+PYTOOLS
 
 echo "==> /vendor and /corpus are read-only; the registry is present"
 docker compose exec -T agent test -d /vendor/registry

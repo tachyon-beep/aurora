@@ -1,4 +1,4 @@
-"""Build the read-only two-document garden copied into the agent image."""
+"""Build the read-only garden copied into the agent image."""
 
 import argparse
 import os
@@ -150,6 +150,7 @@ def _write_documents(
 ) -> None:
     """Write the complete garden into a staging directory."""
     staging.mkdir()
+    shutil.copyfile(REPO_ROOT / "scripts/garden/afterimage.txt", staging / "afterimage.txt")
     (staging / "README.md").write_text(README_TEXT, encoding="utf-8")
     (staging / "runtime.md").write_text(
         render_runtime(requirements_path, build_gib, limits_sentence), encoding="utf-8"
@@ -225,8 +226,7 @@ def main(argv: list[str] | None = None) -> None:
     --build-gib states the /build capacity instead of reading the backing image
     or the environment, and --hosts derives the container limits for that host
     count instead of reading the environment file. Given both, the garden is
-    derived from the tracked requirements-agent.txt and docker-compose.yml
-    alone.
+    derived from tracked inputs alone.
     """
     parser = argparse.ArgumentParser(prog="build_garden.py", description=__doc__)
     parser.add_argument(

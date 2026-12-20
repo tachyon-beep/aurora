@@ -14,7 +14,8 @@ are defined by `Dockerfile*` and `docker-compose.yml`.
 - `.venv/bin/python -m pytest -q --ignore=tests/test_container_smoke.py` runs the host test suite.
 - `.venv/bin/ruff format . && .venv/bin/ruff check .` formats and lints all Python code.
 - `sh scripts/prepare_host.sh && docker compose build` provisions ignored host artifacts, regenerates
-  the garden, and builds images.
+  the garden, and builds images for bounded storage. If `COMPOSE_FILE` includes
+  `docker-compose.external-storage.yml`, follow the README external storage instructions.
 - `docker compose up` starts the stack; run `scripts/verify_container.sh` only in a checkout with no `.env`,
   under its own sanitized environment, never beside the live stack. The container smoke test
   requires Docker and `AURORA_CONTAINER_SMOKE=1`.
@@ -41,8 +42,3 @@ Follow the prevailing `<type>: <imperative summary>` style (`feat:`, `fix:`, `te
 `build:`). Keep messages factual and benign. Pull requests should explain the rationale, identify
 containment or credential effects, link the issue, and list exact verification commands. Include
 screenshots for `stage/` or `site/` changes. Never commit `.env` or expose credentials to the agent.
-
-## Agent Workflow
-
-Use Filigree to claim tracked work atomically. Use Loomweave for code-structure queries, taking
-entity IDs from its lookup tools and refreshing a stale index before relying on results.
