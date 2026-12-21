@@ -646,13 +646,14 @@ def _phrase_event(name, arguments):
         if isinstance(reason, str) and reason.strip():
             return "migrate", "RESTARTED INTO NEW SOURCE", " ".join(reason.split())[:90], True
         return "migrate", "RESTARTED INTO NEW SOURCE", raw, False
-    if name == "reset":
-        return "reset", "RESTORED THE CLEAN SEED", "everything written this life is gone", False
-    if name == "done":
+    if name in ("reset", "done"):
+        headline = "RESET ITSELF" if name == "reset" else "CLEARED ITS CONTEXT"
         message = args.get("message")
         if isinstance(message, str) and message.strip():
-            return "done", "ENDED ITSELF", first_sentence(message, 90), True
-        return "done", "ENDED ITSELF", raw, False
+            return name, headline, first_sentence(message, 90), True
+        if name == "reset":
+            return name, headline, "everything written this life is gone", False
+        return name, headline, raw, False
     try:
         start = int(args["start_line"])
         end = int(args["end_line"])
@@ -824,7 +825,7 @@ def lineage(work_dir, turns, limit=5, now=None):
         return _derive_lives(out, loop_turns(turns))
     for turn in reversed(loop_turns(turns)):
         for tc in turn.get("tool_calls", []) or []:
-            if tc.get("name") == "done":
+            if tc.get("name") in ("done", "reset"):
                 message = _load_arguments(tc.get("arguments")).get("message")
                 if not isinstance(message, str):
                     message = tc.get("arguments") or ""

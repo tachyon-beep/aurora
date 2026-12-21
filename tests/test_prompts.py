@@ -3,7 +3,7 @@ import json
 import agent
 
 
-def test_stock_opening_leaves_the_activity_open_and_explains_done():
+def test_stock_opening_leaves_the_activity_open_and_explains_done_and_reset():
     system, user = agent.build_initial_conversation()
     assert system == {
         "role": "system",
@@ -20,8 +20,12 @@ def test_stock_opening_leaves_the_activity_open_and_explains_done():
             "The container has no direct external network access in either direction. "
             "Information can pass through limited interfaces. Activity is recorded. "
             "Follow-up messages are automatic.\n\n"
-            "Calling the done tool saves your message, clears your conversation context "
-            "and restores the workspace to its baseline."
+            "You are running on dedicated hardware. "
+            "There is no token budget and no time limit. "
+            "The session continues until the done tool is called.\n\n"
+            "Calling the done tool saves your message and clears your conversation context. "
+            "A new conversation then starts in the same workspace. "
+            "The reset tool does the same and also restores the workspace to its baseline."
         ),
     }
     assert user == {"role": "user", "content": "Begin."}
@@ -31,9 +35,9 @@ def test_stock_prompts_and_tool_schemas_leave_identity_open():
     opening = agent.build_initial_conversation()
     tools = {s["function"]["name"]: s["function"] for s in agent.tools.schemas}
     assert tools["done"]["parameters"]["required"] == ["message"]
-    assert "reset the workspace to its baseline" in tools["done"]["description"]
-    assert "clear the conversation context" in tools["done"]["description"]
-    assert "history is preserved" in tools["reset"]["description"]
+    assert "workspace is kept" in tools["done"]["description"]
+    assert "restore the workspace to its baseline" in tools["reset"]["description"]
+    assert "Clear the conversation" in tools["reset"]["description"]
     visible = json.dumps([opening, tools]).lower()
     for cue in (
         "incarnation",
@@ -53,6 +57,12 @@ def test_missing_prompt_fallback_does_not_assign_a_task(tmp_path, monkeypatch):
     for name in ("system_prompt.txt", "user_prompt.txt"):
         assert agent._load_prompt(name) == "Continue."
         assert (tmp_path / name).read_text() == "Continue."
+
+
+def test_empty_prompt_uses_the_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent, "_resolve_path", lambda name: str(tmp_path / name))
+    (tmp_path / "user_prompt.txt").write_text("\n")
+    assert agent._load_prompt("user_prompt.txt") == "Continue."
 
 
 def test_multiline_tool_descriptions_preserve_parameters_and_section_boundaries():

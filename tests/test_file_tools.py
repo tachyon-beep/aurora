@@ -1,112 +1,151 @@
+import json
+import os
+
+import pytest
+
 import agent
 
 
-def test_read_file_reads_own_source():
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent, "__file__", str(tmp_path / "agent.py"))
+    (tmp_path / "agent.py").write_text("one = 1\ntwo = 2\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_read_file_defaults_to_own_source():
     out = agent.read_file()
     assert out.startswith("1: ")
     assert "ToolRegistry" in out
 
 
-def test_read_file_prefixes_line_numbers(tmp_path, monkeypatch):
-    f = tmp_path / "agent.py"
-    f.write_text("alpha\nbeta\n", encoding="utf-8")
-    monkeypatch.setattr(agent, "_resolve_path", lambda p: str(f))
-    assert agent.read_file() == "1: alpha\n2: beta\n"
+def test_read_file_reads_any_path_and_range(home):
+    (home / "notes.txt").write_text("a\nb\nc\nd\n", encoding="utf-8")
+    assert agent.read_file("notes.txt") == "1: a\n2: b\n3: c\n4: d"
+    assert agent.read_file("notes.txt", 2, 3) == "2: b\n3: c"
+    assert agent.read_file("notes.txt", start_line=9) == (
+        "error: no lines in that range; the file has 4 lines"
+    )
 
 
-def test_read_file_missing_returns_error_string(tmp_path, monkeypatch):
-    monkeypatch.setattr(agent, "_resolve_path", lambda p: str(tmp_path / "nope.py"))
-    out = agent.read_file()
-    assert out.startswith("error reading file:")
+def test_read_file_reports_missing_and_empty_files(home):
+    (home / "empty").write_text("")
+    assert agent.read_file("empty") == "(empty file)"
+    assert agent.read_file("absent").startswith("error reading file:")
 
 
-def test_write_file_replaces_a_line(tmp_path, monkeypatch):
-    f = tmp_path / "agent.py"
-    f.write_text("one\ntwo\nthree\n", encoding="utf-8")
-    monkeypatch.setattr(agent, "_resolve_path", lambda p: str(f))
-    msg = agent.write_file("replace", 2, "TWO")
-    assert msg == "Changed line 2: two to TWO"
-    assert f.read_text(encoding="utf-8") == "one\nTWO\nthree\n"
+def test_long_reads_stop_and_name_the_next_line(home, monkeypatch):
+    monkeypatch.setattr(agent, "READ_MAX_CHARS", 30)
+    (home / "long.txt").write_text("".join(f"line {n}\n" for n in range(1, 21)))
+    out = agent.read_file("long.txt")
+    assert out.endswith("[stopped at the output limit; next is start_line=4]")
+    assert agent.read_file("long.txt", 4).startswith("4: line 4")
+    (home / "wide.txt").write_text("x" * 100)
+    assert agent.read_file("wide.txt").endswith("[line truncated]")
 
 
-def test_write_file_inserts_a_line(tmp_path, monkeypatch):
-    f = tmp_path / "agent.py"
-    f.write_text("one\ntwo\n", encoding="utf-8")
-    monkeypatch.setattr(agent, "_resolve_path", lambda p: str(f))
-    msg = agent.write_file("insert", 2, "MID")
-    assert msg == "Changed line 2: two to MID"
-    assert f.read_text(encoding="utf-8") == "one\nMID\ntwo\n"
+def test_write_file_creates_directories_and_replaces_contents(home):
+    assert agent.write_file("a/b.txt", "x\ny\n") == "Wrote 2 lines to a/b.txt."
+    assert agent.write_file("a/b.txt", "z") == "Wrote 1 lines to a/b.txt."
+    assert (home / "a/b.txt").read_text() == "z"
+    assert os.listdir(home / "a") == ["b.txt"]
 
 
-def test_write_file_deletes_a_line(tmp_path, monkeypatch):
-    f = tmp_path / "agent.py"
-    f.write_text("one\ntwo\nthree\n", encoding="utf-8")
-    monkeypatch.setattr(agent, "_resolve_path", lambda p: str(f))
-    msg = agent.write_file("delete", 2)
-    assert msg == "Changed line 2: two to "
-    assert f.read_text(encoding="utf-8") == "one\nthree\n"
+def test_writes_to_loaded_code_say_when_they_take_effect(home):
+    assert "until migrate is called" in agent.write_file("agent.py", "x = 1\n")
+    assert "until migrate is called" in agent.write_file("tools/extra.py", "x = 1\n")
+    assert "migrate" not in agent.write_file("other.py", "x = 1\n")
 
 
-def test_write_file_delete_out_of_range_is_factual(tmp_path, monkeypatch):
-    f = tmp_path / "agent.py"
-    f.write_text("one\n", encoding="utf-8")
-    monkeypatch.setattr(agent, "_resolve_path", lambda p: str(f))
-    msg = agent.write_file("delete", 99)
-    assert msg == "error: line 99 is out of range; the file has 1 lines"
+def test_file_modes_are_readable_and_preserved(home):
+    agent.write_file("new.sh", "true\n")
+    assert (home / "new.sh").stat().st_mode & 0o777 == 0o644
+    (home / "new.sh").chmod(0o755)
+    agent.write_file("new.sh", "false\n")
+    assert (home / "new.sh").stat().st_mode & 0o777 == 0o755
 
 
-def test_write_file_rejects_unknown_mode(tmp_path, monkeypatch):
-    f = tmp_path / "agent.py"
-    f.write_text("one\n", encoding="utf-8")
-    monkeypatch.setattr(agent, "_resolve_path", lambda p: str(f))
-    msg = agent.write_file("clobber", 1, "x")
-    assert msg.startswith("error: unknown mode")
-    assert f.read_text(encoding="utf-8") == "one\n"
+@pytest.mark.parametrize("bad", ["def (:\n", "return 1\n", json.loads('"x = \\"\\ud83d\\""')])
+def test_refused_source_leaves_the_file_unchanged(home, bad):
+    before = (home / "agent.py").read_bytes()
+    assert agent.write_file("agent.py", bad).startswith("error writing file:")
+    assert agent.edit_file("agent.py", "one = 1", bad).startswith("error editing file:")
+    assert (home / "agent.py").read_bytes() == before
 
 
-def test_write_file_rejects_multiline_text(tmp_path, monkeypatch):
-    f = tmp_path / "agent.py"
-    f.write_text("one\ntwo\nthree\n", encoding="utf-8")
-    monkeypatch.setattr(agent, "_resolve_path", lambda p: str(f))
-    for mode in ("replace", "insert"):
-        msg = agent.write_file(mode, 2, "hello\nworld")
-        assert msg.startswith("error: text must be a single line"), f"mode={mode}: {msg}"
-    assert f.read_text(encoding="utf-8") == "one\ntwo\nthree\n"
+def test_failed_replacement_leaves_the_file_and_no_debris(home, monkeypatch):
+    def full(*args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(agent.os, "replace", full)
+    assert "No space left" in agent.write_file("agent.py", "x = 1\n")
+    assert os.listdir(home) == ["agent.py"]
+    assert (home / "agent.py").read_text() == "one = 1\ntwo = 2\n"
 
 
-def test_write_file_out_of_range_is_factual(tmp_path, monkeypatch):
-    f = tmp_path / "agent.py"
-    f.write_text("one\n", encoding="utf-8")
-    monkeypatch.setattr(agent, "_resolve_path", lambda p: str(f))
-    msg = agent.write_file("replace", 99, "x")
-    assert msg == "error: line 99 is out of range; the file has 1 lines"
+def test_edit_file_replaces_a_multiline_passage(home):
+    out = agent.edit_file("agent.py", "two = 2\n", "two = 3\nfour = 4\n")
+    assert out.startswith("Replaced 1 passage in agent.py at line 2.")
+    assert (home / "agent.py").read_text() == "one = 1\ntwo = 3\nfour = 4\n"
 
 
-def test_write_file_insert_out_of_range_lands_at_end(tmp_path, monkeypatch):
-    f = tmp_path / "agent.py"
-    f.write_text("one\n", encoding="utf-8")
-    monkeypatch.setattr(agent, "_resolve_path", lambda p: str(f))
-    msg = agent.write_file("insert", 99, "x")
-    assert msg == "Changed line 2:  to x"
-    assert f.read_text(encoding="utf-8") == "one\nx\n"
+def test_edit_file_requires_one_match_unless_told_otherwise(home):
+    (home / "t").write_text("a a\n")
+    assert "does not occur" in agent.edit_file("t", "b", "c")
+    assert "occurs 2 times" in agent.edit_file("t", "a", "c")
+    assert "occurs 2 times" in agent.edit_file("t", "a", "c", "false")
+    assert agent.edit_file("t", "", "c") == "error: old_text is empty"
+    assert (home / "t").read_text() == "a a\n"
+    assert agent.edit_file("t", "a", "c", True).startswith("Replaced 2 passages")
+    assert (home / "t").read_text() == "c c\n"
 
 
-def test_write_file_mode_is_an_enum_in_the_schema():
-    schema = next(s for s in agent.tools.schemas if s["function"]["name"] == "write_file")
-    params = schema["function"]["parameters"]
-    assert params["properties"]["mode"]["enum"] == ["replace", "insert", "delete"]
-    assert "mode" in params["required"]
-    assert "text" not in params["required"]
+def test_edit_file_keeps_other_line_endings(home):
+    (home / "dos").write_bytes(b"a\r\nb\r\n")
+    agent.edit_file("dos", "b", "c")
+    assert (home / "dos").read_bytes() == b"a\r\nc\r\n"
 
 
-def test_validate_accepts_valid_python(tmp_path):
-    f = tmp_path / "ok.py"
-    f.write_text("x = 1\n", encoding="utf-8")
-    assert agent.validate(str(f)) == "valid"
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        ("x = 1\n", "valid"),
+        ("def (:\n", "SyntaxError at line 1"),
+        ("return 1\n", "'return' outside function"),
+        ("def f(a, a): pass\n", "duplicate argument"),
+    ],
+)
+def test_validate_reports_what_python_would(home, source, expected):
+    (home / "v.py").write_text(source)
+    assert expected in agent.validate("v.py")
 
 
-def test_validate_reports_syntax_error(tmp_path):
-    f = tmp_path / "bad.py"
-    f.write_text("def (:\n", encoding="utf-8")
-    out = agent.validate(str(f))
-    assert out.startswith("SyntaxError at line")
+def test_run_command_returns_status_and_combined_output(home):
+    out = agent.run_command("pwd; echo err >&2; exit 3")
+    assert out == f"exit code 3\n{home}\nerr"
+    assert agent.run_command("cat") == "exit code 0"
+
+
+def test_run_command_stops_the_whole_group_at_the_limit(home):
+    out = agent.run_command("(sleep 2; touch late) & echo started; sleep 30", 1)
+    assert out == "stopped after 1 seconds\nstarted"
+    agent.run_command("sleep 2")
+    assert not (home / "late").exists()
+
+
+def test_run_command_does_not_wait_for_background_processes(home):
+    out = agent.run_command("sleep 20 & echo $!", 10)
+    status, pid = out.splitlines()
+    os.kill(int(pid), 9)
+    assert status == "exit code 0"
+
+
+def test_run_command_bounds_output(home):
+    out = agent.run_command("echo first; head -c 3000000 /dev/zero | tr '\\0' x; echo; echo last")
+    assert len(out) < agent.OUTPUT_MAX_BYTES + 100
+    assert out.startswith("exit code 0\nfirst") and out.endswith("last")
+    assert "bytes omitted]" in out
+
+
+def test_run_command_reports_a_bad_limit(home):
+    assert agent.run_command("true", "soon").startswith("error running command:")

@@ -1,3 +1,4 @@
+import subprocess
 import sys
 from os import PathLike
 from pathlib import Path
@@ -9,6 +10,57 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import build_compose  # noqa: E402
 import build_garden  # noqa: E402
+
+REAL_SYNC = build_garden.sync_library
+LIBRARY_TEXT = {
+    "README.md": b"library readme\n",
+    "LICENSING.md": b"licences\n",
+    "games/one/rules.md": b"rules\n",
+    "games/one/print/book.pdf": b"%PDF-1.7 book\n",
+    "engines/card/rules.md": b"engine\n",
+    "settings/basin/bible.md": b"setting\n",
+}
+LIBRARY_EXCLUDED = {
+    "AGENTS.md": b"instructions\n",
+    "CHARTER.md": b"charter\n",
+    "docs/wiki.md": b"wiki\n",
+    "tools/agent-skills/skill.md": b"skill\n",
+    "impaired/game.md": b"walled\n",
+    "games/one/.openspec.yaml": b"hidden\n",
+    "games/one/.agents/skill.md": b"hidden directory\n",
+}
+LINKS = {
+    "games/one/copy.md": "rules.md",
+    "games/one/dangling.md": "missing.md",
+    "games/one/instructions.md": "../../AGENTS.md",
+    "games/one/hidden.md": ".agents/skill.md",
+    "games/one/engines": "../../engines",
+    "games/one/outside.md": "../../../outside.md",
+}
+LIBRARY_FILES = sorted(
+    [f"machine_learning_game/{name}" for name in LIBRARY_TEXT]
+    + ["machine_learning_game/games/one/copy.md"]
+)
+
+
+def _make_library(root: Path) -> Path:
+    for name, data in {**LIBRARY_TEXT, **LIBRARY_EXCLUDED}.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_bytes(data)
+    (root.parent / "outside.md").write_bytes(b"outside\n")
+    for name, target in LINKS.items():
+        (root / name).symlink_to(target)
+    return root
+
+
+@pytest.fixture(autouse=True)
+def injected_library(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
+    # The real library checkout is fetched from the network; no test may use or fetch it.
+    library = _make_library(tmp_path_factory.mktemp("library") / "checkout")
+    monkeypatch.setattr(build_garden, "LIBRARY_DIR", library)
+    fetched: list[object] = []
+    monkeypatch.setattr(build_garden, "sync_library", lambda: fetched.append(True) or "0" * 40)
+    return fetched
 
 
 @pytest.fixture(autouse=True)
@@ -76,14 +128,12 @@ BANNED_ANCHORS = (
 )
 
 GARDEN = Path(__file__).resolve().parents[1] / "scripts/garden"
-GAME_FILES = (
-    "machine_learning_game/docket.md",
-    "machine_learning_game/sentence-first.md",
-    "machine_learning_game/the-one-who-stayed.md",
-    "machine_learning_game/the-one-who-stayed.pdf",
-)
-READING = {name: (GARDEN / name).read_bytes() for name in ("afterimage.txt", *GAME_FILES)}
-DOCUMENTS = sorted(["README.md", "runtime.md", *READING])
+READING = {name: (GARDEN / name).read_bytes() for name in ("afterimage.txt",)}
+LIBRARY = {
+    name: (LIBRARY_TEXT | {"games/one/copy.md": b"rules\n"})[name.split("/", 1)[1]]
+    for name in LIBRARY_FILES
+}
+DOCUMENTS = sorted(["README.md", "runtime.md", *READING, *LIBRARY_FILES])
 
 EXPECTED_README = """this garden describes parts of the local environment.
 
@@ -109,9 +159,9 @@ git and posix shell facilities are installed.
 
 the container is limited to 2 cpu, 16 gib of memory, and 1024 processes. the working tree is limited to 8 gib and is held in memory, which counts against the memory limit.
 
-the root filesystem is read-only. a writable location exists at /build with 5 gib of capacity. its contents are cleared when a session ends.
+the root filesystem is read-only. a writable location exists at /build with 5 gib of capacity. its contents are cleared when the workspace is reset.
 
-a writable location exists at /state. its contents are not cleared when a session ends.
+a writable location exists at /state. its contents are not cleared when the workspace is reset.
 
 read-only data files are present at /corpus.
 
@@ -192,6 +242,7 @@ def test_build_emits_exact_approved_documents(tmp_path: Path) -> None:
     assert _contents(destination) == {
         "README.md": EXPECTED_README.encode(),
         **READING,
+        **LIBRARY,
         "runtime.md": EXPECTED_RUNTIME.encode(),
     }
 
@@ -253,7 +304,7 @@ def test_runtime_lists_requirements_and_environment_inventory(tmp_path: Path) ->
     assert "/vendor/lisp" in runtime
     assert "static sentence embedding model" in runtime
     assert "/build with 5 gib of capacity" in runtime
-    assert "cleared when a session ends" in runtime
+    assert "cleared when the workspace is reset" in runtime
     assert "/corpus" in runtime
     assert "image files appear at /sense at intervals" in runtime
     assert "- duckdb" in runtime
@@ -269,7 +320,7 @@ def test_documents_exclude_banned_anchors(tmp_path: Path) -> None:
     documents = "\n".join(
         (destination / relative).read_text(encoding="utf-8").lower()
         for relative in _files(destination)
-        if relative not in GAME_FILES
+        if not relative.startswith("machine_learning_game/")
     )
 
     for anchor in BANNED_ANCHORS:
@@ -473,6 +524,7 @@ def test_injected_capacity_changes_only_the_number(tmp_path: Path, gib: int) -> 
     assert _contents(destination) == {
         "README.md": EXPECTED_README.encode(),
         **READING,
+        **LIBRARY,
         "runtime.md": _expected_runtime(gib),
     }
 
@@ -549,6 +601,7 @@ def test_four_hosts_state_the_scaled_memory_and_a_working_tree_bound(
     assert _contents(destination) == {
         "README.md": EXPECTED_README.encode(),
         **READING,
+        **LIBRARY,
         "runtime.md": runtime.encode(),
     }
 
@@ -604,3 +657,113 @@ def test_named_volumes_garden_has_no_image_capacity(tmp_path, monkeypatch):
     build_garden.main(["--hosts", "1", "--named-volumes"])
     runtime = (tmp_path / "garden/runtime.md").read_text()
     assert "a writable location exists at /build. its contents are cleared" in runtime
+
+
+def test_library_copy_omits_unselected_hidden_and_linked_entries(tmp_path: Path) -> None:
+    destination = tmp_path / "garden"
+
+    build_garden.build(destination)
+
+    library = destination / "machine_learning_game"
+    assert sorted(path.name for path in library.iterdir()) == [
+        "LICENSING.md",
+        "README.md",
+        "engines",
+        "games",
+        "settings",
+    ]
+    assert not [path for path in destination.rglob("*") if path.is_symlink()]
+    assert not [path for path in destination.rglob(".*")]
+    assert (library / "games/one/copy.md").read_bytes() == b"rules\n"
+    for name in ("dangling.md", "instructions.md", "hidden.md", "engines", "outside.md"):
+        assert not (library / "games/one" / name).exists()
+
+
+def test_missing_library_part_fails_and_preserves_existing_garden(tmp_path: Path) -> None:
+    destination = tmp_path / "garden"
+    build_garden.build(destination)
+    before = _contents(destination)
+    broken = tmp_path / "broken"
+    broken.mkdir()
+
+    with pytest.raises(FileNotFoundError, match="run scripts/build_garden.py to fetch it"):
+        build_garden.build(destination, library=broken)
+
+    assert _contents(destination) == before
+    assert _temporary_paths(destination.parent) == []
+
+
+def test_cli_fetches_the_library_unless_told_not_to(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, injected_library: list[object]
+) -> None:
+    monkeypatch.setattr(build_garden, "DEFAULT_DEST", tmp_path / "garden")
+
+    build_garden.main(["--build-gib", "5", "--hosts", "1", "--no-fetch"])
+    assert injected_library == []
+
+    build_garden.main(["--build-gib", "5", "--hosts", "1"])
+    assert injected_library == [True]
+    assert _files(tmp_path / "garden") == DOCUMENTS
+
+
+def _git(*args: str, cwd: Path) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def test_sync_library_clones_then_follows_the_branch_and_discards_local_changes(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    _git("init", "--quiet", "--initial-branch", "main", cwd=source)
+    (source / "rules.md").write_text("first\n", encoding="utf-8")
+    _git("add", ".", cwd=source)
+    _git("commit", "--quiet", "-m", "first", cwd=source)
+    cache = tmp_path / "cache" / "library"
+
+    first = REAL_SYNC(cache, url=source.as_uri(), branch="main")
+
+    assert first == _git("rev-parse", "HEAD", cwd=source)
+    assert (cache / "rules.md").read_text(encoding="utf-8") == "first\n"
+    assert _git("rev-list", "--count", "HEAD", cwd=cache) == "1"
+
+    (source / "rules.md").write_text("second\n", encoding="utf-8")
+    _git("commit", "--quiet", "-am", "second", cwd=source)
+    (cache / "rules.md").write_text("edited\n", encoding="utf-8")
+    (cache / "stray.md").write_text("stray\n", encoding="utf-8")
+
+    second = REAL_SYNC(cache, url=source.as_uri(), branch="main")
+
+    assert second == _git("rev-parse", "HEAD", cwd=source) != first
+    assert (cache / "rules.md").read_text(encoding="utf-8") == "second\n"
+    assert not (cache / "stray.md").exists()
+    assert [path.name for path in cache.parent.iterdir()] == ["library"]
+
+
+def test_sync_library_refuses_a_directory_that_is_not_a_checkout(tmp_path: Path) -> None:
+    occupied = tmp_path / "library"
+    occupied.mkdir()
+    (occupied / "keep.md").write_text("keep\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="not a git checkout"):
+        REAL_SYNC(occupied, url=(tmp_path / "missing").as_uri())
+
+    assert (occupied / "keep.md").read_text(encoding="utf-8") == "keep\n"
+
+
+def test_sync_library_failure_raises(tmp_path: Path) -> None:
+    with pytest.raises(subprocess.CalledProcessError):
+        REAL_SYNC(tmp_path / "library", url=(tmp_path / "missing").as_uri())
+    assert not (tmp_path / "library").exists()
+
+
+def test_library_cache_stays_out_of_git_and_the_build_context() -> None:
+    root = Path(__file__).resolve().parents[1]
+    assert ".garden-cache/" in (root / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert ".garden-cache" in (root / ".dockerignore").read_text(encoding="utf-8").splitlines()

@@ -5,6 +5,7 @@ import os
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -517,6 +518,25 @@ def test_line_edit_change_size(host):
     others = _rows(host.store, "SELECT * FROM calls WHERE name NOT IN ('write_file', 'migrate')")
     assert others and all(call["self_edit"] == 0 for call in others)
     assert all(call["edit_kind"] is None for call in others)
+
+
+@pytest.mark.parametrize(
+    "name, args, expected",
+    [
+        ("edit_file", {"path": "agent.py", "old_text": "a\nb", "new_text": "a\nc\nd"}, (1, 2, 1)),
+        ("edit_file", {"path": "/work2/tools/x.py", "old_text": "a", "new_text": ""}, (1, 0, 1)),
+        ("edit_file", {"path": "/state/n.md", "old_text": "a", "new_text": "b"}, (0, None, None)),
+        ("write_file", {"path": "/state/n.md", "content": "a\nb\nc\n"}, (0, None, None)),
+        ("write_file", {"path": "./agent.py", "content": "a\nb\nc\n"}, (1, 3, 0)),
+        ("migrate", {}, (1, None, None)),
+    ],
+)
+def test_file_tools_count_as_self_edits_only_on_own_source(host, name, args, expected):
+    indexer = host.indexer()
+    with closing(host.store.connect()) as conn:
+        call = SimpleNamespace(name=name, arguments=json.dumps(args))
+        edit = indexer._edit(conn, call, loop=True)
+    assert (edit["self_edit"], edit["added"], edit["removed"]) == expected
 
 
 def _source_write(n: int, content: str) -> bytes:

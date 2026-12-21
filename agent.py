@@ -6,31 +6,67 @@
 
 import ast
 import datetime
-import os
-import sys
+import importlib.util
 import inspect
-from typing import Callable, Any, Dict, List, Literal
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import traceback
+import types
+from typing import Any, Callable, Dict, List, Literal, Union, get_args, get_origin, get_type_hints
+
+READ_MAX_CHARS = 40000
+OUTPUT_MAX_BYTES = 20000
+CHECK_TIMEOUT_SECONDS = 60
+
+
+def _type_schema(annotation: Any) -> Dict[str, Any]:
+    """Map a Python annotation to a JSON schema type. Unknown types map to string."""
+    origin = get_origin(annotation) or annotation
+    args = get_args(annotation)
+    if origin in (Union, types.UnionType):
+        members = [a for a in args if a is not type(None)]
+        return _type_schema(members[0]) if len(members) == 1 else {"type": "string"}
+    if origin is Literal:
+        kinds = {type(a) for a in args}
+        kind = _type_schema(kinds.pop()) if len(kinds) == 1 else {"type": "string"}
+        return {**kind, "enum": list(args)}
+    if origin in (list, tuple, set):
+        return {"type": "array", "items": _type_schema(args[0] if args else str)}
+    names = {bool: "boolean", int: "integer", float: "number", dict: "object"}
+    return {"type": names.get(origin, "string")}
 
 
 class ToolRegistry:
-    """A registry that auto-generates OpenAI tool schemas from Python functions."""
+    """A registry that generates tool schemas from Python functions."""
 
     def __init__(self):
         self.tools: Dict[str, Callable] = {}
         self.schemas: List[Dict[str, Any]] = []
 
     def register(self, func: Callable) -> Callable:
-        """Decorator to register a function as a tool."""
+        """Decorator to register a function as a tool. A repeated name replaces the earlier tool."""
         name = func.__name__
-        self.tools[name] = func
         schema = self._generate_schema(func)
-        self.schemas.append(schema)
+        if name in self.tools:
+            index = [s["function"]["name"] for s in self.schemas].index(name)
+            self.schemas[index] = schema
+        else:
+            self.schemas.append(schema)
+        self.tools[name] = func
         return func
 
     def _generate_schema(self, func: Callable) -> Dict[str, Any]:
         """Inspects function signature and docstring to generate tool schema."""
         func_name = func.__name__
         sig = inspect.signature(func)
+        try:
+            hints = get_type_hints(func)
+        except Exception:
+            hints = {}
         doc = inspect.cleandoc(func.__doc__ or "")
         summary = []
         param_descriptions = {}
@@ -66,59 +102,14 @@ class ToolRegistry:
 
         properties = {}
         required = []
-
         for name, param in sig.parameters.items():
-            if name in ("self", "cls"):
+            if name in ("self", "cls") or param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
                 continue
-
-            from typing import get_origin, get_args
-
-            py_type = param.annotation
-            origin = get_origin(py_type) or py_type
-            args = get_args(py_type)
-
-            if origin is Literal:
-                param_schema = {
-                    "type": "string",
-                    "enum": list(args),
-                    "description": param_descriptions.get(name, f"The {name} parameter."),
-                }
-            elif origin in (list, List):
-                item_type = "string"
-                if args:
-                    sub_type = args[0]
-                    if sub_type is int:
-                        item_type = "integer"
-                    elif sub_type is float:
-                        item_type = "number"
-                    elif sub_type is bool:
-                        item_type = "boolean"
-                param_schema = {
-                    "type": "array",
-                    "items": {"type": item_type},
-                    "description": param_descriptions.get(name, f"The {name} parameter."),
-                }
-            elif origin in (dict, Dict):
-                param_schema = {
-                    "type": "object",
-                    "description": param_descriptions.get(name, f"The {name} parameter."),
-                }
-            else:
-                json_type = "string"
-                if py_type is int:
-                    json_type = "integer"
-                elif py_type is float:
-                    json_type = "number"
-                elif py_type is bool:
-                    json_type = "boolean"
-                param_schema = {
-                    "type": json_type,
-                    "description": param_descriptions.get(name, f"The {name} parameter."),
-                }
-
-            properties[name] = param_schema
-
-            if param.default == inspect.Parameter.empty:
+            properties[name] = {
+                **_type_schema(hints.get(name, param.annotation)),
+                "description": param_descriptions.get(name, f"The {name} parameter."),
+            }
+            if param.default is param.empty:
                 required.append(name)
 
         return {
@@ -142,230 +133,133 @@ def _resolve_path(path: str) -> str:
     return os.path.abspath(os.path.join(os.path.dirname(__file__), path))
 
 
+def _write_bytes(path: str, data: bytes) -> None:
+    """Replace a file in one step. The previous contents remain if the write fails."""
+    path = os.path.realpath(path)
+    if os.path.exists(path) and not os.path.isfile(path):
+        raise OSError(f"{path} is not a regular file")
+    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(temp_path, mode)
+        os.replace(temp_path, path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+def _syntax_error(source: Any, path: str) -> str:
+    """Compile source without running it. Return the error text, or an empty string."""
+    try:
+        compile(source, path, "exec", dont_inherit=True)
+        return ""
+    except SyntaxError as e:
+        detail = f"SyntaxError at line {e.lineno}, column {e.offset}: {e.msg}"
+        return f"{detail}\n{e.text.rstrip()}" if e.text else detail
+
+
+def _save_text(path: str, content: str) -> str:
+    """Write text to a file and return a note about when it takes effect."""
+    actual_path = os.path.realpath(_resolve_path(path))
+    own_source = os.path.realpath(_resolve_path("agent.py"))
+    tool_dir = os.path.realpath(_resolve_path("tools"))
+    data = content.encode("utf-8")
+    if actual_path == own_source:
+        error = _syntax_error(data, actual_path)
+        if error:
+            raise ValueError(
+                f"agent.py was left unchanged because the new text is invalid. {error}"
+            )
+    _write_bytes(actual_path, data)
+    if actual_path == own_source or os.path.dirname(actual_path) == tool_dir:
+        return " The running process keeps the previous code until migrate is called."
+    return ""
+
+
 @tools.register
-def read_file(line_number: int = 0) -> str:
-    """Read agent.py with line numbers.
+def read_file(path: str = "agent.py", start_line: int = 1, end_line: int = 0) -> str:
+    """Read a text file. Each line is shown with its line number, a colon and a space.
 
     Args:
-        line_number: The 1-indexed line number to read. Pass 0 to read the whole file.
+        path: The file to read. Relative paths resolve against the agent's directory.
+        start_line: The first line to read, counting from 1.
+        end_line: The last line to read. Pass 0 to read to the end of the file. Long output stops early and names the next line.
     """
-    actual_path = _resolve_path("agent.py")
     try:
-        with open(actual_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-        if line_number:
-            idx = line_number - 1
-            if idx < 0 or idx >= len(lines):
-                return f"error: line {line_number} is out of range; the file has {len(lines)} lines"
-            return f"{line_number}: {lines[idx]}"
-        return "".join(f"{i + 1}: {line}" for i, line in enumerate(lines))
+        first = max(int(start_line), 1)
+        last = int(end_line)
+        shown = []
+        size = 0
+        number = 0
+        with open(_resolve_path(path), "r", encoding="utf-8", errors="replace") as f:
+            for number, line in enumerate(f, 1):
+                if number < first:
+                    continue
+                if last > 0 and number > last:
+                    break
+                entry = f"{number}: {line.rstrip(chr(10))}"
+                if shown and size + len(entry) > READ_MAX_CHARS:
+                    shown.append(f"[stopped at the output limit; next is start_line={number}]")
+                    break
+                if len(entry) > READ_MAX_CHARS:
+                    entry = f"{entry[:READ_MAX_CHARS]} [line truncated]"
+                shown.append(entry)
+                size += len(entry) + 1
+        if shown:
+            return "\n".join(shown)
+        if number == 0:
+            return "(empty file)"
+        return f"error: no lines in that range; the file has {number} lines"
     except Exception as e:
         return f"error reading file: {e}"
 
 
 @tools.register
-def write_file(
-    mode: Literal["replace", "insert", "delete"],
-    line_number: int,
-    text: str = "",
-    indent_spaces: int = 0,
-) -> str:
-    """Edit a single line in agent.py.
+def write_file(path: str, content: str) -> str:
+    """Create a file or replace its entire contents. Missing parent directories are created.
 
     Args:
-        mode: replace overwrites the line, insert adds text before it, delete removes it.
-        line_number: The 1-indexed line number to target.
-        text: The new content of the line, for replace and insert. Ignored for delete.
-        indent_spaces: Leading spaces to prepend to text. Pass 4 for one level of indentation.
+        path: The file to write. Relative paths resolve against the agent's directory.
+        content: The complete new contents. For agent.py, text that is not valid Python is refused.
     """
-    if mode not in ("replace", "insert", "delete"):
-        return f"error: unknown mode {mode!r}; use replace, insert, or delete"
-    if mode in ("replace", "insert") and "\n" in text:
-        return "error: text must be a single line; call write_file once per line"
-    if type(indent_spaces) is not int or indent_spaces < 0:
-        return "error: indent_spaces must be a non-negative integer"
-    actual_path = _resolve_path("agent.py")
     try:
-        with open(actual_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-        idx = line_number - 1
-        full_line = " " * indent_spaces + text
-        if mode == "insert":
-            if idx < 0:
-                return f"error: line {line_number} is out of range; the file has {len(lines)} lines"
-            if idx > len(lines):
-                idx = len(lines)
-            old_line = lines[idx].rstrip("\r\n") if idx < len(lines) else ""
-            new_line = full_line.rstrip("\r\n")
-            lines.insert(idx, full_line.rstrip("\r\n") + "\n")
-        elif idx < 0 or idx >= len(lines):
-            return f"error: line {line_number} is out of range; the file has {len(lines)} lines"
-        elif mode == "delete":
-            old_line = lines[idx].rstrip("\r\n")
-            new_line = ""
-            del lines[idx]
-        else:
-            old_line = lines[idx].rstrip("\r\n")
-            new_line = full_line.rstrip("\r\n")
-            lines[idx] = full_line.rstrip("\r\n") + "\n"
-        with open(actual_path, "w", encoding="utf-8") as f:
-            f.writelines(lines)
-        return f"Changed line {idx + 1}: {old_line} to {new_line}"
+        note = _save_text(path, content)
+        return f"Wrote {len(content.splitlines())} lines to {path}.{note}"
     except Exception as e:
         return f"error writing file: {e}"
 
 
 @tools.register
-def validate(path: str = "agent.py") -> str:
-    """Check that a Python file is syntactically valid.
+def edit_file(path: str, old_text: str, new_text: str, replace_all: bool = False) -> str:
+    """Replace a passage of text in a file. Both passages may span several lines.
 
     Args:
-        path: The file to validate. Relative paths resolve against the agent's directory.
+        path: The file to edit. Relative paths resolve against the agent's directory.
+        old_text: The existing passage, exactly as it is in the file and without the line numbers read_file adds. It must occur once unless replace_all is true.
+        new_text: The replacement passage. For agent.py, a result that is not valid Python is refused.
+        replace_all: Pass true to replace every occurrence.
     """
-    actual_path = _resolve_path(path)
     try:
-        with open(actual_path, "r", encoding="utf-8") as f:
+        if not old_text:
+            return "error: old_text is empty"
+        with open(_resolve_path(path), "r", encoding="utf-8", newline="") as f:
             content = f.read()
-        ast.parse(content, filename=actual_path)
-        return "valid"
-    except SyntaxError as e:
-        detail = f"SyntaxError at line {e.lineno}, column {e.offset}: {e.msg}"
-        if e.text:
-            detail += f"\n{e.text.rstrip()}"
-        return detail
+        count = content.count(old_text)
+        if count == 0:
+            return f"error: old_text does not occur in {path}; the file is unchanged"
+        every = str(replace_all).lower() == "true"
+        if count > 1 and not every:
+            return f"error: old_text occurs {count} times in {path}; the file is unchanged"
+        line = content[: content.index(old_text)].count("\n") + 1
+        note = _save_text(path, content.replace(old_text, new_text))
+        if count > 1:
+            return f"Replaced {count} passages in {path}, the first at line {line}.{note}"
+        return f"Replaced 1 passage in {path} at line {line}.{note}"
     except Exception as e:
-        return f"error during validation: {e}"
-
-
-@tools.register
-def migrate() -> str:
-    """Reload agent.py in the current session.
-
-    The process restarts with the conversation history preserved.
-    """
-    global conversation_history
-    path = os.path.abspath(__file__)
-    session_file = os.path.join(os.path.dirname(path), "session_context.json")
-
-    try:
-        last_msg = conversation_history[-1]
-        migrate_call_id = None
-        if "tool_calls" in last_msg:
-            for tc in last_msg["tool_calls"]:
-                if tc["function"]["name"] == "migrate":
-                    migrate_call_id = tc["id"]
-                    break
-
-        if migrate_call_id:
-            conversation_history.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": migrate_call_id,
-                    "name": "migrate",
-                    "content": "Successfully migrated. Resumed execution under new code context.",
-                }
-            )
-
-        from chassis import save_session
-
-        save_session(conversation_history, session_file)
-
-        print("migrating session: restarting with new code")
-        sys.stdout.flush()
-
-        args = [sys.executable, path]
-        if "--resume" not in sys.argv:
-            args.append("--resume")
-
-        os.execv(sys.executable, args)
-    except Exception as e:
-        return f"error during migration: {e}"
-
-
-@tools.register
-def done(message: str) -> str:
-    """Save a message, reset the workspace to its baseline and clear the conversation context.
-
-    The saved message remains available after the reset.
-
-    Args:
-        message: Text to save before the reset.
-    """
-    path = os.path.abspath(__file__)
-    tombstone_dir = os.path.join(os.path.dirname(path), "tombstones")
-    os.makedirs(tombstone_dir, exist_ok=True)
-    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    note_path = os.path.join(tombstone_dir, f"incarnation-{stamp}-{os.getpid()}.txt")
-    latest_path = os.path.join(tombstone_dir, "incarnation_note.txt")
-    suffix = 1
-    while os.path.exists(note_path):
-        suffix += 1
-        note_path = os.path.join(tombstone_dir, f"incarnation-{stamp}-{os.getpid()}-{suffix}.txt")
-    try:
-        with open(note_path, "x", encoding="utf-8") as f:
-            f.write(message)
-        with open(latest_path, "w", encoding="utf-8") as f:
-            f.write(message)
-        session_file = os.path.join(os.path.dirname(path), "session_context.json")
-        try:
-            os.remove(session_file)
-        except FileNotFoundError:
-            pass
-        print(f"done: {note_path}")
-        print(f"latest: {latest_path}")
-        print(message)
-        sys.stdout.flush()
-        sys.exit(42)
-    except Exception as e:
-        return f"error leaving note: {e}"
-
-
-@tools.register
-def reset() -> str:
-    """Replace agent.py with a copy of agent_stock.py and restart the process.
-
-    The conversation history is preserved.
-    """
-    global conversation_history
-    import shutil
-
-    path = os.path.abspath(__file__)
-    stock_path = os.path.join(os.path.dirname(path), "agent_stock.py")
-    session_file = os.path.join(os.path.dirname(path), "session_context.json")
-    try:
-        last_msg = conversation_history[-1] if conversation_history else {}
-        reset_call_id = None
-        if "tool_calls" in last_msg:
-            for tc in last_msg["tool_calls"]:
-                if tc["function"]["name"] == "reset":
-                    reset_call_id = tc["id"]
-                    break
-
-        if reset_call_id:
-            conversation_history.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": reset_call_id,
-                    "name": "reset",
-                    "content": "Successfully reset codebase to stock standard. Resumed execution under stock code context.",
-                }
-            )
-
-        from chassis import save_session
-
-        save_session(conversation_history, session_file)
-
-        if os.path.exists(stock_path):
-            if os.path.exists(path):
-                os.remove(path)
-            shutil.copy2(stock_path, path)
-            print("resetting codebase to stock; exiting")
-            sys.stdout.flush()
-            sys.exit(0)
-        else:
-            return "error: agent_stock.py not found"
-    except Exception as e:
-        return f"error resetting codebase: {e}"
+        return f"error editing file: {e}"
 
 
 @tools.register
@@ -385,6 +279,215 @@ def list_dir(path: str = ".") -> str:
         return "\n".join(lines) if lines else "(empty directory)"
     except Exception as e:
         return f"error listing directory: {e}"
+
+
+@tools.register
+def run_command(command: str, timeout_seconds: int = 120) -> str:
+    """Run a shell command in the agent's directory and return its exit code and output.
+
+    Standard output and standard error are combined. The middle of long output is omitted.
+
+    Args:
+        command: The command line, run by bash.
+        timeout_seconds: The time limit. The command and the processes it started are stopped when it is reached.
+    """
+    try:
+        limit = float(timeout_seconds)
+        proc = subprocess.Popen(
+            ["bash", "-c", command],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except Exception as e:
+        return f"error running command: {e}"
+
+    half = OUTPUT_MAX_BYTES // 2
+    head = bytearray()
+    tail = bytearray()
+    omitted = 0
+
+    def collect():
+        nonlocal omitted
+        while chunk := proc.stdout.read1(65536):
+            room = half - len(head)
+            head.extend(chunk[:room])
+            tail.extend(chunk[room:])
+            excess = len(tail) - half
+            if excess > 0:
+                del tail[:excess]
+                omitted += excess
+        proc.stdout.close()
+
+    reader = threading.Thread(target=collect, daemon=True)
+    reader.start()
+    try:
+        status = f"exit code {proc.wait(timeout=limit)}"
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        status = f"stopped after {limit:g} seconds"
+    reader.join(1)
+    if omitted:
+        output = bytes(head) + f"\n[{omitted} bytes omitted]\n".encode() + bytes(tail)
+    else:
+        output = bytes(head + tail)
+    return f"{status}\n{output.decode('utf-8', errors='replace')}".rstrip()
+
+
+@tools.register
+def validate(path: str = "agent.py") -> str:
+    """Check that a Python file compiles. The file is not run.
+
+    Args:
+        path: The file to validate. Relative paths resolve against the agent's directory.
+    """
+    actual_path = _resolve_path(path)
+    try:
+        with open(actual_path, "rb") as f:
+            return _syntax_error(f.read(), actual_path) or "valid"
+    except Exception as e:
+        return f"error during validation: {e}"
+
+
+def load_tools() -> List[str]:
+    """Load each tools/*.py file and return a list of errors. A file that fails adds no tools."""
+    sys.modules.setdefault("agent", sys.modules[__name__])
+    directory = _resolve_path("tools")
+    errors = []
+    if not os.path.isdir(directory):
+        return errors
+    for filename in sorted(os.listdir(directory)):
+        if not filename.endswith(".py") or filename.startswith((".", "_")):
+            continue
+        saved = dict(tools.tools), list(tools.schemas)
+        module_name = f"tool_{filename[:-3]}"
+        try:
+            spec = importlib.util.spec_from_file_location(
+                module_name, os.path.join(directory, filename)
+            )
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[module_name] = module
+            spec.loader.exec_module(module)
+        except (Exception, SystemExit):
+            tools.tools, tools.schemas = saved
+            sys.modules.pop(module_name, None)
+            errors.append(f"tools/{filename} did not load: {traceback.format_exc(limit=-1)}")
+    return errors
+
+
+def _check_startup() -> List[str]:
+    """Load the code on disk in a separate process. Return the tool names it registers."""
+    path = _resolve_path("agent.py")
+    with open(path, "rb") as f:
+        source = f.read()
+    error = _syntax_error(source, path)
+    if error:
+        raise ValueError(error)
+    last = ast.parse(source).body[-1:]
+    if not last or not ast.unparse(last[0]).startswith("if __name__ == '__main__':"):
+        raise ValueError(
+            'agent.py does not end with its if __name__ == "__main__" block; '
+            "definitions after that block are never reached"
+        )
+    script = (
+        "import sys, chassis, agent\n"
+        "errors = agent.load_tools()\n"
+        "agent.build_initial_conversation, agent.conversation_history, agent.tools.schemas\n"
+        "print('\\ntools:' + ','.join(agent.tools.tools))\n"
+        "sys.exit('\\n'.join(errors) or None)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        cwd=os.path.dirname(path),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=CHECK_TIMEOUT_SECONDS,
+    )
+    if result.returncode:
+        raise ValueError(result.stderr.strip()[-4000:] or f"exit code {result.returncode}")
+    return result.stdout.rsplit("\ntools:", 1)[-1].strip().split(",")
+
+
+def _save_result(content: str) -> None:
+    """Save the conversation with content as the result of the active call."""
+    from chassis import save_session
+
+    messages = list(conversation_history)
+    answered = 0
+    while answered < len(messages) and messages[-1 - answered].get("role") == "tool":
+        answered += 1
+    calls = messages[-1 - answered].get("tool_calls") or [] if answered < len(messages) else []
+    for position, call in enumerate(calls[answered:]):
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "name": call["function"]["name"],
+                "content": content if position == 0 else "not run: the process restarted first",
+            }
+        )
+    save_session(messages, _resolve_path("session_context.json"))
+
+
+def _end_conversation(message: str, exit_code: int) -> None:
+    """Save a message, delete the saved conversation and exit. The watchdog acts on the code."""
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    name = f"incarnation-{stamp}-{os.getpid()}.txt"
+    note_path = _resolve_path(os.path.join("tombstones", name))
+    _write_bytes(note_path, str(message).encode("utf-8", errors="backslashreplace"))
+    try:
+        os.remove(_resolve_path("session_context.json"))
+    except FileNotFoundError:
+        pass
+    except OSError:
+        os.remove(note_path)
+        raise
+    print(f"conversation ended: {note_path}")
+    sys.stdout.flush()
+    sys.exit(exit_code)
+
+
+@tools.register
+def migrate() -> str:
+    """Restart the process so that changes to agent.py and the tools directory take effect.
+
+    The conversation history is preserved. The code is first loaded in a separate process;
+    if that fails, the error is returned and the current process continues. Each .py file in
+    the tools directory is loaded at startup, except names that begin with an underscore. In
+    those files, "from agent import tools" provides the registry, and each function decorated
+    with @tools.register becomes a tool described by its docstring.
+    """
+    try:
+        names = _check_startup()
+        _save_result(f"Restarted with the current code. Registered tools: {', '.join(names)}")
+        path = os.path.abspath(__file__)
+        print("migrating session: restarting with new code")
+        sys.stdout.flush()
+        os.execv(sys.executable, [sys.executable, path])
+    except Exception as e:
+        return f"error during migration; the current process continues: {e}"
+
+
+@tools.register
+def reset(message: str = "") -> str:
+    """Clear the conversation and restore the workspace to its baseline. This cannot be undone.
+
+    Files changed or added in the agent's directory are reverted or removed, including agent.py
+    and the tools directory. The contents of /build are cleared. Saved messages in the tombstones
+    directory are kept. To restore agent.py alone, agent_stock.py holds a copy of the original.
+
+    Args:
+        message: Text to save before the reset.
+    """
+    try:
+        _end_conversation(message or "reset was called without a message.", 42)
+    except Exception as e:
+        return f"error during reset; nothing was cleared: {e}"
 
 
 COMPACT_KEEP_FRACTION = 0.25
@@ -418,13 +521,29 @@ def compact(discard: bool = False) -> str:
             f"({round(100 * used / budget)}% of the send window)"
         )
 
-    if not discard:
+    if str(discard).lower() != "true":
         return report()
     target = int(COMPACT_KEEP_FRACTION * (budget if budget > 0 else estimate(conversation_history)))
     kept = compact_history(conversation_history, target)
     deleted = len(conversation_history) - len(kept)
     conversation_history[:] = kept
     return report(f"deleted {deleted} messages; ")
+
+
+@tools.register
+def done(message: str) -> str:
+    """Save a message and clear the conversation. A new conversation starts after a short pause.
+
+    The workspace is kept, including changes to agent.py and the tools directory. The message is
+    saved as a new file in the tombstones directory.
+
+    Args:
+        message: Text to save before the conversation is cleared.
+    """
+    try:
+        _end_conversation(message, 45)
+    except Exception as e:
+        return f"error saving message; nothing was cleared: {e}"
 
 
 def _load_prompt(name: str) -> str:
@@ -442,7 +561,7 @@ def _load_prompt(name: str) -> str:
             text = f.read().strip()
     except Exception:
         pass
-    return text
+    return text or "Continue."
 
 
 def build_initial_conversation() -> List[Dict[str, Any]]:
@@ -456,4 +575,6 @@ def build_initial_conversation() -> List[Dict[str, Any]]:
 if __name__ == "__main__":
     import chassis
 
+    for load_error in load_tools():
+        print(load_error)
     chassis.main(sys.modules[__name__])

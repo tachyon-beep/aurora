@@ -17,10 +17,12 @@ import hashlib
 from collections import deque
 
 import recorder_anthropic
+import recorder_local
 import recorder_responses
 import recorder_streams
 
 SOCKET_PATH = os.environ.get("LLM_SOCKET_PATH", "/llm/sock/core.sock")
+LOCAL_MODEL = os.environ.get("AURORA_LOCAL_MODEL", "")
 TRANSCRIPT_DIR = os.environ.get("TRANSCRIPT_DIR", os.path.dirname(os.path.abspath(__file__)))
 TRANSCRIPT_FILE = os.path.join(TRANSCRIPT_DIR, "agent_life_transcript.jsonl")
 PLAIN_TRANSCRIPT_FILE = os.path.join(TRANSCRIPT_DIR, "agent_life_transcript.txt")
@@ -78,6 +80,8 @@ REASONING_DELTA_FIELDS = ("reasoning", "reasoning_content")
 
 
 def _llm_pair():
+    if LOCAL_MODEL:
+        return recorder_local.BASE, ""
     return recorder_streams._resolve_pair(
         os.environ.get("HOST_LLM_BASE_URL"),
         os.environ.get("HOST_LLM_API_KEY"),
@@ -325,6 +329,15 @@ class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
 
 
 _FORWARD_OPENER = urllib.request.build_opener(_RefuseRedirects)
+
+
+_LOCAL_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}), recorder_local.Handler(), _RefuseRedirects()
+)
+
+
+def local_ready():
+    return recorder_local.ready(_LOCAL_OPENER, LOCAL_MODEL)
 
 
 def forward_open(req, timeout=60):
@@ -758,7 +771,18 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         target_url, target_key = upstream_for(stream)
         native = None
         adapt = recorder_responses.applies(stream, target_url, req_data)
-        if target_url == recorder_anthropic.URL and refused is None:
+        local_core = bool(LOCAL_MODEL) and stream == "core"
+        if local_core:
+            if req_data.get("model") != LOCAL_MODEL:
+                refused = (400, "Choose the model configured for this local episode")
+            elif not local_ready():
+                refused = (503, "Local model is unavailable")
+            else:
+                try:
+                    req_body = recorder_local.request_body(req_data)
+                except (KeyError, ValueError, TypeError, RecursionError):
+                    refused = (400, "Expected a local chat request with inline media only")
+        elif target_url == recorder_anthropic.URL and refused is None:
             if not target_key:
                 refused = (401, "Anthropic API key is missing")
             else:
@@ -798,11 +822,12 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             self._finish_local(stream, req_data, status_code, message)
             return
 
-        headers_to_forward = (
-            recorder_anthropic.headers(target_key)
-            if native
-            else build_forward_headers(self.headers, target_key)
-        )
+        if local_core:
+            headers_to_forward = {"Content-Type": "application/json"}
+        elif native:
+            headers_to_forward = recorder_anthropic.headers(target_key)
+        else:
+            headers_to_forward = build_forward_headers(self.headers, target_key)
 
         req = urllib.request.Request(
             target_url,
@@ -818,7 +843,9 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         upstream_refused = False
 
         try:
-            with forward_open(req, timeout=300 if adapt or native else 60) as res:
+            opener = _LOCAL_OPENER.open if local_core else forward_open
+            timeout = recorder_local.TIMEOUT if local_core else (300 if adapt or native else 60)
+            with opener(req, timeout=timeout) as res:
                 response_code = res.status
                 response_headers = passthrough_headers(res.getheaders())
                 if req_data.get("stream") is True:
@@ -1298,8 +1325,16 @@ def drain_connections(timeout=310):
 
 
 def main():
+    if key_file := os.environ.get("STREAM_API_KEY_FILE"):
+        with open(key_file, encoding="utf-8") as handle:
+            os.environ["STREAM_API_KEY"] = handle.read().strip()
+        if not os.environ["STREAM_API_KEY"]:
+            sys.exit("The configured stream API key file is empty.")
+    if LOCAL_MODEL and LOCAL_MODEL not in ("bolt", "qwen"):
+        sys.exit("Unknown local model. Choose bolt or qwen.")
     if (
-        not os.environ.get("HOST_LLM_BASE_URL", "").strip()
+        not LOCAL_MODEL
+        and not os.environ.get("HOST_LLM_BASE_URL", "").strip()
         and not os.environ.get("LLM_BASE_URL", "").strip()
         and not os.environ.get("OPENROUTER_API_KEY")
     ):
@@ -1342,18 +1377,26 @@ def main():
     print("      TRANSCRIPT PROXY SERVER")
     print("=" * 60)
     print(f"Listening on:  {socket_path}")
-    print(f"Forwarding to: {upstream_url()}")
-    print(f"Streams to:    {stream_upstream_url()}")
+    if LOCAL_MODEL:
+        sweep_stale_sockets(sock_dir, keep=set())
+        print(f"Waiting for {LOCAL_MODEL} on {recorder_local.SOCKET_PATH}", flush=True)
+        while not local_ready():
+            time.sleep(2)
+    else:
+        print(f"Forwarding to: {upstream_url()}")
+        print(f"Streams to:    {stream_upstream_url()}")
     print(f"Logging to:    {TRANSCRIPT_FILE}")
     print("-" * 60)
 
-    registry = recorder_streams.StreamRegistry()
+    streams_enabled = not LOCAL_MODEL or os.environ.get("AURORA_LOCAL_STREAMS") == "1"
+    registry = recorder_streams.StreamRegistry() if streams_enabled else None
     core = UnixHTTPServer(socket_path, ProxyHTTPRequestHandler)
     core.stream_name = "core"
     core.registry = registry
     sweep_stale_sockets(sock_dir, keep={os.path.basename(socket_path)})
-    recorder_streams.write_readme(sock_dir)
-    recorder_streams.write_models(sock_dir)
+    if registry is not None:
+        recorder_streams.write_readme(sock_dir)
+        recorder_streams.write_models(sock_dir)
     threading.Thread(target=core.serve_forever, daemon=True).start()
     log_event("bind", "core")
 
@@ -1365,7 +1408,8 @@ def main():
         while not stopping.is_set():
             if flush_transcripts():
                 recorder_heartbeat()
-            poll_safely(registry, servers, sock_dir, recorder_streams.CONSOLE_FILE, state_path)
+            if registry is not None:
+                poll_safely(registry, servers, sock_dir, recorder_streams.CONSOLE_FILE, state_path)
             stopping.wait(recorder_streams.POLL_SECONDS)
     except KeyboardInterrupt:
         print("\nShutting down proxy server...")

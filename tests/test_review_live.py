@@ -21,6 +21,20 @@ def settings(count):
     return env
 
 
+def test_solo_is_explicit_and_never_hides_a_second_agent():
+    from review import model
+
+    assert not live.roster(settings(1))[1][0].get("solo")
+    assert live.roster(settings(1) | {"AURORA_SOLO": "1"})[1][0]["solo"]
+    with pytest.raises(ValueError, match="one agent"):
+        live.roster(settings(2) | {"AURORA_SOLO": "1"})
+    assert "cross-agent" not in model.instructions(1)
+    assert "single agent" in model.instructions(1)
+    assert "cross-agent" in model.instructions(4)
+    for count in [1, 4]:
+        assert "Never reproduce secrets" in model.instructions(count)
+
+
 @pytest.mark.parametrize(
     "key,value",
     [

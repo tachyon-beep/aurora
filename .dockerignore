@@ -1,4 +1,5 @@
 .git
+.aurora-git
 .venv
 __pycache__
 .mypy_cache
@@ -23,6 +24,7 @@ session_context.json
 **/__pycache__/
 .aurora-private/
 !garden_export
+.garden-cache
 volumes
 .verify-*
 vendor/kitchen/target

@@ -3,6 +3,6 @@ WORKDIR /opt/recorder
 RUN python -c 'import ssl; assert ssl.create_default_context().get_ca_certs()' \
     && mkdir -p /transcripts /llm/sock /llm/console \
     && chown 65532:65532 /transcripts /llm/sock /llm/console
-COPY proxy.py recorder_streams.py recorder_responses.py recorder_anthropic.py ./
+COPY proxy.py recorder_streams.py recorder_responses.py recorder_anthropic.py recorder_local.py ./
 USER 65532:65532
 ENTRYPOINT ["python", "-B", "-u", "proxy.py"]

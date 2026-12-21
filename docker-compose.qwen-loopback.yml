@@ -1,0 +1,46 @@
+# Nyx runs llama-server directly on the host loopback interface.
+x-review-schedule: &review-schedule
+  REVIEW_INTERVAL_MINUTES: "60"
+
+services:
+  reviewer:
+    environment: *review-schedule
+  observer:
+    environment: *review-schedule
+  qwen-relay:
+    image: alpine/socat:latest
+    network_mode: host
+    user: "${AURORA_EDGE_UID:?}:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    command:
+      - UNIX-LISTEN:/run/llama/llama.sock,fork,unlink-early,mode=0660
+      - TCP4:127.0.0.1:8080
+    volumes:
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:?}/model
+        target: /run/llama
+        bind: {create_host_path: false}
+  recorder:
+    depends_on: [qwen-relay]
+    network_mode: !reset null
+    networks: [egress]
+    secrets: [review_key]
+    environment:
+      AURORA_LOCAL_STREAMS: "1"
+      STREAM_API_KEY_FILE: /run/secrets/review_key
+      STREAM_BASE_URL: https://api.openai.com/v1
+      STREAM_MODEL_ALLOW_TEXT: gpt-6.3-astra
+      STREAM_MODEL_ALLOW_VISION: gpt-6.3-astra
+    volumes:
+      - ./qwen-astra-console.json:/llm/console/console.json:ro
+  agent:
+    volumes:
+      - ./qwen-astra-console.json:/llm/console/console.json:ro
+      - type: bind
+        source: ${AURORA_BOOKS_DIR:?}
+        target: /books
+        read_only: true
+        bind: {create_host_path: false}

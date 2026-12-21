@@ -675,7 +675,7 @@ def test_stream_snapshot_marks_edits_and_endings(tmp_path, monkeypatch):
     entries = [
         _turn_entry(0, tool_calls=[("validate", "{}")]),
         _turn_entry(1, tool_calls=[("write_file", '{"start_line": 1, "end_line": 2}')]),
-        _turn_entry(2, tool_calls=[("done", '{"message": "enough. really."}')]),
+        _turn_entry(2, tool_calls=[("reset", '{"message": "enough. really."}')]),
     ]
     snap = _snapshot(tmp_path, monkeypatch, entries)
     assert [t["is_edit"] for t in snap["turns"]] == [False, True, False]
@@ -1483,7 +1483,14 @@ def test_blog_route_paginates_and_rejects_bad_pages(tmp_path, monkeypatch):
         assert status == 404, bad
 
 
+def test_blog_route_missing_diode_mount(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "DIODE_DIR", str(tmp_path / "diode"))
+    status, _, body = call_stream_route("/blog")
+    assert status == 503 and b"The blog is unavailable." in body
+
+
 def test_blog_route_empty_folder(tmp_path, monkeypatch):
+    (tmp_path / "diode").mkdir()
     monkeypatch.setattr(server, "DIODE_DIR", str(tmp_path / "diode"))
     status, _, body = call_stream_route("/blog")
     assert status == 200 and b"Nothing posted." in body

@@ -510,7 +510,7 @@ def test_the_still_selector_survives_a_video_only_publication() -> None:
 
 def test_the_resolver_uses_the_named_selector_not_a_literal() -> None:
     source = read("video.py")
-    call = source.split("youtube:player_client=android", 1)[1][:120]
+    call = source.split("def resolve_binding(", 1)[1].split("timeout=RESOLVE_TIMEOUT_SECONDS", 1)[0]
 
     assert "STILL_FORMAT_SELECTOR" in call
     assert '"best[height<=720]"' not in call

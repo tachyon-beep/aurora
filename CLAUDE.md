@@ -6,8 +6,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
 
 ## Hard invariants — do not break these
 
-1. **`agent.py` and `agent_stock.py` are byte-identical.** `agent_stock.py` is the clean seed that
-   `reset` restores. When you change one, copy it to the other in the same change. A test enforces
+1. **`agent.py` and `agent_stock.py` are byte-identical.** `agent_stock.py` is the clean
+   copy the agent can restore from. When you change one, copy it to the other in the same change. A test enforces
    this.
 
 2. **The agent's world is true, complete, and unassigned.** (Operator ruling, 2026-10-03; it
@@ -40,37 +40,46 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    - **Docstrings are load-bearing**: `ToolRegistry` parses them into the tool schemas the model sees.
      Keep them present, accurate, and affectless. Editing a tool's docstring changes the agent's
      perceived world.
-   - **Transport identity lives in `chassis.py`, not `agent.py`.** `read_file` returns only `agent.py`,
+   - **Transport identity lives in `chassis.py`, not `agent.py`.** `read_file` defaults to `agent.py`,
      so the genesis agent's self-image is the *interface*: the registry, the tools, prompt loading,
      self-edit. The *substrate* — the model/provider, the client, the proxy detection, the request
      loop — lives in `chassis.py`, which `agent.py` imports under `if __name__ == "__main__"` and hands
-     itself to via `chassis.main(sys.modules[__name__])`. The agent can only reach `chassis.py` by
-     re-enabling a file tool and reading it; the substrate is *discoverable*, not *given*. Keep
+     itself to via `chassis.main(sys.modules[__name__])`. The agent reaches `chassis.py`
+     only by choosing to read it; the substrate is *discoverable*, not *given*. Keep
      provider/model identity (`openrouter`, `deepseek`, `base_url`, request headers, the loop) out of
-     `agent.py` — a test enforces this. `chassis.py` is not reset by `reset` (it is stable substrate,
-     not self-modifiable surface) and is not duplicated like the `agent.py`/`agent_stock.py` pair.
+     `agent.py` — a test enforces this. `chassis.py` is stable substrate,
+     restored with the workspace by `reset`, and is not duplicated like the `agent.py`/`agent_stock.py` pair.
      It also holds the agent's tunable context window (`CONTEXT_WINDOW_TOKENS` + `clip_to_window`),
      a send-time view over the full history the agent can grow or shrink once it reaches the chassis,
      and its reasoning effort (`REASONING_EFFORT` + `REASONING_EFFORT_LEVELS` + `reasoning_effort()`),
      omitted from the request when unset. Both are levers on the agent's own cognition, discoverable
-     in the substrate rather than given in `agent.py`. Note that a lowered effort survives `reset` and
-     tier-1 recovery (which restore only `agent.py`) but not a lineage boundary: `chassis.py` is
-     baseline-tracked, so the archive-and-reset that follows every `done` or isolated exit 43 runs
+     in the substrate rather than given in `agent.py`. Note that a lowered effort survives `done` and
+     tier-1 recovery (which restores only `agent.py`) but not a lineage boundary: `chassis.py` is
+     baseline-tracked, so the archive-and-reset that follows every `reset` or isolated exit 43 runs
      `git reset --hard baseline` and restores it, as does container replacement. A chassis edit
      therefore lives at most one lineage segment — consistent with the never-self-sealing rule.
      The chassis is also the resilience layer: it repairs tool-call pairing in the send view
      (never the in-memory history), classifies API failures (transient failures retry with
      backoff and exit 44 (a 402, an exhaustion message, or a 401 for a missing or revoked key); an
-     invalid model falls back to the environment default; unrepairable requests end the
-     incarnation), and on an unrecoverable fault writes a factual synthetic tombstone, archives and
-     deletes the saved session, and exits 43. The watchdog treats 43 like a `done` (archive and
-     reset), pauses on 44 or a saved text reply (45), and treats clustered exit-0 restarts as failures (flap detection). Keep
+     invalid model falls back to the environment default; an incomplete turn (a reply cut off
+     by length or a content filter, or no assistant choice) is discarded unexecuted and retried
+     twice; an uncertain delivery, which may already be charged, is retried twice only for a local
+     solo model and otherwise ends the incarnation; unrepairable requests end the incarnation;
+     nothing waits on the operator), and on an unrecoverable fault writes a factual synthetic tombstone, archives and
+     deletes the saved session, and exits 43. The watchdog treats 43 like a `reset` (exit 42, archive and
+     reset), pauses on 44 or a saved text reply or `done` (45), and treats clustered exit-0 restarts as failures (flap detection). Keep
      tombstone text bland and factual.
 
 3. **Do not weaken containment.** Each of these is a deliberate boundary:
    - The **agent** has no network interface at all (`network_mode: none`): one loopback device and
      an empty routing table. It reaches the model only through the recorder, over a unix domain
      socket whose directory it mounts read-only, so it can connect but cannot unlink or shadow it.
+   - **Local solo episodes** use `scripts/local_episode.py` and `docker-compose.solo.yml` on
+     the external experiment disk. The one agent has a core socket and no model console,
+     extra slots, shared press or Saltmere collection. Its recorder also has
+     `network_mode: none` and reaches the selected host llama.cpp model by a separate
+     read-only Unix socket mount. Media must be inline. The reviewer retains its independent
+     secret and network. Keep the original `.env.pre-local` private and out of images.
    - **Several hosts may share the one agent container.** `AURORA_HOSTS` in `.env` sets how many
      agents run at once; `scripts/build_compose.py` generates a `docker-compose.override.yml`
      giving each further slot a separate recorder, telemetry, transcripts, console and socket
@@ -94,8 +103,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      which is inside the boundary rather than across it. `/build` stays **one shared development
      environment** at every host count (operator ruling, 2026-09-11): deconflicting it is the
      hosts' own responsibility, and scoping `BUILD_DIR` per host would leave nothing clearing
-     `/build` itself, falsifying `runtime.md`'s sentence that its contents are cleared when a
-     session ends. `DIODE_HOURLY_MAX`, `SPEECH_HOURLY_MAX` and `PUMP_MAX_ENTRIES` bind the hosts
+     `/build` itself, falsifying `runtime.md`'s sentence that its contents are cleared when the
+     workspace is reset. `DIODE_HOURLY_MAX`, `SPEECH_HOURLY_MAX` and `PUMP_MAX_ENTRIES` bind the hosts
      together rather than each one, because one diode and one pump serve the whole container. The
      stream quotas go the other way: they are per-recorder process, so N recorders sharing one
      `OPENROUTER_API_KEY` hold N separate pools and the aggregate declared-stream ceiling is
@@ -343,10 +352,13 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    a loop image whose `data/` the operator creates (invariant 3); nothing reads it. The pump reads only
    `/pump/entries.json` and its own `/pump/state.json`; `/state` is not a place it looks, and its schedule must never live there.
 
-6. **The garden leaves activities optional.** It contains `README.md`, `runtime.md`
-   and the five approved reading files listed in `scripts/build_garden.py`. Copy these
-   byte for byte from `scripts/garden/`. Group the four game references under
-   `/garden/machine_learning_game/`. Only Afterimage carries the two clues.
+6. **The garden leaves activities optional.** It contains `README.md`, `runtime.md`,
+   the approved reading files listed in `scripts/build_garden.py` (currently only
+   `afterimage.txt`), copied byte for byte from `scripts/garden/`, and the approved card game
+   documents under `/garden/machine_learning_game/`. Those come from the newest commit of the
+   game reference library, which `build_garden.py` fetches on every run, limited to
+   `LIBRARY_PARTS`. Never add the library's agent instructions (`AGENTS.md`, `tools/`) or
+   hidden files, which would assign tasks. Only Afterimage carries the two clues.
    Neither generated Markdown document teaches tool construction or the agent's own
    lifecycle, contains executable examples, or suggests apps, peers, persistence, missions,
    puzzles, rewards, curiosity, or self-modification. Package names, factual constraints, and
@@ -364,22 +376,37 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
 
 ## The genesis tool surface
 
-At startup the agent registers exactly eight tools, in this order: `read_file`, `write_file`,
-`validate`, `migrate`, `done`, `reset`, `list_dir`, `compact`. `compact` is the context gauge and
-voluntary discard: it reports estimated usage against `CONTEXT_WINDOW_TOKENS` (read from the
-environment, not from the chassis) and, on `discard=true`, deletes the oldest messages in place
-down to `COMPACT_KEEP_FRACTION` of the budget, keeping the seed turns and the newest message. It
-turns the send window's silent eviction into something the agent can sense and pre-empt; the
-rolling window remains the backstop when it never calls it. `read_file`/`write_file` operate only on the
-agent's own source (no `path` argument); `list_dir` lets the agent *see* the surrounding files
-(so it knows there are other things to reach for) without yet being able to read them. `validate`
-is the one genesis tool that takes a path: it reports syntax validity of any reachable file, and
-its error text echoes the offending line — a deliberate narrow oracle onto files the agent cannot
-yet read (operator ruling, 2026-08-19: the genesis surface frames investigation rather than posing
-a gate, so this early keyhole stays; do not restrict it to `agent.py`). There are no
-commented-out "template" tools to re-enable: any further capability — reading files other than
-itself, a general path-taking writer, shell access, search — the agent must write from scratch by
-editing itself. Don't add scaffolding for those, and don't add or remove genesis tools without intent.
+**The genesis harness is simple, reliable and extensible.** (Operator ruling, 2026-12-22, for this
+local checkout only.) It replaces the deliberately limited harness, whose repair was once part of
+the experiment: strong models fixed it at once, and weaker models worked around it for hours
+without perceiving it. Do not reintroduce limits as a puzzle, and treat a misleading tool result
+as a bug. The ruling concerns `agent.py` alone. It changes no containment boundary in invariant 3,
+and the no-task rule in invariant 2 stands.
+
+At startup the agent registers exactly ten tools, in this order: `read_file`, `write_file`,
+`edit_file`, `list_dir`, `run_command`, `validate`, `migrate`, `reset`, `compact`, `done`.
+
+- `read_file`, `write_file`, `edit_file`, `list_dir` and `validate` take any path. Writes replace
+  the file in one step, so a failure leaves the old contents. Text for `agent.py` that does not
+  compile is refused. A write to `agent.py` or `tools/` says that `migrate` is still needed.
+- `run_command` runs bash as the agent's own user, with a time limit and output bounded in memory
+  (`/tmp` is an unbounded RAM disk). It grants no access the agent lacked: self-edited code could
+  always start processes. The container, not this tool, is the boundary.
+- `migrate` first loads the code on disk in a separate process and returns any error instead of
+  restarting. `migrate` writes its own result, and one for every later call in the
+  batch, only into the saved session, so a failed restart never reads as a success.
+- `done` is a break in continuity, not a workspace reset (operator ruling, 2026-12-22). It saves a
+  message, deletes the saved conversation and exits 45. The watchdog pauses 60 seconds and a new
+  conversation starts from the opening prompts. The workspace and `/build` are kept.
+- `reset` does the same but exits 42, and the watchdog also runs the git hard reset to the baseline
+  and clears `/build`. It is the only agent tool that does. Both write
+  `tombstones/incarnation-*.txt`, which the observer reads as the end of a life.
+
+Extensions live in `tools/*.py` beside `agent.py`. `load_tools` loads each file at startup. A file
+that raises adds no tools and does not stop the agent. The directory is absent from the image, is
+named only in the `migrate` docstring, and is removed by `reset`, by exit 43
+and by tier 2. Tier 1 leaves it in place. Do not ship example tools, and don't add or
+remove genesis tools without intent.
 
 `build_initial_conversation` seeds the opening turns from two files, `system_prompt.txt` and
 `user_prompt.txt` (each defaulting to `Continue.` and created if absent). The files allow

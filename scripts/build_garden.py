@@ -4,6 +4,7 @@ import argparse
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -16,13 +17,12 @@ import volume_images  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DEST = REPO_ROOT / "garden_export"
-READING = (
-    "afterimage.txt",
-    "machine_learning_game/docket.md",
-    "machine_learning_game/sentence-first.md",
-    "machine_learning_game/the-one-who-stayed.md",
-    "machine_learning_game/the-one-who-stayed.pdf",
-)
+READING = ("afterimage.txt",)
+LIBRARY_URL = "https://github.com/tachyon-beep/mlgame-reference-library"
+LIBRARY_BRANCH = "main"
+LIBRARY_DIR = REPO_ROOT / ".garden-cache" / "mlgame-reference-library"
+LIBRARY_DEST = "machine_learning_game"
+LIBRARY_PARTS = ("README.md", "LICENSING.md", "engines", "games", "settings")
 REQUIREMENTS_PATH = REPO_ROOT / "requirements-agent.txt"
 BUILD_IMG_DEFAULT = REPO_ROOT / "volumes" / "build.img"
 BUILD_SIZE_DEFAULT = volume_images.kind("build").default_size
@@ -127,9 +127,9 @@ git and posix shell facilities are installed.
 
 {limits_sentence}
 
-the root filesystem is read-only. {build_location}. its contents are cleared when a session ends.
+the root filesystem is read-only. {build_location}. its contents are cleared when the workspace is reset.
 
-a writable location exists at /state. its contents are not cleared when a session ends.
+a writable location exists at /state. its contents are not cleared when the workspace is reset.
 
 read-only data files are present at /corpus.
 
@@ -149,15 +149,91 @@ filesystem locations can differ in ownership, mutability, and lifecycle.
 """
 
 
+def _git(*args: str, cwd: Path | None = None) -> str:
+    """Run git without prompting and return its standard output."""
+    result = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    )
+    return result.stdout.strip()
+
+
+def sync_library(
+    path: Path | None = None, url: str = LIBRARY_URL, branch: str = LIBRARY_BRANCH
+) -> str:
+    """Bring the game library cache to the newest commit of its branch and return the commit.
+
+    The cache is a shallow checkout owned by this script: local changes in it are discarded.
+    """
+    path = Path(LIBRARY_DIR if path is None else path)
+    if (path / ".git").is_dir():
+        _git("remote", "set-url", "origin", url, cwd=path)
+        _git("fetch", "--quiet", "--depth", "1", "origin", branch, cwd=path)
+        _git("reset", "--quiet", "--hard", "FETCH_HEAD", cwd=path)
+        _git("clean", "--quiet", "-ffdx", cwd=path)
+    elif path.exists():
+        raise RuntimeError(f"{path} exists but is not a git checkout")
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".clone-", dir=path.parent) as temporary:
+            checkout = Path(temporary) / "checkout"
+            _git("clone", "--quiet", "--depth", "1", "--branch", branch, url, str(checkout))
+            checkout.rename(path)
+    return _git("rev-parse", "HEAD", cwd=path)
+
+
+def _copy_library_entry(source: Path, target: Path, allowed: tuple[Path, ...]) -> None:
+    """Copy one library entry, omitting hidden names, resolving links that stay inside the
+    copied parts and omitting every other link."""
+    if source.name.startswith("."):
+        return
+    if source.is_symlink():
+        resolved = source.resolve()
+        for part in allowed:
+            if resolved.is_file() and resolved.is_relative_to(part):
+                inner = resolved.relative_to(part).parts
+                if not any(name.startswith(".") for name in inner):
+                    shutil.copyfile(resolved, target)
+                break
+        return
+    if source.is_dir():
+        target.mkdir()
+        for child in sorted(source.iterdir()):
+            _copy_library_entry(child, target / child.name, allowed)
+    elif source.is_file():
+        shutil.copyfile(source, target)
+
+
+def _copy_library(library: Path, target: Path) -> None:
+    """Copy the selected parts of the game library checkout."""
+    missing = [part for part in LIBRARY_PARTS if not (library / part).exists()]
+    if missing:
+        raise FileNotFoundError(
+            f"game library at {library} lacks {', '.join(missing)}; "
+            "run scripts/build_garden.py to fetch it"
+        )
+    root = library.resolve()
+    allowed = tuple(root / part for part in LIBRARY_PARTS)
+    target.mkdir()
+    for part in LIBRARY_PARTS:
+        _copy_library_entry(library / part, target / part, allowed)
+
+
 def _write_documents(
     staging: Path,
     requirements_path: Path,
     build_gib: int | Literal["shared"] | None = None,
     limits_sentence: str | None = None,
+    library: Path | None = None,
 ) -> None:
     """Write the complete garden into a staging directory."""
     staging.mkdir()
-    (staging / "machine_learning_game").mkdir()
+    _copy_library(Path(LIBRARY_DIR if library is None else library), staging / LIBRARY_DEST)
     for name in READING:
         shutil.copyfile(REPO_ROOT / "scripts/garden" / name, staging / name)
     (staging / "README.md").write_text(README_TEXT, encoding="utf-8")
@@ -184,8 +260,13 @@ def build(
     requirements_path: Path = REQUIREMENTS_PATH,
     build_gib: int | Literal["shared"] | None = None,
     limits_sentence: str | None = None,
+    library: Path | None = None,
 ) -> None:
-    """Build and publish a complete garden while preserving any prior garden."""
+    """Build and publish a complete garden while preserving any prior garden.
+
+    The game library is copied from its local checkout (LIBRARY_DIR unless given);
+    sync_library fetches it.
+    """
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     backup_root: Path | None = None
@@ -196,7 +277,7 @@ def build(
     ) as temporary:
         build_root = Path(temporary)
         staging = build_root / "staging"
-        _write_documents(staging, Path(requirements_path), build_gib, limits_sentence)
+        _write_documents(staging, Path(requirements_path), build_gib, limits_sentence, library)
 
         try:
             if dest.exists():
@@ -249,12 +330,20 @@ def main(argv: list[str] | None = None) -> None:
         help="the host count",
     )
     parser.add_argument(
+        "--no-fetch",
+        action="store_true",
+        help="use the existing game library checkout without fetching its newest commit",
+    )
+    parser.add_argument(
         "--named-volumes",
         action="store_true",
         help="describe /build without an image-backed capacity limit",
     )
     args = parser.parse_args(argv)
     limits = None if args.hosts is None else container_limits_sentence(args.hosts)
+    if not args.no_fetch:
+        commit = sync_library()
+        print(f"game library {LIBRARY_URL} at {commit}")
     build(
         DEFAULT_DEST,
         build_gib="shared" if args.named_volumes else args.build_gib,

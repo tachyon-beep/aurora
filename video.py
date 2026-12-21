@@ -689,12 +689,12 @@ def run_binary(args, timeout):
     timeout or on exceeding the byte cap the process group is killed and the
     child waited on, and (-1, "") is returned; a leaked pid would eventually
     stop this service forking, and the restart that followed would reset the
-    in-memory allowances. Stderr is discarded. Undecodable bytes from the child
+    in-memory allowances. Other commands discard stderr. Undecodable bytes from the child
     are replaced rather than raised, since third-party output (a video title,
     extractor metadata) arrives in an arbitrary encoding and a mangled byte
     must not crash the poll loop; any other failure is likewise swallowed
     rather than raised. Worst-case wall clock is bounded at timeout + 6
-    seconds.
+    seconds. Decoder diagnostics use the same bounded pipe and stay inside the worker.
     """
     if not isinstance(args, (list, tuple)):
         raise TypeError("args must be an argument list, never a shell string")
@@ -702,7 +702,7 @@ def run_binary(args, timeout):
         process = subprocess.Popen(
             list(args),
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT if args[0] == "ffmpeg" else subprocess.DEVNULL,
             start_new_session=True,
         )
     except OSError:
@@ -1051,8 +1051,6 @@ def resolve_binding(video_id):
             "--dump-single-json",
             "--skip-download",
             "--no-warnings",
-            "--extractor-args",
-            "youtube:player_client=android",
             "-f",
             STILL_FORMAT_SELECTOR,
             f"https://www.youtube.com/watch?v={vid}",
@@ -1161,19 +1159,35 @@ def capture_still(binding, seconds, now):
         seconds = validated_offset(seconds, DURATION_MAX_SECONDS)
     except ValueError:
         return None, binding
-    if binding.manifest is None or now - binding.resolved_at > MANIFEST_TTL_SECONDS:
-        refreshed = resolve_binding(binding.video_id)
-        if refreshed is None:
+    started = time.monotonic()
+    needs_refresh = binding.manifest is None or now - binding.resolved_at > MANIFEST_TTL_SECONDS
+    for attempt in range(2):
+        if needs_refresh:
+            refreshed = resolve_binding(binding.video_id)
+            if refreshed is None:
+                return None, binding
+            binding = refreshed
+        ok, _ = classify_manifest(binding.manifest)
+        if not ok:
             return None, binding
-        binding = refreshed
-    ok, _ = classify_manifest(binding.manifest)
-    if not ok:
-        return None, binding
+        path, forbidden = _capture_manifest(binding, seconds)
+        if not forbidden:
+            return path, binding
+        # Discard a rejected signed URL even when there is no time left to refresh it.
+        binding = Binding(binding.video_id, binding.duration, None, binding.resolved_at)
+        if attempt or needs_refresh or time.monotonic() - started > 5:
+            break
+        needs_refresh = True
+    return None, binding
+
+
+def _capture_manifest(binding, seconds):
+    """Return the published frame path and whether the upstream rejected the media URL."""
     final = still_path(binding.video_id, seconds)
     work = tempfile.mkdtemp(prefix="still-")
     try:
         frame = os.path.join(work, "frame.jpg")
-        code, _ = run_binary(
+        code, diagnostic = run_binary(
             [
                 "ffmpeg",
                 "-hide_banner",
@@ -1194,19 +1208,21 @@ def capture_still(binding, seconds, now):
             ],
             timeout=STILL_TIMEOUT_SECONDS,
         )
-        if code != 0 or not os.path.exists(frame):
-            return None, binding
+        if code != 0:
+            return None, "403 Forbidden" in diagnostic
+        if not os.path.exists(frame):
+            return None, False
         if not _reencode(frame):
-            return None, binding
+            return None, False
         try:
             with open(frame, "rb") as f:
                 data = f.read()
             _replace_bytes(final, data)
         except OSError:
-            return None, binding
+            return None, False
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    return final, binding
+    return final, False
 
 
 UNKNOWN_COMMAND = "unknown command: {name}"

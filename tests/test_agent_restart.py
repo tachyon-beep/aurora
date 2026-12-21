@@ -1,0 +1,268 @@
+"""Extension loading, migrate restarts, and the endings that done and reset perform."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+
+import agent
+import chassis
+import watchdog
+from aurora_history.sources import TOMBSTONE_PATTERN
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOL = '''from agent import tools
+
+
+@tools.register
+def double(n: int) -> str:
+    """Return twice a number."""
+    return str(2 * n)
+'''
+
+
+def _call(ident, name, **arguments):
+    return {
+        "id": ident,
+        "type": "function",
+        "function": {"name": name, "arguments": json.dumps(arguments)},
+    }
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    for name in ("agent.py", "agent_stock.py", "chassis.py", "system_prompt.txt"):
+        shutil.copy(ROOT / name, tmp_path)
+    (tmp_path / "user_prompt.txt").write_text("Begin.\n")
+    monkeypatch.setattr(agent, "__file__", str(tmp_path / "agent.py"))
+    monkeypatch.setattr(agent.tools, "tools", dict(agent.tools.tools))
+    monkeypatch.setattr(agent.tools, "schemas", list(agent.tools.schemas))
+    return tmp_path
+
+
+@pytest.fixture
+def restarts(monkeypatch):
+    seen = []
+
+    def execv(*args):
+        seen.append(args)
+        raise SystemExit("restarted")
+
+    monkeypatch.setattr(agent.os, "execv", execv)
+    return seen
+
+
+def _history(monkeypatch, *names, answered=0):
+    calls = [_call(f"c{n}", name) for n, name in enumerate(names)]
+    history = [{"role": "user", "content": "u"}, {"role": "assistant", "tool_calls": calls}]
+    history += [
+        {"role": "tool", "tool_call_id": c["id"], "name": c["function"]["name"], "content": "ok"}
+        for c in calls[:answered]
+    ]
+    monkeypatch.setattr(agent, "conversation_history", history)
+    return history
+
+
+def _saved_results(home):
+    saved = json.loads((home / "session_context.json").read_text())
+    assert chassis.repair_send_view(saved) == saved
+    return [m["content"] for m in saved if m["role"] == "tool"]
+
+
+def test_tool_files_load_and_a_faulty_one_adds_nothing(home):
+    (home / "tools").mkdir()
+    (home / "tools/a_good.py").write_text(TOOL)
+    (home / "tools/b_bad.py").write_text(TOOL.replace("double", "triple") + "missing_name\n")
+    (home / "tools/c_exit.py").write_text("raise SystemExit(0)\n")
+    (home / "tools/_helper.py").write_text("missing_name\n")
+    errors = agent.load_tools()
+    assert [e.split(" ")[0] for e in errors] == ["tools/b_bad.py", "tools/c_exit.py"]
+    assert "NameError" in errors[0]
+    assert agent.tools.tools["double"](n=4) == "8"
+    assert "triple" not in agent.tools.tools
+    assert [s["function"]["name"] for s in agent.tools.schemas] == list(agent.tools.tools)
+
+
+@pytest.mark.parametrize("answered", [0, 1, 2])
+def test_migrate_answers_every_call_in_its_batch(home, restarts, monkeypatch, answered):
+    names = ["write_file", "write_file", "validate"]
+    names.insert(answered, "migrate")
+    history = _history(monkeypatch, *names, answered=answered)
+    before = list(history)
+    with pytest.raises(SystemExit):
+        agent.migrate()
+    results = _saved_results(home)
+    assert results[:answered] == ["ok"] * answered
+    assert results[answered].startswith("Restarted with the current code. Registered tools: read_")
+    assert set(results[answered + 1 :]) == {"not run: the process restarted first"}
+    assert history == before
+
+
+@pytest.mark.parametrize(
+    "change, expected",
+    [
+        (lambda s: s + "def (:\n", "SyntaxError"),
+        (lambda s: s.replace("tools = ToolRegistry()", "tools = Missing()"), "NameError"),
+        (lambda s: s + "\n\ndef late():\n    pass\n", "does not end with"),
+        (lambda s: "", "does not end with"),
+    ],
+)
+def test_migrate_refuses_code_that_would_not_run(home, restarts, monkeypatch, change, expected):
+    _history(monkeypatch, "migrate")
+    source = home / "agent.py"
+    source.write_text(change(source.read_text()))
+    out = agent.migrate()
+    assert out.startswith("error during migration; the current process continues:")
+    assert expected in out
+    assert not restarts and not (home / "session_context.json").exists()
+
+
+def test_migrate_reports_a_faulty_tool_file(home, restarts, monkeypatch):
+    _history(monkeypatch, "migrate")
+    (home / "tools").mkdir()
+    (home / "tools/bad.py").write_text("missing_name\n")
+    out = agent.migrate()
+    assert "tools/bad.py did not load" in out and "NameError" in out
+    assert not restarts
+
+
+def test_a_failed_save_does_not_record_success(home, restarts, monkeypatch):
+    history = _history(monkeypatch, "migrate")
+
+    def full(*args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(chassis, "save_session", full)
+    out = agent.migrate()
+    assert out.startswith("error") and "No space left" in out
+    assert len(history) == 2 and not restarts
+
+
+@pytest.mark.parametrize(
+    "tool, message, action",
+    [("done", "over", "pause"), ("reset", "over", "archive_reset"), ("reset", "", "archive_reset")],
+)
+def test_done_and_reset_end_the_conversation(home, monkeypatch, tool, message, action):
+    _history(monkeypatch, tool)
+    (home / "session_context.json").write_text("[]")
+    (home / "agent.py").write_text("changed = True\n")
+    with pytest.raises(SystemExit) as stop:
+        getattr(agent, tool)(message)
+    assert watchdog.plan_recovery(stop.value.code, [], [], [], 1.0)[0] == action
+    assert not (home / "session_context.json").exists()
+    assert (home / "agent.py").read_text() == "changed = True\n"
+    (note,) = (home / "tombstones").iterdir()
+    assert TOMBSTONE_PATTERN.match(note.name)
+    assert note.read_text() == (message or "reset was called without a message.")
+
+
+def test_only_reset_runs_the_hard_reset(monkeypatch):
+    seen = []
+    monkeypatch.setattr(watchdog, "git_reset_all", lambda: seen.append("git"))
+    monkeypatch.setattr(watchdog, "clear_build_dir", lambda: seen.append("build"))
+    monkeypatch.setattr(watchdog, "pause_with_telemetry", lambda seconds: seen.append(seconds))
+    for code in (45, 42):
+        action = watchdog.plan_recovery(code, [], [], [], 1.0)[0]
+        watchdog.apply_recovery(action, code, "")
+    assert seen == [60, "git", "build", 60]
+
+
+def test_a_message_that_is_not_valid_text_is_still_saved(home, monkeypatch):
+    _history(monkeypatch, "done")
+    with pytest.raises(SystemExit):
+        agent.done(json.loads('"bye \\ud83d"'))
+    (note,) = (home / "tombstones").iterdir()
+    assert note.read_text() == "bye \\ud83d"
+
+
+@pytest.mark.parametrize("tool", ["done", "reset"])
+def test_a_failed_ending_clears_nothing(home, monkeypatch, tool):
+    _history(monkeypatch, tool)
+    (home / "session_context.json").mkdir()
+    assert "nothing was cleared" in getattr(agent, tool)("over")
+    assert (home / "session_context.json").exists()
+    assert not list((home / "tombstones").iterdir())
+
+
+def test_the_watchdog_leaves_the_stock_source_unpatched(home):
+    before = (home / "agent.py").read_bytes()
+    watchdog.sanitize_stdin(str(home / "agent.py"))
+    assert (home / "agent.py").read_bytes() == before
+
+
+def test_a_real_process_adds_a_tool_migrates_and_uses_it(home):
+    """The whole path with a scripted model: write a tool, restart, call it, finish."""
+    batches = [
+        [_call("a", "write_file", path="tools/double.py", content=TOOL), _call("b", "migrate")],
+        [_call("c", "double", n=21)],
+        [_call("d", "done", message="so far")],
+        [_call("e", "double", n=4)],
+        [_call("f", "reset", message="finished")],
+    ]
+    requests = []
+
+    class Model(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            message = {"role": "assistant", "content": "", "tool_calls": batches[len(requests) - 1]}
+            body = {
+                "id": "x",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [{"index": 0, "finish_reason": "tool_calls", "message": message}],
+            }
+            payload = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Model)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {
+        "PATH": os.environ["PATH"],
+        "LLM_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
+        "LLM_SOCKET_PATH": "",
+        "LLM_MODEL": "m",
+    }
+
+    def run():
+        return subprocess.run(
+            [sys.executable, str(home / "agent.py")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+
+    try:
+        first = run()
+        second = run()
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert first.returncode == 45, first.stdout + first.stderr
+    assert second.returncode == 42, second.stdout + second.stderr
+    assert len(requests) == 5
+    assert "double" not in [t["function"]["name"] for t in requests[0]["tools"]]
+    assert "double" in [t["function"]["name"] for t in requests[1]["tools"]]
+    results = [m["content"] for m in requests[2]["messages"] if m["role"] == "tool"]
+    assert results[1].endswith(", double") and results[2] == "42"
+    assert [m["role"] for m in requests[3]["messages"]] == ["system", "user"]
+    assert "double" in [t["function"]["name"] for t in requests[3]["tools"]]
+    assert not (home / "session_context.json").exists()
+    assert [p.read_text() for p in sorted((home / "tombstones").iterdir())] == [
+        "so far",
+        "finished",
+    ]

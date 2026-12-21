@@ -3,6 +3,7 @@ import json as _json
 import os as _os
 import sys as _sys
 import time as _time
+from pathlib import Path
 
 import pytest
 from PIL import Image as _Image
@@ -2140,7 +2141,7 @@ def test_write_help_does_not_write_through_a_planted_symlink(volume):
     assert not _os.path.islink(video.HELP_FILE)
 
 
-def test_resolve_binding_pins_the_android_player_client(monkeypatch):
+def test_resolve_binding_uses_default_player_clients(monkeypatch):
     seen = {}
 
     def fake_run(argv, timeout):
@@ -2151,8 +2152,8 @@ def test_resolve_binding_pins_the_android_player_client(monkeypatch):
     binding = video.resolve_binding("dQw4w9WgXcQ")
     assert binding is not None
     argv = seen["argv"]
-    flag = argv.index("--extractor-args")
-    assert argv[flag + 1] == "youtube:player_client=android"
+    assert "--extractor-args" not in argv
+    assert argv[argv.index("-f") + 1] == video.STILL_FORMAT_SELECTOR
 
 
 def test_search_lines_bound_the_id_field():
@@ -2587,3 +2588,36 @@ def test_published_files_keep_the_existing_mode_and_default_to_0644(volume):
     assert _stat.S_IMODE(fresh.stat().st_mode) == 0o644
     path = video.write_output("search x", "text")
     assert _stat.S_IMODE(_os.stat(path).st_mode) == 0o644
+
+
+@pytest.mark.parametrize("second_forbidden", [False, True])
+def test_still_replaces_a_rejected_signed_url_once(volume, monkeypatch, second_forbidden):
+    old = _binding()
+    fresh = _binding(manifest="https://r1.googlevideo.com/new")
+    resolved = []
+    checked = []
+
+    def resolve(vid):
+        resolved.append(vid)
+        return fresh
+
+    def decode(args, timeout):
+        url = args[args.index("-i") + 1]
+        if url == old.manifest or second_forbidden:
+            return 8, "Server returned 403 Forbidden"
+        Path(args[-1]).write_bytes(b"jpeg")
+        return 0, ""
+
+    def classify(url):
+        checked.append(url)
+        return True, ""
+
+    monkeypatch.setattr(video, "resolve_binding", resolve)
+    monkeypatch.setattr(video, "classify_manifest", classify)
+    monkeypatch.setattr(video, "run_binary", decode)
+    monkeypatch.setattr(video, "_reencode", lambda path: True)
+    path, binding = video.capture_still(old, 40, now=1000)
+    assert checked == [old.manifest, "https://r1.googlevideo.com/new"]
+    assert resolved == [old.video_id]
+    assert bool(path) == (not second_forbidden)
+    assert binding.manifest == (None if second_forbidden else fresh.manifest)

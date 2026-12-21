@@ -19,6 +19,40 @@ def render(tmp_path, route, script, *, size="1440,900"):
 
 
 @pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+@pytest.mark.parametrize(
+    "route",
+    ["", "#fleet", "#agent/3/overview", "#press", "#outputs", "#agent/1/telemetry"],
+)
+def test_solo_dashboard_omits_roster_and_press(tmp_path, route):
+    script = """
+    window.fetch = async (url) => {
+      if (url.includes("path=press") || url.includes("/agent/3/") || url.includes("diag/streams"))
+        document.body.dataset.unwanted = "true";
+      if (url === "/api/fleet") return Response.json({mode: "live", run_id: "run",
+        agents: [{agent: 1, model: "bolt", solo: true, stage: {stats: {}}}]});
+      if (url === "/api/review") return Response.json({report: {
+        headline: "An early start", standfirst: "A new agent takes a look around.", cutoff: 123
+      }});
+      return Response.json({posts: [], page: 1});
+    };
+    """
+    dom = render(tmp_path, route, script, size="390,844")
+    body = dom.split("<body", 1)[1].split("<script", 1)[0]
+    assert "data-unwanted" not in body
+    assert "Fleet overview" not in body and "Shared press" not in body
+    assert 'class="agent-nav" hidden' in body
+    assert 'href="#review"' in body and 'href="#cameras"' in body
+    assert 'href="#outputs"' in body
+    if route in {"#press", "#outputs"}:
+        assert "<h2>Diode</h2>" in body
+    elif route == "#agent/1/telemetry":
+        assert "Request telemetry" in body and "Recorded streams" not in body
+    else:
+        assert "Recent turns" in body and 'href="#agent/1/activity"' in body
+        assert "An early start" in body
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
 def test_shared_press_displays_recent_text_and_images_as_data(tmp_path):
     script = """
     window.fetch = async (url) => {
@@ -257,3 +291,134 @@ def test_highlights_offer_a_distinct_story_when_the_roster_shows_the_last_reply(
     assert "The notebook · A tide table" in dom and "key=story" in dom
     assert dom.count("The newest reply") == 1 and "key=new" in dom
     assert "Called done" not in dom
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+@pytest.mark.parametrize("query,error,label", [
+    ("path=unknown", "directory_not_found", "This folder is unavailable."),
+    ("path=output&file=output%2Fold.txt", "file_not_found", "Back to folder"),
+])
+def test_missing_file_browser_item_keeps_navigation(tmp_path, query, error, label):
+    script = """
+    window.fetch = async (url) => {
+      if (url === "/api/fleet") return Response.json({mode: "live",
+        agents: [{agent: 1, solo: true, stage: {stats: {}}}]});
+      if (url.endsWith("/roots")) return Response.json({roots: ["diode"]});
+      return Response.json({error: ERROR}, {status: 404});
+    };
+    """.replace("ERROR", json.dumps(error))
+    dom = render(tmp_path, "#agent/1/files?root=diode&" + query, script)
+    body = dom.split("<body", 1)[1].split("<script", 1)[0]
+    assert label in body and 'aria-label="File path"' in body
+    assert "HTTP 404" not in body
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+@pytest.mark.parametrize(
+    "route,roots,responses,expected,absent",
+    [
+        ("#agent/1/files", ["diode"], {}, "Browse evidence", "Compare agent.py to stock"),
+        (
+            "#agent/1/files?diff=1",
+            ["work"],
+            {"diff": [404, {"error": "mirror_unavailable"}]},
+            "Back to folder",
+            "Records unavailable",
+        ),
+        (
+            "#outputs",
+            [],
+            {"blog": [404, {"error": "publication_disabled"}]},
+            "Blog publishing is disabled",
+            "The blog is unavailable.",
+        ),
+        (
+            "#agent/1/telemetry",
+            [],
+            {"recent": [503, {"error": "indexing"}]},
+            "The transcript index is being prepared",
+            "No indexed core requests with cache usage.",
+        ),
+        (
+            "#agent/1/telemetry",
+            [],
+            {"recent": [503, {"error": "source_unavailable"}]},
+            "Cache usage measurements are unavailable.",
+            "No indexed core requests with cache usage.",
+        ),
+        (
+            "#agent/1/telemetry",
+            [],
+            {"recent": [200, {"cache": {"measured": 0}}]},
+            "No indexed core requests with cache usage.",
+            "Cache usage measurements are unavailable.",
+        ),
+    ],
+)
+def test_optional_evidence_states(tmp_path, route, roots, responses, expected, absent):
+    script = """
+    window.fetch = async (url) => {
+      if (url === "/api/fleet") return Response.json({mode: "live",
+        agents: [{agent: 1, solo: true, stage: {stats: {}}}]});
+      if (url.endsWith("/roots")) return Response.json({roots: ROOTS});
+      const item = RESPONSES[url.split("?")[0].split("/").at(-1)];
+      return item ? Response.json(item[1], {status: item[0]}) : Response.json({});
+    };
+    """.replace("ROOTS", json.dumps(roots)).replace("RESPONSES", json.dumps(responses))
+    body = render(tmp_path, route, script).split("<body", 1)[1].split("<script", 1)[0]
+    assert expected in body and absent not in body
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_camera_poll_discovers_first_feed(tmp_path):
+    script = """
+    const defer = window.setTimeout;
+    window.setTimeout = (cb, ms, ...args) => defer(cb, ms === 60000 ? 600 : ms, ...args);
+    let calls = 0;
+    window.fetch = async (url) => {
+      if (url === "/api/fleet") return Response.json({mode:"live",
+        agents:[{agent:1, solo:true, stage:{stats:{}}}]});
+      if (url === "/api/cameras")
+        return Response.json({feeds: ++calls === 1 ? [] : [{feed:"1", title:"First camera"}]});
+      return Response.json({roots:[]});
+    };
+    """
+    body = render(tmp_path, "#cameras", script).split("<body", 1)[1].split("<script", 1)[0]
+    assert "First camera" in body
+    assert 'hidden="">No sensor frames were captured.' in body
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+@pytest.mark.parametrize("solo", [True, False])
+def test_solo_issue_fills_the_column_with_earlier_dispatches(tmp_path, solo):
+    script = """{
+    const ids = ["1000000", "2000000", "3000000", "4000000", "5000000"];
+    const soloRun = %s;
+    const asked = [];
+    const report = id => ({cutoff: Number(id) / 1e6, model: "astra", effort: "medium",
+      trends: ["Overview."], agents: [{agent: 1, headline: "Report " + id.slice(0, 1),
+        brief: "Brief " + id.slice(0, 1), paragraph: "Note.", lives: []}]});
+    window.fetch = async url => {
+      if (url === "/api/fleet") return Response.json({mode: "paused", run_id: "run",
+        agents: [{agent: 1, model: "bolt", solo: soloRun, stage: {stats: {}}}]});
+      const edition = new URL(url, location.href).searchParams.get("edition");
+      if (edition) asked.push(edition);
+      document.body.dataset.asked = asked.join(",");
+      const id = edition || ids.at(-1);
+      return Response.json({editions: ids, selected: id, report: report(id)});
+    };
+    }""" % ("true" if solo else "false")
+    dom = render(tmp_path, "#review", script)
+    body = dom.split("<body", 1)[1].split("<script", 1)[0]
+    assert "Report 5" in body
+    if solo:
+        assert "From earlier editions" in body and "<h2>Dispatches</h2>" in body
+        order = [body.index("Report " + n) for n in "5432"]
+        assert order == sorted(order)
+        assert "Report 1" not in body
+        for n in "432":
+            assert f'href="#review?edition={n}000000"' in body
+            assert f">No. {n} · " in body
+    else:
+        assert "From earlier editions" not in body and "Report 4" not in body
+        assert 'data-asked=""' in body

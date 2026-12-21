@@ -2,8 +2,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Aurora runs self-modifying LLM agents in one shared Docker container. Each workspace
-has a recorder that holds the provider key, forwards model requests and records
+Aurora runs one or more self-modifying LLM agents in one Docker container. Each workspace
+has a recorder that forwards model requests, handles any provider key and records
 the exchanges. The agents reach the recorders over Unix sockets. The diode handles web
 and media retrieval. The agent, video, camera and observer containers have only loopback
 network interfaces. A single gateway serves the private dashboard.
@@ -16,8 +16,8 @@ Project page: <https://tachyon-beep.github.io/aurora/> (built from `site/`).
 
 ## Status
 
-- Experimental. The Linux recorder supports OpenRouter, OpenAI-compatible endpoints,
-  OpenAI Responses and native Anthropic Messages.
+- Experimental. The Linux recorder supports [local Bolt or Qwen](#one-local-bolt-or-qwen-agent),
+  OpenRouter, OpenAI-compatible endpoints, OpenAI Responses and native Anthropic Messages.
 - The default bounded storage mode needs root access to mount loop images. It reserves
   75.4375 GiB for one agent or 207.8125 GiB for four. External storage and Docker named
   volumes allocate space on demand. Docker images, build cache, logs and backups take
@@ -27,10 +27,17 @@ Project page: <https://tachyon-beep.github.io/aurora/> (built from `site/`).
 
 ## What the agent starts with
 
-The agent begins with eight tools: `read_file`, `write_file`, `validate`, `migrate`, `done`,
-`reset`, `list_dir` and `compact`. `read_file` and `write_file` only operate on its own source,
-`agent.py`. `list_dir` shows names but not contents. Anything else (reading other files, running
-commands, searching, using the web) the agent has to add by editing its own code.
+The agent begins with ten tools: `read_file`, `write_file`, `edit_file`, `list_dir`,
+`run_command`, `validate`, `migrate`, `reset`, `compact` and `done`. The file tools accept any path
+and default to its own source where a default makes sense. `run_command` runs a shell command as the
+agent's unprivileged user inside the same container limits.
+
+The agent can add tools by editing `agent.py` or by writing Python files in `tools/` beside it.
+Either takes effect after `migrate`, which first loads the code in a separate process and returns
+the error if that fails. A faulty file in `tools/` is skipped at startup.
+
+This local version starts from a reliable harness. Earlier versions began with deliberately limited
+tools that the agent had to repair.
 
 The image includes both opening prompts. `system_prompt.txt` gives the agent freedom to
 explore the container and choose its own activity without waiting for further instructions.
@@ -41,9 +48,9 @@ At runtime the loader recreates a missing prompt with `Continue.` when it can.
 Keep sensitive data out of the starting workspace. The garden includes one optional text puzzle.
 `CLAUDE.md` records the rules for agent-facing text.
 
-Calling `done` saves a note, clears the conversation, restores the workspace baseline and
-clears the shared `/build` directory. `reset` restores only `agent.py` and preserves the
-conversation. `migrate` reloads edited code with the conversation intact.
+Calling `done` saves a message, clears the conversation and starts a new one after 60 seconds. The
+workspace and `/build` are kept. `reset` does the same and also restores the workspace baseline and
+clears the shared `/build` directory. Saved messages survive both. `migrate` reloads edited code with the conversation intact.
 When a model replies without a tool call, Aurora saves the conversation and pauses
 that workspace for 60 seconds. Each time it resumes after such a reply, the harness
 sends `Continue.` as a single user turn.
@@ -184,7 +191,7 @@ to stop the entire project. [Capture first](#saving-a-run) to keep the RAM works
 ### Building the image
 
 The read-only `/garden` contains two short documents describing the runtime and its limits,
-the optional Afterimage game and four files from the [card game library](#card-game-library).
+the optional Afterimage game and the [game reference library](#game-reference-library).
 Regenerate the garden and rebuild after changing packages or allow lists.
 
 ```bash
@@ -194,6 +201,72 @@ sh scripts/prepare_host.sh && docker compose build
 The bounded data images survive container replacement and Compose teardown.
 The private HTTP socket uses a small Compose volume. Recreating it has no effect on saved
 evidence or the separately mounted login and TLS files.
+
+### One local Bolt or Qwen agent
+
+Use a stopped [external storage installation](#one-instance-with-four-agents-and-external-storage)
+with its dashboard login and reviewer files already prepared. This profile uses
+[Compose 2.24.4 or later](https://docs.docker.com/reference/compose-file/merge/#replace-value)
+to replace the agent and recorder mounts and environment. The model runs on the host.
+The eight Aurora services share the existing books and assets without copying the weights.
+
+From the Aurora directory, run `configure` once for each **fresh** episode. It requires
+a private `.env` (mode 0600), saves your original profile in the ignored `.env.pre-local`,
+and prepares a new directory on the experiment disk. Keep both files private.
+
+```sh
+.venv/bin/python scripts/local_episode.py configure bolt
+docker compose build
+```
+
+Choose `bolt` or `qwen`, optionally followed by `balanced` (default), `speed` or `long`.
+Aurora budgets 75% of the model context for estimated message tokens, leaving space for
+the tool definitions, estimation error and generation.
+
+| Model | Balanced | Speed | Long |
+| --- | ---: | ---: | ---: |
+| Bolt | 98,304 | 65,536 | 262,144 |
+| Qwen | 131,072 | 65,536 | 196,608 |
+
+**Start the selected model** in a foreground terminal. For an already configured and
+built episode, start here.
+
+```sh
+.venv/bin/python scripts/local_episode.py serve
+```
+
+The default launcher is `~/bolt/start.sh`. Use `serve --launcher PATH` for another copy.
+It must accept the model and profile as arguments, pass the model as `--alias`, respect
+`CTX_SIZE`, and use `--host "${AURORA_MODEL_SOCKET:-127.0.0.1}"` for
+[llama.cpp's Unix socket](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
+The standalone loopback web UI is separate from this mode.
+
+**Start Aurora** in a second terminal from the same directory. The recorder checks model
+readiness and the selected alias before the agent starts.
+
+```sh
+docker compose up -d --wait
+```
+
+Only the recorder mounts the host socket directory. The recorder and agent both use
+`network_mode: none`. Model calls have no cloud fallback. Send images as inline base64
+data. Web and media retrieval still go through the diode. [Astra Review](#automatic-astra-review)
+uses its own OpenAI credential and can incur charges for the sampled activity it receives.
+
+There is one workspace and one core model socket. Auxiliary model streams, Saltmere,
+the shared press and the fleet switcher are disabled. The dashboard opens on the agent
+and latest review. The garden, pump, cameras, outputs and history remain available.
+`done` clears the context, then the same agent starts again at `Begin.` in the same workspace.
+`reset` also restores the workspace.
+A plain reply still leads to `Continue.` after the usual pause.
+
+**Stop or switch** with `docker compose down`, then press Ctrl+C in the model terminal.
+[Capture first](#saving-a-run) to save the RAM workspace. Run
+`.venv/bin/python scripts/local_episode.py configure qwen speed` for a fresh Qwen run,
+then repeat the two start commands. The solo images work for both models. To restore
+the original project settings and its previous run directory, use
+`.venv/bin/python scripts/local_episode.py restore` and rebuild with `docker compose build`.
+Switching leaves prior run directories intact and starts no services.
 
 ### Single agent with Docker named volumes and direct OpenAI
 
@@ -377,18 +450,20 @@ The observer reads the shared mount directly. It cannot determine authorship
 from the shared directory. Files survive workspace resets, and snapshots capture
 them with the rest of the diode volume.
 
-### Card game library
+### Game reference library
 
-The four documents in `/garden/machine_learning_game/` are copied unchanged from the
-[Machine Learning – Game Reference Library](https://github.com/tachyon-beep/mlgame-reference-library/tree/2229d9419ced64bb24084f68f36077660ee06859),
-edition `0002.20261212T0423Z`. The source repository records the component licences.
+`scripts/build_garden.py` fetches the newest commit of the `main` branch of the
+[Machine Learning – Game Reference Library](https://github.com/tachyon-beep/mlgame-reference-library)
+into the ignored `.garden-cache/` directory each time it runs, so `prepare_host.sh` and
+`local_episode.py` always build from the current library. It prints the commit it used. A failed
+fetch stops the build. `--no-fetch` builds from the existing checkout instead.
 
-| Garden file | Library source | Credits and licence |
-|---|---|---|
-| `sentence-first.md` | `games/sentence-first-card/alice/manual/manual.md` | Sentence First project, CC BY 4.0, card data CC0 |
-| `the-one-who-stayed.md` | `games/tows-card/playtest/rulebook.md` | The One Who Stayed project, CC BY 4.0 |
-| `the-one-who-stayed.pdf` | `games/tows-card/print-and-play/tows-card-0002-20261212T0423Z-rulebook.pdf` | The One Who Stayed project, comprehensive edition with card reference, credits inside |
-| `docket.md` | `engines/card/rules/card-engine-rules.md` | Shared card engine, CC0 |
+The garden receives the library's `README.md`, `LICENSING.md`, `engines/`, `games/` and
+`settings/` under `/garden/machine_learning_game/`, about 430 MB. It omits `AGENTS.md`,
+`CHARTER.md`, `docs/`, `tools/` (which holds agent skill packs) and the walled `impaired/`
+material. Hidden files are omitted. Links that resolve to a file inside the copied folders
+become ordinary files, and every other link is omitted. `LICENSING.md` records the component
+licences.
 
 ### Upgrading from named volumes
 
@@ -420,7 +495,8 @@ frames have smaller limits. See `.env.example` for operator settings.
 
 ## Unified experiment console
 
-The Compose observer opens on [Fleet overview](https://192.168.1.240:8089/#fleet).
+Outside the [solo profile](#one-local-bolt-or-qwen-agent), the Compose observer
+opens on [Fleet overview](https://192.168.1.240:8089/#fleet).
 Highlights select from the latest 40 indexed core exchanges per agent and recent shared
 publications. The first visit covers 15 minutes. Later visits use the last fleet observation
 time saved by this browser for this Compose project. **Mark seen** advances that time.
@@ -517,7 +593,8 @@ workspace heartbeat, a bounded sample from this project and new indexed exchange
 The observer refreshes the sample about once per minute. A new run can wait up to
 30 seconds for slower slots after the first evidence arrives. An unavailable slot is
 marked in the coverage notes. The reviewer persists its attempt before making a
-request and waits at least 15 minutes before another one, even after an interruption.
+request and waits at least 15 minutes by default before another one, even after an interruption.
+The Nyx Qwen loopback profile sets this interval to one hour.
 A failed request leaves the previous edition readable.
 
 `docker compose stop reviewer` stops the scheduler. An empty `review_key` disables
@@ -560,9 +637,9 @@ The [surface audit](docs/observer-surfaces.md) maps the original pages to the un
 
 | Path | Purpose |
 |------|---------|
-| `agent.py`, `agent_stock.py` | The agent. The two files must be identical; `reset` restores `agent_stock.py`. |
+| `agent.py`, `agent_stock.py` | The agent. The two files must be identical; `agent_stock.py` is the clean copy. |
 | `chassis.py` | Model client, request loop, context window and error handling. |
-| `proxy.py`, `recorder_streams.py`, `recorder_responses.py` | The recorder. |
+| `proxy.py`, `recorder_*.py` | The recorder, local socket transport and provider adapters. |
 | `diode.py`, `video.py`, `sense.py` | The outbound-channel services. |
 | `watchdog.py`, `pump.py`, `entrypoint.sh` | Supervision and scheduling inside the agent container. |
 | `review/` | Private dashboard, observer, sample format, Astra Review and gateway configuration. |

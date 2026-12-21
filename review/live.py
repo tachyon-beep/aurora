@@ -11,6 +11,7 @@ from pathlib import Path
 
 from aurora_history.sources import LIVE_NAME, DirectorySource
 from aurora_history.views_common import RevisionUnavailable, Snapshot, life_row
+from review import protocol
 from review.records import RecordResponse, Records
 from review.samples import sources_active
 from stage import codewatch, data, server
@@ -58,6 +59,10 @@ def roster(env):
                 "blog_enabled": publish in {"1", "yes", "on", "true"},
             }
         )
+    if env.get("AURORA_SOLO") == "1":
+        if count != 1:
+            raise ValueError("A solo episode needs exactly one agent")
+        agents[0]["solo"] = True
     return project, agents
 
 
@@ -209,6 +214,7 @@ class LiveRecords:
             agents = [row | {"error": "Last observation is stale"} for row in agents]
         return {
             "mode": "live",
+            "review_interval_minutes": protocol.REVIEW_INTERVAL_MINUTES,
             "run_id": self.run_id,
             "captured_at": captured or time.time(),
             "agents": agents,

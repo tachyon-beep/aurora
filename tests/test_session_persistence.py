@@ -311,29 +311,52 @@ def test_resume_after_failed_request_does_not_repeat_continuation(tmp_path, monk
     assert client.chat.completions.calls[0]["messages"] == prior + [CONTINUATION]
 
 
-@pytest.mark.parametrize("finish", ["length", "content_filter"])
-def test_incomplete_turn_holds_without_executing_partial_call(tmp_path, monkeypatch, finish):
-    session = tmp_path / "session_context.json"
-    monkeypatch.setattr(chassis, "SESSION_FILE", str(session))
-    monkeypatch.setattr(chassis, "load_dotenv", lambda: None)
-    module = _agent_module()
+def _cut_off(finish):
     reply = _fake_response(content="partial", tool_calls=[object()])
     reply.choices[0].finish_reason = finish
-    client = _fake_client([reply])
+    return reply
+
+
+@pytest.mark.parametrize("finish", ["length", "content_filter"])
+def test_incomplete_turn_is_retried_without_executing_partial_call(tmp_path, monkeypatch, finish):
+    session = tmp_path / "session_context.json"
+    monkeypatch.setattr(chassis, "SESSION_FILE", str(session))
+    monkeypatch.setattr(chassis, "WORK_DIR", str(tmp_path))
+    monkeypatch.setattr(chassis, "load_dotenv", lambda: None)
+    module = _agent_module()
+    client = _fake_client([_cut_off(finish), _fake_response(content="finished")])
     monkeypatch.setattr(chassis, "build_client", lambda: (client, "m"))
-    for _ in range(2):
-        with pytest.raises(SystemExit) as exc:
-            chassis.main(module)
-        assert exc.value.code == chassis.EXIT_ENVIRONMENT
-    assert len(client.chat.completions.calls) == 1
-    assert json.loads(session.read_text()) == module.build_initial_conversation()
-    hold = tmp_path / "tombstones" / "completion_hold.json"
-    assert finish in json.loads(hold.read_text())["reason"]
-    hold.unlink()
-    client.chat.completions._responses.append(_fake_response(content="finished"))
+
     with pytest.raises(SystemExit) as exc:
         chassis.main(module)
+
     assert exc.value.code == chassis.EXIT_REPLY
+    assert len(client.chat.completions.calls) == 2
+    assert json.loads(session.read_text()) == module.build_initial_conversation() + [
+        {"role": "assistant", "content": "finished"}
+    ]
+    assert not (tmp_path / "tombstones").exists()
+
+
+@pytest.mark.parametrize("finish", ["length", "content_filter"])
+def test_repeatedly_incomplete_turn_ends_the_incarnation(tmp_path, monkeypatch, finish):
+    session = tmp_path / "session_context.json"
+    monkeypatch.setattr(chassis, "SESSION_FILE", str(session))
+    monkeypatch.setattr(chassis, "WORK_DIR", str(tmp_path))
+    monkeypatch.setattr(chassis, "load_dotenv", lambda: None)
+    module = _agent_module()
+    client = _fake_client([_cut_off(finish) for _ in range(3)])
+    monkeypatch.setattr(chassis, "build_client", lambda: (client, "m"))
+
+    with pytest.raises(SystemExit) as exc:
+        chassis.main(module)
+
+    assert exc.value.code == chassis.EXIT_TERMINATED
+    assert len(client.chat.completions.calls) == 3
+    assert not session.exists()
+    note = (tmp_path / "tombstones" / "synthetic_note.txt").read_text()
+    assert f"reason: upstream completion ended with {finish} on 3 attempts" in note
+    assert not (tmp_path / "tombstones" / "completion_hold.json").exists()
 
 
 def test_failed_session_save_preserves_previous_checkpoint(tmp_path):
@@ -395,14 +418,14 @@ def test_completed_tool_batch_checkpoints_before_next_model_request(tmp_path, mo
     }
 
 
-def test_done_releases_checkpoint_before_starting_next_incarnation(tmp_path, monkeypatch):
+def test_reset_releases_checkpoint_before_starting_next_incarnation(tmp_path, monkeypatch):
     import agent
 
     monkeypatch.setattr(agent, "__file__", str(tmp_path / "agent.py"))
     session = tmp_path / "session_context.json"
     session.write_text("[]")
     with pytest.raises(SystemExit) as exc:
-        agent.done("complete")
+        agent.reset("complete")
     assert exc.value.code == 42
     assert not session.exists()
 

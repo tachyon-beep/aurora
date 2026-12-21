@@ -17,6 +17,12 @@ warn_if_unbounded() {
     [ -d /vendor ] && [ -d "$1" ] && [ "$(stat -c %d "$1")" = "$(stat -c %d /vendor)" ] \
         && echo "warning: $1 shares a filesystem with the host; its size boundary is absent" >&2 || true
 }
+if [ "${AURORA_SOLO:-0}" = 1 ]; then
+    if [ "${AURORA_HOSTS:-1}" != 1 ] || [ -n "${AURORA_COLLECTION:-}" ] || [ -L /press ]; then
+        echo "A solo episode needs the single-workspace image without a shared collection" >&2
+        exit 1
+    fi
+fi
 for mount_root in /state /diode /pump /video /build /telemetry /llm/console /llm/sock; do
     warn_if_unbounded "$mount_root" || true
 done
@@ -28,12 +34,14 @@ if [ "${AURORA_COLLECTION:-}" = saltmere ] && [ "${AURORA_HOSTS:-1}" != 4 ]; the
     echo "Saltmere requires four workspaces" >&2
     exit 1
 fi
-mkdir -p /diode/press
-if [ ! -e /diode/press/ABOUT ]; then
-    cp /usr/local/share/aurora/press.md /diode/press/ABOUT
-fi
 seed_workspace /work
-[ -e /llm/console/console.json ] || cp /usr/local/share/aurora/llm_console_seed.json /llm/console/console.json || echo "warning: could not seed the llm console" >&2
+if [ "${AURORA_SOLO:-0}" != 1 ]; then
+    mkdir -p /diode/press
+    if [ ! -e /diode/press/ABOUT ]; then
+        cp /usr/local/share/aurora/press.md /diode/press/ABOUT
+    fi
+    [ -e /llm/console/console.json ] || cp /usr/local/share/aurora/llm_console_seed.json /llm/console/console.json || echo "warning: could not seed the llm console" >&2
+fi
 ( while true; do python /usr/local/bin/pump.py || true; sleep 5; done ) &
 AURORA_HOSTS="${AURORA_HOSTS:-1}"
 n=2

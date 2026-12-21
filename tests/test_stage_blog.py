@@ -254,7 +254,9 @@ def _blog(tmp_path):
 
 
 def test_list_posts_missing_folder(tmp_path):
-    assert blog.list_posts(str(tmp_path / "nowhere")) == ([], False)
+    assert blog.list_posts(str(tmp_path)) == ([], False)
+    with pytest.raises(FileNotFoundError):
+        blog.list_posts(str(tmp_path / "nowhere"))
 
 
 def test_list_posts_newest_first_md_only_and_capped(tmp_path, monkeypatch):

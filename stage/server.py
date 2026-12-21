@@ -691,7 +691,7 @@ def _public_turn(turn):
         "tool_calls": tool_calls,
         "error": _public_error(turn.get("error")),
         "is_edit": any(name in ("write_file", "migrate") for name in names),
-        "is_end": any(name == "done" for name in names),
+        "is_end": any(name in ("done", "reset") for name in names),
     }
 
 
@@ -1341,7 +1341,10 @@ def blog_response(query):
         page = int(raw)
     except ValueError:
         return 404, "<!doctype html><title>not found</title><p>not found</p>"
-    names, list_truncated = blog.list_posts(DIODE_DIR)
+    try:
+        names, list_truncated = blog.list_posts(DIODE_DIR)
+    except OSError:
+        return 503, "<!doctype html><title>Blog unavailable</title><p>The blog is unavailable.</p>"
     window = blog.paginate(len(names), page)
     if window is None:
         return 404, "<!doctype html><title>not found</title><p>not found</p>"

@@ -136,9 +136,12 @@ def build(dest: Path | None = None, source: Path | None = None) -> dict:
         dest = DEFAULT_DEST
     if source is None:
         source = source_path()
+    solo = env_value("AURORA_SOLO", source) == "1"
     seed = {
-        "enable_streams": True,
-        "streams": declarations(
+        "enable_streams": not solo,
+        "streams": {}
+        if solo
+        else declarations(
             split_models(env_value(ALLOW_TEXT, source)),
             split_models(env_value(ALLOW_VISION, source)),
         ),

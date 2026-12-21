@@ -99,7 +99,7 @@ function pickHighlight(entries, since) {
   // observation here, while keeping resets and errors conspicuous.
   const latest = recordedAction(fresh[0]);
   return (
-    fresh.find((e) => e.actions.some((a) => a.name === "done" || a.name === "migrate")) ||
+    fresh.find((e) => e.actions.some((a) => ["done", "reset", "migrate"].includes(a.name))) ||
     fresh.find((e) => e.error) ||
     fresh.find((e) => e.output?.trim() && recordedAction(e) !== latest) ||
     fresh.find((e) => e.actions.some((a) => a.self_edit)) ||

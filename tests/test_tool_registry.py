@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Literal, Optional
 import agent
 
 
@@ -57,15 +57,50 @@ def test_every_registered_tool_has_a_nonempty_description():
         assert schema["function"]["description"].strip()
 
 
-def test_genesis_surface_is_exactly_eight_tools_in_order():
+def test_schema_optional_literal_and_quoted_types():
+    reg = agent.ToolRegistry()
+
+    @reg.register
+    def mixed(a: Optional[int] = None, b: "float" = 0, c: Literal[1, 2] = 1, *args, **kw) -> str:
+        """Mix types."""
+
+    params = reg.schemas[0]["function"]["parameters"]
+    assert {k: v["type"] for k, v in params["properties"].items()} == {
+        "a": "integer",
+        "b": "number",
+        "c": "integer",
+    }
+    assert params["properties"]["c"]["enum"] == [1, 2]
+    assert params["required"] == []
+
+
+def test_registering_a_name_again_replaces_its_schema():
+    reg = agent.ToolRegistry()
+
+    def sample(a: str) -> str:
+        """First."""
+
+    reg.register(sample)
+
+    def sample(b: int) -> str:
+        """Second."""
+
+    reg.register(sample)
+    assert [s["function"]["description"] for s in reg.schemas] == ["Second."]
+    assert reg.tools == {"sample": sample}
+
+
+def test_genesis_surface_is_exactly_ten_tools_in_order():
     assert list(agent.tools.tools) == [
         "read_file",
         "write_file",
+        "edit_file",
+        "list_dir",
+        "run_command",
         "validate",
         "migrate",
-        "done",
         "reset",
-        "list_dir",
         "compact",
+        "done",
     ]
     assert [s["function"]["name"] for s in agent.tools.schemas] == list(agent.tools.tools)

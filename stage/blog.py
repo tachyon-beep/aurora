@@ -361,7 +361,9 @@ def list_posts(diode_dir):
     blog_dir = os.path.join(diode_dir, "blog")
     try:
         names = sorted((n for n in directory_names(blog_dir) if n.endswith(".md")), reverse=True)
-    except OSError:
+    except FileNotFoundError:
+        if os.path.islink(blog_dir) or not os.path.isdir(diode_dir):
+            raise
         return [], False
     truncated = len(names) > POSTS_MAX
     kept = []

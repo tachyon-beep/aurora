@@ -1,0 +1,83 @@
+# Load between the base file and the external-storage overlay. Replace the
+# console mounts and provider variables instead of inheriting them from a fleet.
+x-bind: &bind
+  type: bind
+  bind: {create_host_path: false}
+
+services:
+  recorder:
+    networks: !reset []
+    network_mode: none
+    extra_hosts: !reset []
+    dns: !reset []
+    environment: !override
+      TRANSCRIPT_DIR: /transcripts
+      AURORA_LOCAL_MODEL: ${LLM_MODEL:?Choose bolt or qwen}
+    volumes: !override
+      - <<: *bind
+        source: ${AURORA_VOLUMES_DIR:?}/transcripts/data
+        target: /transcripts
+      - <<: *bind
+        source: ${AURORA_VOLUMES_DIR:?}/llm_sock/data
+        target: /llm/sock
+      - <<: *bind
+        source: ${AURORA_VOLUMES_DIR:?}/model
+        target: /run/llama
+        read_only: true
+    healthcheck:
+      test: ["CMD", "python", "-B", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/llm/sock/core.sock')"]
+      interval: 15s
+      start_period: 10m
+      start_interval: 2s
+      timeout: 4s
+      retries: 3
+
+  agent:
+    image: aurora-harness-solo
+    build:
+      args:
+        AURORA_HOSTS: "1"
+        AURORA_SOLO: "1"
+    depends_on:
+      recorder:
+        condition: service_healthy
+    environment: !override
+      AURORA_SOLO: "1"
+      LLM_MODEL: ${LLM_MODEL:?Choose bolt or qwen}
+      LLM_BASE_URL: http://localhost/api/v1
+      CONTEXT_WINDOW_TOKENS: ${CONTEXT_WINDOW_TOKENS:?Choose a context profile}
+      PUMP_MAX_ENTRIES: ${PUMP_MAX_ENTRIES:-32}
+      PUMP_MAX_CONCURRENT: ${PUMP_MAX_CONCURRENT:-8}
+    volumes: !override
+      - <<: *bind
+        source: ${AURORA_VOLUMES_DIR:?}/llm_sock/data
+        target: /llm/sock
+        read_only: true
+      - <<: *bind
+        source: ${AURORA_VOLUMES_DIR:?}/diode/data
+        target: /diode
+      - <<: *bind
+        source: ${AURORA_VOLUMES_DIR:?}/state/data
+        target: /state
+      - <<: *bind
+        source: ${AURORA_VOLUMES_DIR:?}/telemetry/data
+        target: /telemetry
+      - <<: *bind
+        source: ${AURORA_VOLUMES_DIR:?}/pump/data
+        target: /pump
+      - <<: *bind
+        source: ${AURORA_VOLUMES_DIR:?}/build/data
+        target: /build
+      - <<: *bind
+        source: ${AURORA_VOLUMES_DIR:?}/sense
+        target: /sense
+        read_only: true
+      - <<: *bind
+        source: ${AURORA_VOLUMES_DIR:?}/video/data
+        target: /video
+
+  observer:
+    environment:
+      AURORA_SOLO: "1"
+      HOST1_LLM_MODEL: ${LLM_MODEL:?Choose bolt or qwen}
+      HOST1_REASONING_EFFORT: ""

@@ -23,6 +23,7 @@ import difflib
 import gzip
 import hashlib
 import json
+import posixpath
 import re
 import shutil
 import time
@@ -54,7 +55,8 @@ PROMPT_CHARS = 2_000
 KEPT_REVISIONS = 3
 ERROR_DETAIL_CHARS = 300
 COPY_CHUNK = 1 << 20
-SELF_EDIT_TOOLS = ("write_file", "migrate")
+SELF_EDIT_TOOLS = ("write_file", "edit_file", "migrate")
+_OWN_SOURCE = re.compile(r"(?:/work\d*/)?(?:agent\.py|tools/[^/]+\.py)")
 LINE_EDITS = {"replace": (1, 1), "insert": (1, 0), "delete": (0, 1)}
 SOURCE_NEWLINES = 2
 MISSING_FOLDER_CYCLES = 2
@@ -168,6 +170,12 @@ def _source_argument(args: dict) -> str | None:
             if best is None or len(value) > len(args[best]):
                 best = key
     return best
+
+
+def _edits_own_source(name: str, args: dict | None) -> bool:
+    """Whether a file tool names the agent's own source. Calls without a path always did."""
+    path = args.get("path") if args is not None and name != "migrate" else None
+    return not isinstance(path, str) or bool(_OWN_SOURCE.fullmatch(posixpath.normpath(path)))
 
 
 def _diff_size(old: str, new: str) -> tuple[int, int]:
@@ -776,12 +784,21 @@ class Indexer:
         Only the agent loop's own calls edit its source; a sub-call or stream reply
         naming write_file is a model's answer to a tool, not the agent acting. A genesis
         write_file changes one line; a write or migrate carrying a string that spans
-        lines is a whole source, measured against the previous one.
+        lines is a whole source, measured against the previous one for the same path. An
+        edit_file call replaces a passage, measured by the two texts it names. File calls
+        on paths other than the agent's source are not self-edits.
         """
         edit = dict.fromkeys(("edit_kind", "added", "removed", "prev_seq", "prev_pos"))
-        edit["self_edit"] = int(loop and call.name in SELF_EDIT_TOOLS)
-        args = _arguments(call.arguments) if edit["self_edit"] else None
-        if args is None:
+        named = loop and call.name in SELF_EDIT_TOOLS
+        args = _arguments(call.arguments) if named else None
+        edit["self_edit"] = int(named and _edits_own_source(call.name, args))
+        if args is None or not edit["self_edit"]:
+            return edit
+        if call.name == "edit_file":
+            old, new = args.get("old_text"), args.get("new_text")
+            if isinstance(old, str) and isinstance(new, str):
+                edit["edit_kind"] = "line"
+                edit["added"], edit["removed"] = _diff_size(old, new)
             return edit
         mode = args.get("mode")
         genesis = call.name == "write_file" and type(args.get("line_number")) is int
@@ -793,7 +810,7 @@ class Indexer:
         if key is None:
             return edit
         edit["edit_kind"] = "source"
-        previous = self._previous_source(conn, key)
+        previous = self._previous_source(conn, key, args.get("path"))
         if previous is None:
             edit["added"], edit["removed"] = len(args[key].splitlines()), 0
         else:
@@ -801,15 +818,17 @@ class Indexer:
             edit["added"], edit["removed"] = _diff_size(old, args[key])
         return edit
 
-    def _previous_source(self, conn, key: str) -> tuple[int, int, str] | None:
-        """The newest earlier whole-source edit carrying the same argument key."""
+    def _previous_source(self, conn, key: str, path) -> tuple[int, int, str] | None:
+        """The newest earlier whole-source edit with the same argument key and path."""
         rows = conn.execute(
             "SELECT seq, pos, arguments FROM calls WHERE edit_kind = 'source'"
             " ORDER BY seq DESC, pos DESC"
         )
         for row in rows:
             args = _arguments(row["arguments"])
-            if args is not None and isinstance(args.get(key), str):
+            if args is None or args.get("path") != path:
+                continue
+            if isinstance(args.get(key), str):
                 return row["seq"], row["pos"], args[key]
         return None
 

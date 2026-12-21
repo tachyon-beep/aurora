@@ -7,7 +7,10 @@ import tempfile
 from pathlib import Path
 
 VERSION = 1
-INTERVAL = 15 * 60
+REVIEW_INTERVAL_MINUTES = int(os.environ.get("REVIEW_INTERVAL_MINUTES", "15"))
+if REVIEW_INTERVAL_MINUTES < 1:
+    raise ValueError("REVIEW_INTERVAL_MINUTES must be positive")
+INTERVAL = REVIEW_INTERVAL_MINUTES * 60
 HEARTBEAT_AGE = 25
 SAMPLE_AGE = 150
 SAMPLE_BYTES = 3 * 2**20

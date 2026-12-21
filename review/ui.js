@@ -127,11 +127,12 @@ async function get(url, signal) {
   const response = await fetch(url, { signal, cache: "no-store" });
   if (!response.ok) {
     const problem = await response.json().catch(() => ({}));
-    if (problem.error === "edition_not_found")
-      throw new Error("That edition is unavailable. Open the latest edition to see the archive.");
-    if (problem.error === "indexing")
-      throw new Error("The transcript index is being prepared. Try again in a moment.");
-    throw new Error("The record could not be read (HTTP " + response.status + ").");
+    const messages = {
+      edition_not_found: "That edition is unavailable. Open the latest edition to see the archive.",
+      indexing: "The transcript index is being prepared. Try again in a moment.",
+    };
+    const message = messages[problem.error] || "The record could not be read (HTTP " + response.status + ").";
+    throw Object.assign(new Error(message), { code: problem.error, status: response.status });
   }
   return response.json();
 }
@@ -142,6 +143,12 @@ function localState() {
   let page = ["review", "press", "cameras"].includes(raw) ? raw : "fleet";
   if (/^agent\/\d+(?:\/|$)/.test(raw)) page = "agent";
   if (page === "fleet" && q.blogPage) page = "press";
+  if (solo()) {
+    delete q.stream;
+    if (raw === "outputs") page = "press";
+    if (page === "fleet" || (page === "agent" && Number(id) !== 1))
+      return { page: "agent", agent: 1, section: "overview", q: {} };
+  }
   return {
     page,
     agent: Number(id),
@@ -152,6 +159,11 @@ function localState() {
 let fleet = null,
   controller = null,
   timer = null;
+function solo() {
+  return fleet?.agents.length === 1 && fleet.agents[0].solo === true;
+}
+const outputsLink = () => (solo() ? "#outputs" : "#press");
+const homeLink = () => (solo() ? href(1) : "#fleet");
 function current(node, yes) {
   if (yes) node.setAttribute("aria-current", "page");
   else node.removeAttribute("aria-current");
@@ -168,14 +180,30 @@ function agentDestination(agent, state) {
 }
 let previousNavigation = "";
 function names(state) {
-  const signature = JSON.stringify([state, fleet.agents.map((a) => [a.agent, a.model, a.effort])]);
+  const signature = JSON.stringify([
+    state,
+    solo(),
+    fleet.agents.map((a) => [a.agent, a.model, a.effort]),
+  ]);
   if (signature === previousNavigation) return;
   previousNavigation = signature;
   const nav = el("agents"),
     selector = el("scope");
+  document.querySelector(".agent-nav").hidden = solo();
+  document.querySelector(".brand").href = homeLink();
+  const home = el("fleet-link"),
+    outputs = el("press-link");
+  home.href = homeLink();
+  home.textContent = solo() ? "Agent overview" : "Fleet overview";
+  outputs.href = outputsLink();
+  outputs.textContent = solo() ? "Outputs" : "Shared press";
+  el("home-option").textContent = home.textContent;
+  el("home-option").value = solo() ? "1" : "fleet";
+  el("outputs-option").textContent = outputs.textContent;
+  el("outputs-option").value = outputsLink().slice(1);
   nav.replaceChildren();
   selector.querySelectorAll("[data-agent]").forEach((item) => item.remove());
-  for (const a of fleet.agents) {
+  for (const a of solo() ? [] : fleet.agents) {
     const n = a.agent;
     const ln = link(nav, "", agentDestination(n, state));
     badge(ln, a);
@@ -186,9 +214,11 @@ function names(state) {
     o.dataset.agent = n;
     o.value = String(n);
   }
-  selector.value = state.page === "agent" ? String(state.agent) : state.page;
+  selector.value = state.page === "agent" ? String(state.agent)
+    : state.page === "press" ? outputsLink().slice(1) : state.page;
   for (const name of ["fleet", "review", "press", "cameras"])
     current(el(name + "-link"), state.page === name);
+  if (solo()) current(home, state.page === "agent");
   const bar = el("sections"),
     sections = el("section-scope");
   bar.replaceChildren();
@@ -254,7 +284,7 @@ function replyPreview(row, text, agent, query) {
     );
 }
 
-function overview(view, a) {
+function overview(view, a, review) {
   const s = a.stage || {},
     stats = s.stats || {};
   if (a.error) add(view, "p", a.error, "warn");
@@ -263,7 +293,10 @@ function overview(view, a) {
       view,
       "This agent has no captured stage snapshot. The transcript and files may still be available.",
     );
-  metrics(view, [
+  const top = solo() ? add(view, "div", "", "fleet-top") : null;
+  const summary = top ? add(top, "div", "", "solo-summary") : view;
+  if (top) frontPage(top, review);
+  metrics(summary, [
     ["Current life", number(stats.incarnation)],
     [
       "Turns this life",
@@ -281,7 +314,7 @@ function overview(view, a) {
     beat = c.play?.phrase,
     colour = c.colour?.text;
   if (s.story?.text || beat || colour) {
-    const p = panel(view, "Stage commentary");
+    const p = panel(summary, "Stage commentary");
     if (beat) {
       meta(p, "Last action · " + stamp(c.play.epoch ?? stats.last_epoch));
       add(p, "p", beat);
@@ -345,6 +378,7 @@ async function activity(view, s, signal) {
   }
   const form = add(view, "form", "", "filters transcript-filters");
   const sl = add(form, "label", "Stream");
+  sl.hidden = solo();
   const select = add(sl, "select");
   select.setAttribute("aria-label", "Stream");
   option(select, "", "All streams");
@@ -683,17 +717,30 @@ async function files(view, s, signal) {
   const label = add(filters, "label", "Directory");
   const select = add(label, "select");
   for (const r of roots)
-    option(select, r, ["diode", "sense", "video"].includes(r) ? r + " (shared)" : r);
+    option(select, r, !solo() && ["diode", "sense", "video"].includes(r) ? r + " (shared)" : r);
   select.value = root;
   select.onchange = () => {
     location.hash = href(s.agent, "files", { root: select.value });
   };
-  localLink(filters, s, "Compare agent.py to stock", { root, diff: 1 });
   if (diff) {
-    const d = await req("diff");
-    add(box, "pre", d.diff || "Source matches the stock copy.");
+    localLink(filters, s, "Back to folder", { root, path });
+    if (!roots.includes("work")) {
+      empty(box, "The workspace mirror is unavailable for comparison.");
+      return;
+    }
+    try {
+      const d = await req("diff");
+      add(box, "pre", d.diff || "Source matches the stock copy.");
+    } catch (err) {
+      if (signal.aborted) return;
+      empty(box, ["work_unavailable", "mirror_unavailable"].includes(err.code)
+        ? "The workspace mirror is unavailable for comparison."
+        : "The source comparison could not be loaded.");
+    }
     return;
   }
+  if (roots.includes("work"))
+    localLink(filters, s, "Compare agent.py to stock", { root, path, diff: 1 });
   const parts = path.split("/").filter(Boolean);
   const crumb = add(box, "nav", "", "crumbs");
   crumb.setAttribute("aria-label", "File path");
@@ -705,7 +752,15 @@ async function files(view, s, signal) {
     localLink(crumb, s, p, { root, path: prefix }, "path");
   }
   if (file) {
-    const f = await req("file", { root, path: file, tail });
+    let f;
+    try {
+      f = await req("file", { root, path: file, tail });
+    } catch (err) {
+      if (err.status !== 404 || !["file_not_found", "path_not_found"].includes(err.code)) throw err;
+      empty(box, "This file is unavailable.");
+      localLink(box, s, "Back to folder", { root, path });
+      return;
+    }
     add(box, "h3", file);
     meta(box, bytes(f.size) + (f.truncated ? " · Preview truncated" : ""));
     const nav = add(box, "div", "", "tools");
@@ -729,7 +784,14 @@ async function files(view, s, signal) {
     } else add(box, "pre", f.content || "(empty file)");
     return;
   }
-  const f = await req("browse", { root, path });
+  let f;
+  try {
+    f = await req("browse", { root, path });
+  } catch (err) {
+    if (err.status !== 404 || !["directory_not_found", "path_not_found"].includes(err.code)) throw err;
+    empty(box, "This folder is unavailable. Choose another directory or use the path above.");
+    return;
+  }
   const body = table(box, ["Name", "Size", "Modified"]);
   for (const e of f.entries || []) {
     const full = path ? path + "/" + e.name : e.name;
@@ -747,7 +809,7 @@ async function files(view, s, signal) {
 }
 async function mediaView(view, s, signal) {
   const box = panel(view, "Agent " + s.agent + " · infrastructure activity");
-  meta(box, "Recorded tool calls whose arguments reference a shared resource path.");
+  meta(box, "Recorded tool calls whose arguments reference an infrastructure path.");
   const data = await get(
     endpoint(s.agent, "activity", { infrastructure: "1", before: s.q.before, limit: 40 }),
     signal,
@@ -759,8 +821,8 @@ async function mediaView(view, s, signal) {
   }
   if (!data.entries.length) empty(box, "No matching tool calls in this window.");
   if (data.has_earlier) localLink(box, s, "Older exchanges", { before: data.entries.at(-1).seq });
-  link(box, "View shared cameras", "#cameras");
-  link(box, "View shared outputs", "#press");
+  link(box, solo() ? "View cameras" : "View shared cameras", "#cameras");
+  link(box, solo() ? "View outputs" : "View shared outputs", outputsLink());
 }
 // Stage has two public request slots. Load one frame at a time so the other
 // remains available for normal stage activity during a gallery refresh.
@@ -840,14 +902,21 @@ function cameraPanel(view, data, full = false) {
     return;
   }
   if (data.preview) meta(box, "Independent live preview during a paused experiment.");
-  if (!visible.length) {
-    empty(box, full ? "No sensor frames were captured." : "No scene changes recorded yet.");
-  } else {
-    const grid = add(box, "div", "", "camera-grid");
-    if (!full) grid.classList.add("featured");
-    cameraRows(grid, visible);
-    meta(box, "Changes are flagged by the liveliness sensor. Frames retain publisher overlays.");
+  if (!full && !visible.length) {
+    empty(box, "No scene changes recorded yet.");
+    return;
   }
+  const grid = add(box, "div", "", "camera-grid");
+  if (!full) grid.classList.add("featured");
+  const noFrames = full ? empty(box, "No sensor frames were captured.") : null;
+  const details = meta(box, "Changes are flagged by the liveliness sensor. Frames retain publisher overlays.");
+  function update(rows) {
+    cameraRows(grid, rows);
+    details.hidden = !rows.length;
+    if (noFrames) noFrames.hidden = !!rows.length;
+  }
+  update(visible);
+  return { grid, update };
 }
 
 async function cameraView(view, source, signal) {
@@ -855,21 +924,19 @@ async function cameraView(view, source, signal) {
     get("/api/cameras", signal),
     source ? get(endpoint(source.agent, "roots"), signal).catch(() => null) : null,
   ]);
-  cameraPanel(view, data, true);
+  const { grid, update } = cameraPanel(view, data, true);
   const nav = add(view, "div", "", "tools");
   for (const root of ["sense", "video"])
     if (roots?.roots?.includes(root))
       link(nav, "Browse " + root + " files", href(source.agent, "files", { root }), "btn");
   if (data.preview || fleet.mode === "live") {
-    const grid = view.querySelector(".camera-grid");
-    if (!grid) return;
     const poll = async () => {
       if (signal.aborted || !grid.isConnected) return;
       try {
         if (!document.hidden) {
           const current = await get("/api/cameras", signal);
           if (!signal.aborted) {
-            cameraRows(grid, current.feeds);
+            update(current.feeds);
             loadFrames(grid);
             el("notice").textContent = "";
           }
@@ -945,8 +1012,9 @@ async function sharedMedia(view, s, signal, stage) {
     return;
   }
   const d = stage?.diode || {};
-  const p = panel(view, "Shared diode");
-  meta(p, "The agents use one command console. Its output log does not identify the requester.");
+  const p = panel(view, solo() ? "Diode" : "Shared diode");
+  if (!solo())
+    meta(p, "The agents use one command console. Its output log does not identify the requester.");
   const nav = add(p, "div", "", "tools");
   for (const path of ["output", "published", "spoken", "blog"])
     link(
@@ -967,7 +1035,7 @@ async function sharedMedia(view, s, signal, stage) {
   }
   if (!d.outputs?.length) empty(p, "No commands in the stage snapshot.");
   if (d.published?.length) {
-    const b = panel(view, "Shared publications");
+    const b = panel(view, solo() ? "Publications" : "Shared publications");
     for (const o of d.published) {
       const a = add(b, "article", "", "article");
       link(
@@ -979,14 +1047,17 @@ async function sharedMedia(view, s, signal, stage) {
     }
   }
   if (d.spoken?.length) {
-    const b = panel(view, "Shared audio");
+    const b = panel(view, solo() ? "Audio" : "Shared audio");
     for (const o of d.spoken) {
       add(b, "p", o.text || o.name);
       mediaElement(b, s.agent, "diode", "spoken/" + o.name);
     }
   }
-  const b = panel(view, "Shared blog");
-  if (blog.status !== "fulfilled") empty(b, "The blog is unavailable.");
+  const b = panel(view, solo() ? "Blog" : "Shared blog");
+  if (blog.status !== "fulfilled")
+    empty(b, blog.reason?.code === "publication_disabled"
+      ? "Blog publishing is disabled for this agent."
+      : "The blog is unavailable.");
   else {
     const result = blog.value;
     if (!result.posts?.length) empty(b, "No posts in this snapshot.");
@@ -1003,9 +1074,9 @@ async function sharedMedia(view, s, signal, stage) {
         );
     }
     const paging = add(b, "div", "", "tools");
-    if (result.page > 1) link(paging, "Previous posts", "#press?blogPage=" + (result.page - 1));
+    if (result.page > 1) link(paging, "Previous posts", outputsLink() + "?blogPage=" + (result.page - 1));
     if (result.page < result.pages)
-      link(paging, "More posts", "#press?blogPage=" + (result.page + 1));
+      link(paging, "More posts", outputsLink() + "?blogPage=" + (result.page + 1));
   }
 }
 async function telemetry(view, s, signal, stage) {
@@ -1030,7 +1101,14 @@ async function telemetry(view, s, signal, stage) {
     ]);
     link(c[0], lane.name, href(s.agent, "activity", { stream: lane.name }));
   }
-  const usage = (await req("recent").catch(() => null))?.cache;
+  let usage;
+  let cacheMessage = "Cache usage measurements are unavailable.";
+  try {
+    usage = (await req("recent")).cache;
+    if (usage?.measured === 0) cacheMessage = "No indexed core requests with cache usage.";
+  } catch (err) {
+    if (err.code === "indexing") cacheMessage = err.message;
+  }
   if (signal.aborted) return;
   const cache = panel(view, "Prompt cache");
   if (usage?.measured) {
@@ -1047,7 +1125,7 @@ async function telemetry(view, s, signal, stage) {
         number(usage.missing) +
         " missing or invalid · Cached share uses total cached input divided by total measured input.",
     );
-  } else empty(cache, "No indexed core requests with cache usage.");
+  } else empty(cache, cacheMessage);
   const code = panel(view, "Source changes");
   if (stage.code?.available)
     meta(
@@ -1058,7 +1136,7 @@ async function telemetry(view, s, signal, stage) {
         number(stage.code.removed) +
         " lines compared with stock",
     );
-  link(code, "Open source diff", href(s.agent, "files", { diff: 1 }));
+  if (stage.code?.available) link(code, "Open source diff", href(s.agent, "files", { diff: 1 }));
   if (stage.code?.latest_edit?.excerpt) add(code, "pre", stage.code.latest_edit.excerpt);
   for (const e of stage.events || []) {
     const row = add(code, "div", "", "row");
@@ -1074,7 +1152,7 @@ async function telemetry(view, s, signal, stage) {
   const lineagePath = fleet.mode === "live" ? "lineage" : "diag/incarnations";
   const [vols, streams, history] = await Promise.allSettled([
     req("diag/volumes"),
-    req("diag/streams"),
+    solo() ? null : req("diag/streams"),
     req(lineagePath),
   ]);
   if (signal.aborted) return;
@@ -1142,6 +1220,7 @@ async function telemetry(view, s, signal, stage) {
       cells(body, [row.name, bytes(row.used_bytes), bytes(row.capacity_bytes), row.status]);
     if (!d.volumes?.length) empty(v);
   } else empty(v, "Storage measurements unavailable.");
+  if (solo()) return;
   const streamBox = panel(view, "Recorded streams");
   if (streams.status === "fulfilled") {
     for (const r of streams.value.streams || []) {
@@ -1226,7 +1305,7 @@ async function agentView(content, s, data, signal) {
   if (!a) throw new Error("This agent is outside the captured run.");
   switch (s.section) {
     case "overview":
-      overview(content, a);
+      overview(content, a, solo() ? await get("/api/review", signal).catch(() => null) : null);
       break;
     case "activity":
       await activity(content, s, signal);
@@ -1253,8 +1332,8 @@ async function refresh(background = false) {
   const own = new AbortController();
   const { signal } = own;
   controller = own;
-  const s = localState(),
-    view = el("view");
+  let s = localState();
+  const view = el("view");
   view.setAttribute("aria-busy", "true");
   if (!background) {
     document.body.dataset.page = s.page;
@@ -1271,18 +1350,25 @@ async function refresh(background = false) {
     if (signal.aborted || (background && reading(view))) return;
     const previous = fleet;
     fleet = next;
+    s = localState();
+    document.body.dataset.page = s.page;
+    document.body.dataset.section = s.page === "agent" ? s.section : "";
     const content = document.createDocumentFragment();
     const source = fleet.agents.find((a) => a.stage?.stats) || fleet.agents[0];
     let selected = null,
       issue = null;
     if (s.page === "fleet") await fleetView(content, s, signal);
-    if (s.page === "review")
+    if (s.page === "review") {
       issue = await get("/api/review" + params({ edition: s.q.edition }), signal);
+      if (solo()) issue.earlier = await earlierDispatches(issue, signal);
+    }
     if (s.page === "agent") selected = await agentView(content, s, next, signal);
     if (s.page === "cameras") await cameraView(content, source, signal);
     if (s.page === "press" && source) {
-      const items = await pressEditions(source.agent, signal).catch(() => null);
-      sharedPress(content, source.agent, items, true);
+      if (!solo()) {
+        const items = await pressEditions(source.agent, signal).catch(() => null);
+        sharedPress(content, source.agent, items, true);
+      }
       await sharedMedia(content, { ...s, agent: source.agent }, signal, source.stage);
     }
     if (signal.aborted) return;
@@ -1297,14 +1383,14 @@ async function refresh(background = false) {
       reviewView(content, issue);
     } else if (selected)
       intro(
-        identity(selected),
+        solo() ? "Solo episode" : identity(selected),
         sectionLabels[s.section],
         [modelLabel(selected), capture()].filter(Boolean).join(" · "),
       );
     else
       intro(
         "Experiment",
-        { fleet: "Fleet overview", cameras: "Cameras", press: "Shared press" }[s.page],
+        { fleet: "Fleet overview", cameras: "Cameras", press: solo() ? "Outputs" : "Shared press" }[s.page],
         capture(),
       );
     view.replaceChildren(content);
@@ -1333,7 +1419,7 @@ async function refresh(background = false) {
       const actions = add(view, "div", "", "tools");
       button(actions, "Try again", () => refresh());
       if (s.page === "review" && s.q.edition) link(actions, "Latest edition", "#review");
-      link(actions, "Fleet overview", "#fleet");
+      link(actions, solo() ? "Agent overview" : "Fleet overview", homeLink());
     }
   } finally {
     if (!signal.aborted) {

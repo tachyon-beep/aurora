@@ -118,3 +118,10 @@ def test_compact_is_registered_with_a_boolean_discard():
     schema = [s for s in agent.tools.schemas if s["function"]["name"] == "compact"][0]
     assert schema["function"]["parameters"]["properties"]["discard"]["type"] == "boolean"
     assert schema["function"]["parameters"]["required"] == []
+
+
+def test_discard_ignores_a_false_string(monkeypatch):
+    monkeypatch.setenv("CONTEXT_WINDOW_TOKENS", "10000")
+    agent.conversation_history[:] = _fill(20)
+    assert "deleted" not in agent.compact(discard="false")
+    assert len(agent.conversation_history) == 42

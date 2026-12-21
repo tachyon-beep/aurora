@@ -37,7 +37,7 @@ EMPTY_DIODE = {"outputs": []}
     "tool,age,life_turns,kind",
     [
         ("run_shell", 5, 10, "working"),
-        ("done", 3600, 10, "ending"),
+        ("reset", 3600, 10, "ending"),
         ("run_shell", 3600, 1, "new_life"),
     ],
 )
@@ -96,10 +96,12 @@ def test_long_whitespace_and_control_prefixes_do_not_scan_the_remainder():
         assert commentary._field(value) == ""
 
 
-def test_done_call_is_the_loudest_beat():
-    turns = [_turn(1, NOW - 5, tools=("write_file",)), _turn(2, NOW - 1, tools=("done",))]
+@pytest.mark.parametrize("tool", ["done", "reset"])
+def test_an_ending_call_is_the_loudest_beat(tool):
+    turns = [_turn(1, NOW - 5, tools=("write_file",)), _turn(2, NOW - 1, tools=(tool,))]
     beat = commentary.detect_beat(turns, _stats(), EMPTY_DIODE, [], NOW)
     assert beat["kind"] == "ending"
+    assert beat["call"] == tool
 
 
 def test_a_young_life_beats_a_self_edit():

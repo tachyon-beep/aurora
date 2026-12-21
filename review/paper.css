@@ -214,6 +214,9 @@ body[data-page="review"] .mast {
   padding-bottom: 10px;
   border-bottom: 3px double var(--print);
 }
+.dispatches > .paper-label.earlier {
+  margin-top: 22px;
+}
 .dispatch {
   border-bottom: 1px solid #958f80;
   padding: 14px 0;

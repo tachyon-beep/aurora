@@ -234,7 +234,7 @@ def test_recovery_waits_keep_the_work_mirror_live_without_extending_the_pause(mo
     for status, duration in [
         (watchdog.EXIT_REPLY, 60),
         (watchdog.EXIT_ENVIRONMENT, 60),
-        (watchdog.EXIT_DONE, 60),
+        (watchdog.EXIT_RESET, 60),
         (watchdog.EXIT_TERMINATED, 10),
     ]:
         clock[0] = 0

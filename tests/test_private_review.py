@@ -384,3 +384,16 @@ def test_stopping_observer_removes_socket_and_reviewer_heartbeat(tmp_path):
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=5)
+
+
+def test_six_hour_review_interval_uses_last_persisted_attempt(tmp_path, monkeypatch):
+    service = setup_review(tmp_path)
+    monkeypatch.setattr(protocol, "INTERVAL", 6 * 3600)
+    monkeypatch.setattr(model, "compose_report", lambda windows, key, cutoff: {"cutoff": cutoff})
+    write_sample(service, 100)
+    assert service.tick(100)
+    due = 100 + 6 * 3600
+    write_sample(service, due - 1, cursor=2)
+    restarted = reviewer.Reviewer("test", 1, service.inputs, service.outputs, service.secret)
+    assert not restarted.tick(due - 1)
+    assert restarted.tick(due)

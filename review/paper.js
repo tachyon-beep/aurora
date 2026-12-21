@@ -5,6 +5,24 @@ const issueLink = (id) => "#review" + params({ edition: id });
 const issueTime = (id) => new Date(Number(id) / 1000);
 const clockTime = (date) =>
   date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const issueDay = (date) => date.toLocaleDateString(undefined, { day: "numeric", month: "short" });
+// A solo issue has one dispatch; the column also carries the agent's dispatches from this many
+// earlier editions of the same run, newest first.
+const EARLIER_DISPATCHES = 3;
+
+async function earlierDispatches(issue, signal) {
+  const ids = issue.editions || [];
+  const at = ids.indexOf(issue.selected);
+  if (!issue.report || at < 1) return [];
+  const wanted = ids.slice(Math.max(0, at - EARLIER_DISPATCHES), at).reverse();
+  const found = await Promise.allSettled(
+    wanted.map((id) => get("/api/review" + params({ edition: id }), signal)),
+  );
+  return found.flatMap((result, n) => {
+    const agent = result.status === "fulfilled" && result.value.report?.agents?.[0];
+    return agent ? [{ id: wanted[n], serial: ids.indexOf(wanted[n]) + 1, agent }] : [];
+  });
+}
 
 function editionTools(ids, selected) {
   const bar = el("editions");
@@ -19,8 +37,7 @@ function editionTools(ids, selected) {
   select.id = "edition";
   for (let n = ids.length - 1; n >= 0; n--) {
     const date = issueTime(ids[n]);
-    const day = date.toLocaleDateString(undefined, { day: "numeric", month: "short" });
-    option(select, ids[n], "No. " + (n + 1) + " · " + day + " · " + clockTime(date));
+    option(select, ids[n], "No. " + (n + 1) + " · " + issueDay(date) + " · " + clockTime(date));
   }
   select.value = selected;
   select.onchange = () => {
@@ -47,7 +64,7 @@ function newspaperHeading(parent, count, when, serial, current) {
   title.append("Astra Review");
   const right = add(head, "div");
   add(right, "strong", number(count) + (count === 1 ? " agent" : " agents"));
-  add(right, "em", "One shared environment");
+  add(right, "em", solo() ? "Local episode" : "One shared environment");
   const line = add(parent, "div", "", "dateline");
   const edition = current ? "Latest edition" : "Archive edition";
   const label = add(line, "span", serial ? "No. " + serial + " · " : "Saved edition");
@@ -67,10 +84,14 @@ function newspaperHeading(parent, count, when, serial, current) {
   );
 }
 
-function dispatch(parent, a, commonNotes) {
+function dispatch(parent, a, commonNotes, edition = null) {
   const story = add(parent, "article", "", "dispatch");
   const who = fleet.agents.find((r) => r.agent === a.agent) || a;
-  link(story, identity(who), href(a.agent), "paper-label");
+  if (edition) {
+    const date = issueTime(edition.id);
+    const label = "No. " + edition.serial + " · " + issueDay(date) + " · " + clockTime(date);
+    link(story, label, issueLink(edition.id), "paper-label");
+  } else link(story, identity(who), href(a.agent), "paper-label");
   if (a.headline) add(story, "h3", a.headline);
   add(story, "p", a.brief || a.paragraph);
   const details = add(story, "details");
@@ -117,7 +138,7 @@ function reviewView(view, data) {
           ? "The review is being prepared."
           : "No saved review is available for this run."),
     );
-    link(view, "Back to fleet", "#fleet");
+    link(view, solo() ? "Back to agent" : "Back to fleet", homeLink());
     return;
   }
   const when = new Date(r.cutoff * 1000);
@@ -160,21 +181,28 @@ function reviewView(view, data) {
   );
   for (const text of common) add(lead, "p", text, "source-note");
   const news = add(columns, "section", "", "dispatches");
-  add(news, "h2", "Dispatches");
-  add(news, "div", "From the workspaces", "paper-label");
+  const earlier = solo() ? data.earlier || [] : [];
+  add(news, "h2", solo() && !earlier.length ? "Dispatch" : "Dispatches");
+  add(news, "div", solo() ? "From the workspace" : "From the workspaces", "paper-label");
   for (const agent of r.agents) dispatch(news, agent, common);
+  if (earlier.length) {
+    add(news, "div", "From earlier editions", "paper-label earlier");
+    for (const past of earlier) dispatch(news, past.agent, [], past);
+  }
   const footer = add(paper, "footer");
-  link(footer, "← Fleet overview", "#fleet");
+  link(footer, solo() ? "← Agent overview" : "← Fleet overview", homeLink());
   add(footer, "span", when.toLocaleDateString(undefined, { dateStyle: "long" }));
   if (!latest) link(footer, "Latest edition →", "#review");
   else if (serial > 1) link(footer, "Previous edition", issueLink(ids[serial - 2]));
-  else link(footer, "Shared press", "#press");
+  else link(footer, solo() ? "Outputs" : "Shared press", outputsLink());
   if (fleet.mode === "live" && latest) {
-    const due = new Date(Math.round((r.cutoff + 900) / 60) * 60000);
+    const minutes = fleet.review_interval_minutes || 15;
+    const cadence = minutes % 60 === 0 ? (minutes / 60) + "-hour" : minutes + "-minute";
+    const due = new Date(Math.round((r.cutoff + minutes * 60) / 60) * 60000);
     add(
       paper,
       "p",
-      "On a 15-minute schedule · " +
+      "On a " + cadence + " schedule · " +
         (due > new Date()
           ? "Next review expected around " + clockTime(due)
           : "Waiting for a newer report") +

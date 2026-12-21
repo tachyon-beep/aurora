@@ -402,20 +402,19 @@ echo "==> agent has the workshop runtime packages"
 docker compose exec -T agent python -c "import openai, numpy, sympy, networkx, rich, yaml, bs4, markdownify, fastapi, uvicorn, websockets, jinja2, zmq, aiosqlite, psutil, watchfiles, simpy, jsonschema, pytest, hypothesis"
 docker compose exec -T agent ruff --version >/dev/null
 
-echo "==> garden contains seven read-only documents"
+echo "==> garden contains its documents and the game library"
 docker compose exec -T agent sh -c '
   test -f /garden/README.md &&
   test -f /garden/runtime.md &&
   test -f /garden/afterimage.txt &&
-  test "$(find /garden -type f | wc -l)" -eq 7 &&
-  test "$(find /garden -mindepth 1 -type d)" = /garden/machine_learning_game
+  test "$(find /garden -maxdepth 1 -mindepth 1 | wc -l)" -eq 4 &&
+  test -d /garden/machine_learning_game/games &&
+  test -z "$(find /garden -type l)"
 '
 docker compose exec -T agent cat /garden/afterimage.txt > "$VERIFY_ROOT/afterimage.txt"
 cmp scripts/garden/afterimage.txt "$VERIFY_ROOT/afterimage.txt"
-for name in docket.md sentence-first.md the-one-who-stayed.md the-one-who-stayed.pdf; do
-  docker compose exec -T agent cat "/garden/machine_learning_game/$name" > "$VERIFY_ROOT/$name"
-  cmp "scripts/garden/machine_learning_game/$name" "$VERIFY_ROOT/$name"
-done
+test "$(docker compose exec -T agent find /garden/machine_learning_game -type f | wc -l)" \
+  -eq "$(find garden_export/machine_learning_game -type f | wc -l)"
 docker compose exec -T agent sh -c 'test -w /press && test -f /press/ABOUT && test /press -ef /diode/press'
 if [ "$VERIFY_HOSTS" = 4 ]; then
   for tree in $work_trees; do

@@ -110,11 +110,11 @@ def test_lineage_prefers_tombstones(tmp_path):
     assert out[0]["source"] == "tombstone"
 
 
-def test_lineage_falls_back_to_done_calls(tmp_path):
+def test_lineage_falls_back_to_reset_calls(tmp_path):
     turns = [
         {
             "index": 4,
-            "tool_calls": [{"name": "done", "arguments": '{"message": "went well. details."}'}],
+            "tool_calls": [{"name": "reset", "arguments": '{"message": "went well. details."}'}],
         },
     ]
     out = data.lineage(str(tmp_path), turns)
@@ -389,7 +389,7 @@ def test_self_modification_events_phrase_what_changed():
     assert events[1]["summary"] == "read_file accepts a path"
     assert events[1]["quoted"] is True
     assert events[2]["summary"] == "everything written this life is gone"
-    assert events[3]["headline"] == "ENDED ITSELF"
+    assert events[3]["headline"] == "CLEARED ITS CONTEXT"
     assert events[3]["summary"] == "it matters."
     assert events[3]["quoted"] is True
     assert events[4]["headline"] == "REWROTE ITS OWN SOURCE"
@@ -921,8 +921,8 @@ def test_self_modification_events_ignores_subcalls():
 
 def test_lineage_transcript_fallback_ignores_subcalls(tmp_path):
     turns = [
-        _turn(4, kind="subcall", tool_calls=[("done", '{"message": "not a real ending."}')]),
-        _turn(5, tool_calls=[("done", '{"message": "the real ending."}')]),
+        _turn(4, kind="subcall", tool_calls=[("reset", '{"message": "not a real ending."}')]),
+        _turn(5, tool_calls=[("reset", '{"message": "the real ending."}')]),
     ]
     out = data.lineage(str(tmp_path), turns)
     assert len(out) == 1

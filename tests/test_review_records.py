@@ -258,3 +258,36 @@ def test_cache_coverage_counts_input_tokens_and_missing_usage_separately(tmp_pat
         "measured": 3,
         "missing": 3,
     }
+
+
+def test_unwritten_diode_folders_browse_as_empty(tmp_path):
+    snapshot = tmp_path / "snapshot"
+    diode = snapshot / "shared/diode"
+    diode.mkdir(parents=True)
+    records = Records(snapshot, tmp_path / "indexes", 1)
+
+    def browse(path):
+        return records.get(1, "browse", {"root": "diode", "path": path})
+
+    for name in ("published", "spoken", "blog"):
+        assert read(browse(name)) == {"entries": []}
+        assert not (diode / name).exists()
+    assert browse("typo").status == 404
+    (diode / "spoken").touch()
+    assert browse("spoken").status == 404
+    (diode / "blog").symlink_to(diode / "missing")
+    assert browse("blog").status == 404
+    (diode / "published").mkdir()
+    (diode / "published/note.txt").write_text("First publication")
+    assert read(browse("published"))["entries"][0]["name"] == "note.txt"
+
+
+def test_invalid_blog_directory_reports_unavailable(tmp_path):
+    root = tmp_path / "snapshot/shared/diode"
+    root.mkdir(parents=True)
+    records = Records(tmp_path / "snapshot", tmp_path / "indexes", 1)
+    assert read(records.get(1, "blog", {}))["total"] == 0
+    (root / "blog").touch()
+    response = records.get(1, "blog", {})
+    assert response.status == 503
+    assert json.loads(response.body)["error"] == "source_unavailable"

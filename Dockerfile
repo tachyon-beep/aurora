@@ -39,7 +39,10 @@ COPY --chown=appuser:appuser pump.py /usr/local/bin/pump.py
 COPY --chown=appuser:appuser garden_export/ /garden/
 COPY seeds/saltmere/ /usr/local/share/aurora/saltmere/
 COPY seeds/press.md /usr/local/share/aurora/press.md
-RUN ln -s /diode/press /press
+ARG AURORA_SOLO=0
+RUN if [ "$AURORA_SOLO" = 1 ]; then \
+        rm -r /usr/local/share/aurora/saltmere /usr/local/share/aurora/press.md /usr/local/share/aurora/llm_console_seed.json; \
+    else ln -s /diode/press /press; fi
 
 # Pre-create the mountpoints that volumes bind onto, owned by uid 65532. The
 # ownership an agent sees on a bound volume comes from the bound data/
@@ -59,6 +62,8 @@ RUN mkdir -p /diode /state /telemetry /llm/sock /llm/console /build /vendor /cor
          chown appuser:appuser "/llm/sock$n" "/llm/console$n" "/telemetry$n" || exit 1; \
          n=$((n + 1)); \
        done
+
+RUN if [ "$AURORA_SOLO" = 1 ]; then test "$AURORA_HOSTS" = 1 && rmdir /llm/console; fi
 
 USER appuser
 WORKDIR /opt/agent

@@ -374,7 +374,10 @@ def test_generated_seed_on_disk_is_accepted_under_the_operator_allow_lists(monke
     accepted, rejected = rs.evaluate_console(declarations, enabled)
 
     assert error is None
-    assert enabled is True
+    if build_console_seed.env_value("AURORA_SOLO", source) == "1":
+        assert not enabled and declarations == {}
+    else:
+        assert enabled is True
     assert rejected == {}
     assert set(accepted) == set(declarations)
 

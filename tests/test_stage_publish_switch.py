@@ -111,3 +111,14 @@ def test_generated_observer_receives_per_slot_publication_switches():
             f"${{HOST{n}_STAGE_PUBLISH_BLOG:-${{STAGE_PUBLISH_BLOG:-1}}}}"
         )
         assert key not in services[f"recorder_{n}"]["environment"]
+
+
+def test_unreadable_blog_listing_returns_service_unavailable(diode, monkeypatch):
+    _set(monkeypatch, "1")
+
+    def denied(_):
+        raise PermissionError()
+
+    monkeypatch.setattr(server.blog, "directory_names", denied)
+    status, body = server.blog_response({})
+    assert status == 503 and "blog is unavailable" in body

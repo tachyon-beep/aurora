@@ -18,7 +18,7 @@ FAILURE_WINDOW_SECONDS = 600
 TIER2_FAILURES = 2
 TIER3_FAILURES = 3
 
-EXIT_DONE = 42
+EXIT_RESET = 42
 EXIT_TERMINATED = 43
 EXIT_ENVIRONMENT = 44
 EXIT_REPLY = 45
@@ -90,15 +90,15 @@ def plan_recovery(ret, zero_exit_times, terminated_exit_times, failure_times, no
     """Map an agent exit code to a recovery action and updated exit history.
 
     Returns (action, zero_exit_times, terminated_exit_times, failure_times).
-    A completed incarnation (42) clears all histories. A harness termination
+    A requested reset (42) clears all histories. A harness termination
     (43) archives and records the timestamp; when terminations cluster
     within TERMINATED_FLAP_WINDOW_SECONDS the terminated history is cleared
     and the fault is escalated through the tier ladder instead, so an
     environment that kills every incarnation cannot loop forever. An
-    environment failure (44) or a saved reply (45) pauses. An isolated exit 0 restarts; flapping
+    environment failure (44) or a saved reply or message (45) pauses. An isolated exit 0 restarts; flapping
     exit-0s and crashes escalate through tier1/tier2/tier3.
     """
-    if ret == EXIT_DONE:
+    if ret == EXIT_RESET:
         return "archive_reset", [], [], []
     if ret == EXIT_TERMINATED:
         terminated_exit_times = terminated_exit_times + [now]
@@ -432,7 +432,7 @@ def apply_recovery(action, ret, own_hash):
         git_reset_all()
         clear_build_dir()
         own_hash = file_hash(WATCHDOG_FILE)
-        pause_with_telemetry(60 if ret == EXIT_DONE else 10)
+        pause_with_telemetry(60 if ret == EXIT_RESET else 10)
     elif action == "pause":
         pause_with_telemetry(ENVIRONMENT_PAUSE_SECONDS)
     elif action == "restart":

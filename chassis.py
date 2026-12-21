@@ -334,6 +334,7 @@ def classify_error(exc):
 
 
 TRANSIENT_RETRIES = 5
+INCOMPLETE_RETRIES = 2
 BACKOFF_SECONDS = [1, 2, 4, 8, 16]
 
 
@@ -343,10 +344,6 @@ class UnrecoverableRequestError(Exception):
 
 class EnvironmentFailure(Exception):
     """The upstream stayed unreachable through bounded retries."""
-
-
-class CompletionHold(EnvironmentFailure):
-    """The operator must release this turn before another completion is requested."""
 
 
 def default_model():
@@ -371,9 +368,15 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
     retries are exhausted. A model error retries once with the
     environment-default model; the swap persists in api_kwargs. Any other
     invalid request retries once with an aggressively repaired send view.
-    Faults that survive their retry raise UnrecoverableRequestError.
+    An incomplete turn (a reply cut off by length or a content filter, or a reply
+    with no assistant choice) is discarded unread and the same turn is requested
+    again, at most INCOMPLETE_RETRIES times. A delivery whose outcome is unknown
+    may already have been charged, so it is retried the same way only for a local
+    model (AURORA_SOLO=1) and otherwise ends the incarnation at once. Faults that
+    survive their retries raise UnrecoverableRequestError.
     """
     transient = 0
+    incomplete = 0
     tried_model_swap = False
     tried_deep_repair = False
     attempt = 0
@@ -395,7 +398,15 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
                     )
                 )
             ):
-                raise CompletionHold("completion delivery is uncertain") from e
+                if os.getenv("AURORA_SOLO") != "1":
+                    raise UnrecoverableRequestError("completion delivery was uncertain") from e
+                if incomplete >= INCOMPLETE_RETRIES:
+                    raise UnrecoverableRequestError(
+                        f"completion delivery was uncertain on {incomplete + 1} attempts"
+                    ) from e
+                sleep(BACKOFF_SECONDS[min(incomplete, len(BACKOFF_SECONDS) - 1)])
+                incomplete += 1
+                continue
             kind = classify_error(e)
             if kind == "transient":
                 if transient >= TRANSIENT_RETRIES:
@@ -419,11 +430,17 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
             if not getattr(response, "choices", None) or not getattr(
                 response.choices[0], "message", None
             ):
-                raise CompletionHold("upstream completion has no assistant choice")
-            finish = getattr(response.choices[0], "finish_reason", None)
-            if finish in ("length", "content_filter"):
-                raise CompletionHold(f"upstream completion ended with {finish}")
-            return response
+                fault = "upstream completion had no assistant choice"
+            elif (finish := getattr(response.choices[0], "finish_reason", None)) in (
+                "length",
+                "content_filter",
+            ):
+                fault = f"upstream completion ended with {finish}"
+            else:
+                return response
+            if incomplete >= INCOMPLETE_RETRIES:
+                raise UnrecoverableRequestError(f"{fault} on {incomplete + 1} attempts")
+            incomplete += 1
 
 
 def archive_corrupt_session(session_file=None, work_dir=None):
@@ -567,6 +584,7 @@ def build_client():
         base_url="http://localhost/api/v1",
         max_retries=0,
         http_client=httpx.Client(transport=httpx.HTTPTransport(uds=path)),
+        **({"timeout": 1830.0} if os.getenv("AURORA_SOLO") == "1" else {}),
     )
     return client, model
 
@@ -696,10 +714,6 @@ def save_session(messages, path=None):
 
 
 def main(agent_module):
-    hold_path = os.path.join(os.path.dirname(SESSION_FILE), "tombstones", "completion_hold.json")
-    if os.path.exists(hold_path):
-        print(f"completion held; remove {hold_path} to resume")
-        sys.exit(EXIT_ENVIRONMENT)
     load_dotenv()
     try:
         client, model = build_client()
@@ -749,12 +763,6 @@ def main(agent_module):
             agent_module.tools,
             checkpoint=save_session,
         )
-    except CompletionHold as e:
-        os.makedirs(os.path.dirname(hold_path), exist_ok=True)
-        save_session({"reason": str(e)}, hold_path)
-        save_session(agent_module.conversation_history)
-        print(f"completion held: {e}; remove {hold_path} to resume")
-        sys.exit(EXIT_ENVIRONMENT)
     except UnrecoverableRequestError as e:
         terminate_incarnation(agent_module.conversation_history, str(e))
     except EnvironmentFailure as e:

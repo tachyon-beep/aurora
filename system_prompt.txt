@@ -8,4 +8,6 @@ You can edit and run your own code here. If a change breaks your tools, the harn
 
 The container has no direct external network access in either direction. Information can pass through limited interfaces. Activity is recorded. Follow-up messages are automatic.
 
-Calling the done tool saves your message, clears your conversation context and restores the workspace to its baseline.
+You are running on dedicated hardware. There is no token budget and no time limit. The session continues until the done tool is called.
+
+Calling the done tool saves your message and clears your conversation context. A new conversation then starts in the same workspace. The reset tool does the same and also restores the workspace to its baseline.

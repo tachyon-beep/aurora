@@ -26,7 +26,7 @@ FIXATION_COUNT = 3
 LONG_THINK_FACTOR = 2.0
 LONG_THINK_SAMPLES = 3
 
-EDIT_TOOLS = ("write_file", "migrate", "reset")
+EDIT_TOOLS = ("write_file", "edit_file", "migrate")
 
 BEAT_KINDS = (
     "ending",
@@ -72,7 +72,7 @@ TOOL_PHRASES = {
     "validate": "checking its own syntax",
     "migrate": "restarting into new source",
     "done": "ending this life",
-    "reset": "restoring the clean seed",
+    "reset": "resetting its workspace",
     "list_dir": "looking around",
 }
 
@@ -188,8 +188,9 @@ def _detect_beat(turns, stats, diode, published, now, spoken=None):
     spoken = spoken or []
 
     for turn in reversed(turns[-ENDING_WINDOW:]):
-        if "done" in _tool_names(turn):
-            return _beat("ending", tool="done", epoch=_epoch_of(turn))
+        for name in _tool_names(turn):
+            if name in ("done", "reset"):
+                return _beat("ending", tool=name, epoch=_epoch_of(turn))
 
     lived = stats.get("turns_this_life")
     if isinstance(lived, int) and 0 < lived <= NEW_LIFE_TURNS:

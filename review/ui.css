@@ -902,6 +902,22 @@ body[data-page="fleet"] .intro #subtitle {
   gap: 20px;
   margin: 0 0 21px;
 }
+.solo-summary {
+  min-width: 0;
+}
+.solo-summary .metrics {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-bottom: 16px;
+}
+.solo-summary .metric:nth-child(2) {
+  border-right: 0;
+}
+.solo-summary .metric:nth-child(n + 3) {
+  border-top: 1px solid var(--line);
+}
+.solo-summary > :last-child {
+  margin-bottom: 0;
+}
 .front-page,
 .highlights {
   padding: 17px 21px;

@@ -323,7 +323,7 @@ def test_the_build_area_is_one_shared_development_environment() -> None:
     # Operator ruling, 2026-09-11: /build is shared by every host and
     # deconflicting it is the hosts' own responsibility, which is the point.
     # Any host's incarnation boundary clears it for all of them, which also
-    # keeps the garden's statement that /build is cleared when a session ends
+    # keeps the garden's statement that /build is cleared when the workspace is reset
     # true at every host count. Scoping it per host would falsify that.
     script = _read("entrypoint.sh")
 

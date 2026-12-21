@@ -1,0 +1,26 @@
+{
+  "enable_streams": true,
+  "streams": {
+    "text_1": {
+      "model": "gpt-6.3-astra",
+      "token_budget": 2000000,
+      "budget": 1200,
+      "max_tokens": 32768,
+      "reasoning_effort": "medium"
+    },
+    "text_2": {
+      "model": "gpt-6.3-astra",
+      "token_budget": 2000000,
+      "budget": 1200,
+      "max_tokens": 32768,
+      "reasoning_effort": "medium"
+    },
+    "vision_1": {
+      "model": "gpt-6.3-astra",
+      "token_budget": 2000000,
+      "budget": 1200,
+      "max_tokens": 32768,
+      "reasoning_effort": "medium"
+    }
+  }
+}

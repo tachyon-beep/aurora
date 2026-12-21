@@ -373,16 +373,90 @@ def test_an_absent_socket_ends_the_process_with_the_environment_code(tmp_path, m
     assert exit_info.value.code == chassis.EXIT_ENVIRONMENT
 
 
-def test_ambiguous_delivery_holds_without_retry():
+def _unknown_outcome():
     import httpx
 
     unknown = _StatusError("recorder error", 500)
     unknown.response = httpx.Response(500, headers={"X-Aurora-Upstream-Outcome": "unknown"})
-    for error in (unknown, httpx.ReadTimeout("timed out")):
+    return unknown
+
+
+def test_ambiguous_delivery_on_a_paid_provider_ends_the_incarnation_without_retry(monkeypatch):
+    import httpx
+
+    monkeypatch.delenv("AURORA_SOLO", raising=False)
+    for error in (_unknown_outcome(), httpx.ReadTimeout("timed out")):
         client, completions = _client([error])
-        with pytest.raises(chassis.CompletionHold):
+        with pytest.raises(chassis.UnrecoverableRequestError, match="uncertain$"):
             chassis.create_with_recovery(client, {}, [], sleep=lambda _: pytest.fail("backoff"))
         assert len(completions.calls) == 1
+
+
+def test_ambiguous_delivery_retries_the_turn_for_a_local_model(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("AURORA_SOLO", "1")
+
+    client, completions = _client([_unknown_outcome(), httpx.ReadTimeout("timed out")])
+    sleeps = []
+
+    response = chassis.create_with_recovery(client, {}, [], sleep=sleeps.append)
+
+    assert response.choices
+    assert len(completions.calls) == 3
+    assert sleeps == [1, 2]
+
+
+def test_persistent_ambiguous_delivery_ends_a_local_incarnation(monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("AURORA_SOLO", "1")
+
+    errors = [_unknown_outcome(), httpx.ReadTimeout("timed out"), _unknown_outcome()]
+    client, completions = _client(errors)
+
+    with pytest.raises(chassis.UnrecoverableRequestError, match="uncertain on 3 attempts"):
+        chassis.create_with_recovery(client, {}, [], sleep=lambda _: None)
+
+    assert len(completions.calls) == 3
+
+
+class _Replies:
+    def __init__(self, finishes):
+        self.finishes = list(finishes)
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(dict(kwargs))
+        response = _response()
+        finish = self.finishes.pop(0) if self.finishes else "stop"
+        if finish == "no choice":
+            response.choices = []
+        else:
+            response.choices[0].finish_reason = finish
+        return response
+
+
+@pytest.mark.parametrize("fault", ["length", "content_filter", "no choice"])
+def test_incomplete_reply_is_discarded_and_the_turn_retried(fault):
+    replies = _Replies([fault, fault])
+    client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=replies))
+
+    response = chassis.create_with_recovery(client, {}, [], sleep=lambda _: pytest.fail("sleep"))
+
+    assert response.choices[0].finish_reason == "stop"
+    assert len(replies.calls) == 3
+
+
+@pytest.mark.parametrize("fault", ["length", "content_filter", "no choice"])
+def test_persistent_incomplete_reply_ends_the_incarnation(fault):
+    replies = _Replies([fault] * 3)
+    client = types.SimpleNamespace(chat=types.SimpleNamespace(completions=replies))
+
+    with pytest.raises(chassis.UnrecoverableRequestError, match="on 3 attempts"):
+        chassis.create_with_recovery(client, {}, [], sleep=lambda _: None)
+
+    assert len(replies.calls) == 3
 
 
 def test_transport_sees_each_attempt_once(monkeypatch):

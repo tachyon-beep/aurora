@@ -130,6 +130,7 @@ RECORDER_SOURCES = [
     "recorder_streams.py",
     "recorder_responses.py",
     "recorder_anthropic.py",
+    "recorder_local.py",
 ]
 
 

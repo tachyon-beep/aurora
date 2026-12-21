@@ -369,9 +369,22 @@ class Records:
         if target is None:
             raise views.NotFound("path_not_found")
         if route == "browse":
-            if not os.path.isdir(target):
-                raise views.NotFound("directory_not_found")
-            return RecordResponse.json({"entries": browse.list_directory(target, root=root)})
+            try:
+                entries = browse.list_directory(target, root=root)
+            except FileNotFoundError:
+                # The diode creates these output folders when it first writes to them.
+                if (
+                    params["root"] == "diode"
+                    and path in {"published", "spoken", "blog"}
+                    and root.is_dir()
+                    and not (root / path).is_symlink()
+                ):
+                    entries = []
+                else:
+                    raise views.NotFound("directory_not_found") from None
+            except NotADirectoryError:
+                raise views.NotFound("directory_not_found") from None
+            return RecordResponse.json({"entries": entries})
         mime = MEDIA_TYPES.get(Path(target).suffix.lower())
         if route == "media" and not mime:
             raise views.NotFound("unsupported_media")
