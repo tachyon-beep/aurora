@@ -9,6 +9,7 @@ from aurora_history.fixtures import ARCHIVE_NAME, LIVE_NAME, build_fixture
 from aurora_history.indexer import Indexer
 from aurora_history.sources import DirectorySource, SourceUnavailable
 from aurora_history.store import Store
+from stage import data
 
 OUTSIDE_TEXT = b"outside the mirror\n"
 LINKED_TOMBSTONE = "incarnation-20260928_130000_000000-999.txt"
@@ -245,3 +246,39 @@ def test_indexer_refuses_names_that_are_not_plain(fixture, tmp_path):
         names = [row[0] for row in conn.execute("SELECT name FROM segments")]
     assert not [name for name in names if "/" in name]
     assert not (tmp_path / "x.jsonl.gz.part").exists()
+
+
+def test_a_tombstone_folder_is_listed_and_read_and_a_linked_one_is_not(tmp_path):
+    from review.export import tombstone_file
+
+    tombs = tmp_path / "telemetry/work/tombstones"
+    names = [f"session-20261222_10000{n}_000000-7" for n in range(5)]
+    for name in names[:2]:
+        (tombs / name).mkdir(parents=True)
+    (tombs / names[0] / "message.txt").write_text("bye")
+    (tombs / names[1] / "message.txt").symlink_to(tombs / names[0] / "message.txt")
+    (tombs / names[2]).symlink_to(tombs / names[0])
+    (tombs / names[3]).write_text("a file, not a folder")
+    (tombs / (names[4] + ".partial")).mkdir()
+    (tombs / (names[4] + ".partial") / "message.txt").write_text("unfinished")
+    source = DirectorySource(tmp_path / "transcripts", tmp_path / "telemetry")
+    (found,) = source.list_tombstones()
+    assert found.label == names[0] and found.size == 3
+    assert found.mtime == tombstone_file(tombs, names[0]).stat().st_mtime
+    assert source.read_tombstone(names[0]) == b"bye"
+    for name in names[1:3]:
+        with pytest.raises(SourceUnavailable):
+            source.read_tombstone(name)
+    paths = data.tombstone_paths(str(tmp_path / "telemetry/work"))
+    assert names[0] in [data.tombstone_label(p) for p in paths]
+    assert data.tombstone_label(str(tombs / "incarnation-1.txt")) == "incarnation-1.txt"
+    assert data._stamp_epoch(names[0]) is not None
+
+
+def test_the_index_dates_a_tombstone_folder_from_its_name():
+    from aurora_history.indexer import tombstone_epoch
+
+    stamp = "20261222_100000_000000-7"
+    assert tombstone_epoch(f"session-{stamp}", None, 0) == tombstone_epoch(
+        f"incarnation-{stamp}.txt", None, 0
+    )

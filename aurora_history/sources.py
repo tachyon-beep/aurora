@@ -31,7 +31,9 @@ from urllib.parse import urlencode
 from stage.data import open_contained
 
 ARCHIVE_PATTERN = re.compile(r"^agent_life_transcript-.+\.jsonl\.gz$")
-TOMBSTONE_PATTERN = re.compile(r"^incarnation-.+\.txt$")
+# A tombstone is a folder holding message.txt. Runs before 2026-12-22 wrote one text file.
+TOMBSTONE_NOTE = "message.txt"
+TOMBSTONE_PATTERN = re.compile(r"^(?:incarnation-.+\.txt|session-\d{8}_\d{6}_\d{6}-\d+)$")
 LIVE_NAME = "agent_life_transcript.jsonl"
 READ_CHUNK = 64 * 1024
 COPY_CHUNK = 1 << 20
@@ -104,6 +106,11 @@ class Source(Protocol):
     def list_tombstones(self) -> list[TombstoneInfo] | None: ...
 
     def read_tombstone(self, label: str) -> bytes: ...
+
+
+def tombstone_file(folder: Path, label: str) -> Path:
+    """The file that holds a tombstone's message."""
+    return folder / label if label.endswith(".txt") else folder / label / TOMBSTONE_NOTE
 
 
 def is_plain_name(name: str, pattern: re.Pattern) -> bool:
@@ -289,14 +296,34 @@ class DirectorySource:
         """The notes in the tombstones folder, or None when there is no such folder."""
         if not self._tombstone_folder():
             return None
-        return [
+        found = [
             TombstoneInfo(label=name, mtime=info.st_mtime, size=info.st_size)
             for name, info in _regular_files(self.tombstones, TOMBSTONE_PATTERN)
+            if name.endswith(".txt")
         ]
+        try:
+            names = os.listdir(self.tombstones)
+        except OSError:
+            raise _removed(self.tombstones.name) from None
+        for name in names:
+            if name.endswith(".txt") or not is_plain_name(name, TOMBSTONE_PATTERN):
+                continue
+            try:
+                if stat.S_ISDIR(os.lstat(self.tombstones / name).st_mode):
+                    info = os.lstat(tombstone_file(self.tombstones, name))
+                    if stat.S_ISREG(info.st_mode):
+                        found.append(TombstoneInfo(name, info.st_mtime, info.st_size))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError as exc:
+                raise SourceUnavailable("bad_response", f"cannot read {name}: {exc.strerror}")
+        return sorted(found, key=lambda info: info.label)
 
     def read_tombstone(self, label: str) -> bytes:
         """The first TOMBSTONE_MAX_BYTES of a note, all the index keeps of it."""
-        path = self.tombstones / _plain_name(label, TOMBSTONE_PATTERN)
+        path = tombstone_file(self.tombstones, _plain_name(label, TOMBSTONE_PATTERN))
+        if path.parent != self.tombstones and path.parent.is_symlink():
+            raise SourceUnavailable(NOT_REGULAR, label)
         with _open_regular(self.telemetry, path) as f:
             return f.read(TOMBSTONE_MAX_BYTES)
 

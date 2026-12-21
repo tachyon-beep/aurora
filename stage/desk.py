@@ -288,7 +288,7 @@ def restore(work_dir):
         return None
     notes = data.tombstone_paths(work_dir)
     ordinals = {
-        os.path.basename(path): len(notes) - position for position, path in enumerate(notes)
+        data.tombstone_label(path): len(notes) - position for position, path in enumerate(notes)
     }
     for label, verdict in saved["verdicts"].items():
         ordinal = ordinals.get(label)

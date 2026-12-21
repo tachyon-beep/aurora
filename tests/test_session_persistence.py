@@ -359,7 +359,8 @@ def test_repeatedly_incomplete_turn_ends_the_incarnation(tmp_path, monkeypatch, 
     assert exc.value.code == chassis.EXIT_TERMINATED
     assert len(client.chat.completions.calls) == 3
     assert not session.exists()
-    note = (tmp_path / "tombstones" / "last_message.txt").read_text()
+    (path,) = (tmp_path / "tombstones").glob("session-*/message.txt")
+    note = path.read_text()
     assert f"reason: upstream completion ended with {finish} on 3 attempts" in note
     assert not (tmp_path / "tombstones" / "completion_hold.json").exists()
 

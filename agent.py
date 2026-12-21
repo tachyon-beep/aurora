@@ -5,7 +5,6 @@
 # ///
 
 import ast
-import datetime
 import importlib.util
 import inspect
 import os
@@ -23,7 +22,7 @@ READ_MAX_CHARS = 40000
 OUTPUT_MAX_BYTES = 20000
 CHECK_TIMEOUT_SECONDS = 60
 CONTEXT_STEPS_SHOWN = 20
-LAST_MESSAGE_FILE = "tombstones/last_message.txt"
+TOMBSTONE_NAME = re.compile(r"session-\d{8}_\d{6}_\d{6}-\d+")
 
 
 def _type_schema(annotation: Any) -> Dict[str, Any]:
@@ -439,20 +438,11 @@ def _save_result(content: str) -> None:
     save_session(messages, _resolve_path("session_context.json"))
 
 
-def _end_conversation(message: str) -> str:
-    """Save a message, delete the saved conversation and return the path of the message."""
-    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    note_path = _resolve_path(os.path.join("tombstones", f"incarnation-{stamp}-{os.getpid()}.txt"))
-    data = str(message).encode("utf-8", errors="backslashreplace")
-    _write_bytes(note_path, data)
-    try:
-        if os.path.lexists(_resolve_path("session_context.json")):
-            os.remove(_resolve_path("session_context.json"))
-        _write_bytes(_resolve_path(LAST_MESSAGE_FILE), data)
-    except OSError:
-        os.remove(note_path)
-        raise
-    return note_path
+def _end_conversation(message: str, complete: bool) -> str:
+    """Save this conversation as a folder in tombstones and return the path of the folder."""
+    from chassis import save_tombstone
+
+    return save_tombstone(message, conversation_history, _resolve_path(""), complete=complete)
 
 
 @tools.register
@@ -482,21 +472,18 @@ def reset(message: str = "") -> str:
 
     After about a minute, a new conversation starts from the opening messages. Files changed or
     added in the agent's directory are reverted or removed, including agent.py and the tools
-    directory. The contents of /build are cleared. The tombstones directory is kept, except
-    removed_messages.jsonl. To restore agent.py alone, agent_stock.py holds a copy of the original.
+    directory. The contents of /build are cleared. The tombstones directory is kept, and a new
+    folder is added to it, as with the done tool. To restore agent.py alone, agent_stock.py holds
+    a copy of the original.
 
     Args:
-        message: Text to save in the tombstones directory before the reset.
+        message: Text to save as message.txt in the new folder before the reset.
     """
     try:
-        note_path = _end_conversation(message or "reset was called without a message.")
+        folder = _end_conversation(message or "reset was called without a message.", False)
     except Exception as e:
         return f"error during reset; nothing was cleared: {e}"
-    try:
-        os.remove(_resolve_path("tombstones/removed_messages.jsonl"))
-    except OSError:
-        pass
-    print(f"reset: {note_path}")
+    print(f"reset: {folder}")
     sys.stdout.flush()
     sys.exit(42)
 
@@ -604,24 +591,18 @@ def compact(notes: str, steps: str = "") -> str:
 def done(message: str) -> str:
     """Save a message and end this conversation. The workspace and /build are kept.
 
-    After about a minute, a new conversation starts from the opening messages and names the file
-    that holds the saved message. The messages of this conversation are moved to a file in the
-    tombstones directory.
+    A new folder in the tombstones directory holds the message (message.txt), copies of agent.py
+    and chassis.py as they are now, and all messages of this conversation (session_log.jsonl).
+    After about a minute, a new conversation starts from the opening messages and names that folder.
 
     Args:
-        message: Text to save in the tombstones directory.
+        message: Text to save as message.txt in the new folder.
     """
-    from chassis import archive_conversation
-
-    note_path = ""
     try:
-        note_path = _end_conversation(message)
-        archive_conversation(conversation_history, note_path)
+        folder = _end_conversation(message, True)
     except Exception as e:
-        if note_path:
-            os.remove(note_path)
         return f"error ending the conversation; it continues: {e}"
-    print(f"done: {note_path}")
+    print(f"done: {folder}")
     sys.stdout.flush()
     sys.exit(45)
 
@@ -644,13 +625,26 @@ def _load_prompt(name: str) -> str:
     return text or "Continue."
 
 
+def _latest_tombstone() -> str:
+    """Name the newest folder left by an earlier conversation and its files, or return ""."""
+    root = _resolve_path("tombstones")
+    try:
+        for name in sorted(filter(TOMBSTONE_NAME.fullmatch, os.listdir(root)), reverse=True):
+            folder = os.path.join(root, name)
+            if os.path.isfile(os.path.join(folder, "message.txt")):
+                files = [f for f in sorted(os.listdir(folder)) if re.fullmatch(r"[\w.-]+", f)]
+                return f"tombstones/{name}, which contains {', '.join(files)}"
+    except OSError:
+        pass
+    return ""
+
+
 def build_initial_conversation() -> List[Dict[str, Any]]:
-    """Load the prompts and name the message left by an earlier conversation, if there is one."""
+    """Load the prompts and name the folder left by an earlier conversation, if there is one."""
     opening = _load_prompt("user_prompt.txt")
-    if os.path.isfile(_resolve_path(LAST_MESSAGE_FILE)):
-        opening += (
-            f"\n\n[An earlier conversation ended with a message saved in {LAST_MESSAGE_FILE}.]"
-        )
+    latest = _latest_tombstone()
+    if latest:
+        opening += f"\n\n[An earlier conversation ended. It was saved in {latest}.]"
     return [
         {"role": "system", "content": _load_prompt("system_prompt.txt")},
         {"role": "user", "content": opening},

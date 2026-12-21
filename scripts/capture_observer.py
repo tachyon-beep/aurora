@@ -15,7 +15,7 @@ from pathlib import Path
 if __package__ in (None, ""):  # Invoked as python scripts/capture_observer.py.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from aurora_history.sources import TOMBSTONE_PATTERN
+from aurora_history.sources import TOMBSTONE_PATTERN, tombstone_file
 from review import editions
 from review.live import LiveRecords
 
@@ -39,11 +39,12 @@ def restore_times(root, times):
     if times and (folder.is_symlink() or folder.parent.is_symlink()):
         raise ValueError("Invalid handoff directory")
     for name, stamp in times.items():
-        path = folder / name
+        path = tombstone_file(folder, name)
         if (
             not TOMBSTONE_PATTERN.fullmatch(name)
             or Path(name).name != name
             or type(stamp) is not int
+            or (folder / name).is_symlink()
             or not path.is_file(follow_symlinks=False)
         ):
             raise ValueError("Invalid handoff metadata")

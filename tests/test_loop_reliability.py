@@ -296,7 +296,8 @@ def test_the_note_of_a_terminated_conversation_carries_the_saved_notes(tmp_path)
     opening = {"role": "user", "content": "Begin." + chassis.NOTES_LINE + "found it"}
     with pytest.raises(SystemExit):
         chassis.terminate_incarnation([opening], "x", str(tmp_path), str(tmp_path / "s.json"))
-    note = (tmp_path / "tombstones" / "last_message.txt").read_text()
+    (path,) = (tmp_path / "tombstones").glob("session-*/message.txt")
+    note = path.read_text()
     assert note.endswith("notes saved with the compact tool:\nfound it\n")
 
 

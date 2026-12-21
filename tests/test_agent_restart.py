@@ -35,6 +35,9 @@ def _call(ident, name, **arguments):
     }
 
 
+PACKET = ["agent.py", "chassis.py", "message.txt", "session_log.jsonl"]
+
+
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     for name in ("agent.py", "agent_stock.py", "chassis.py", "system_prompt.txt"):
@@ -155,28 +158,101 @@ def test_done_ends_the_conversation_and_keeps_the_workspace(home, monkeypatch):
     assert watchdog.plan_recovery(stop.value.code, [], [], [], 1.0)[0] == "pause"
     assert not (home / "session_context.json").exists()
     assert (home / "agent.py").read_text() == "changed = True\n"
-    conversation, note, last = sorted((home / "tombstones").iterdir())
-    assert last.read_bytes() == note.read_bytes()
-    assert note.read_text() == "bye \\ud83d"
-    assert TOMBSTONE_PATTERN.match(note.name) and not TOMBSTONE_PATTERN.match(conversation.name)
-    lines = [json.loads(line) for line in conversation.read_text().splitlines()]
+    (folder,) = (home / "tombstones").iterdir()
+    assert TOMBSTONE_PATTERN.fullmatch(folder.name)
+    assert sorted(p.name for p in folder.iterdir()) == PACKET
+    assert (folder / "message.txt").read_text() == "bye \\ud83d"
+    assert (folder / "agent.py").read_text() == "changed = True\n"
+    assert (folder / "chassis.py").read_bytes() == (home / "chassis.py").read_bytes()
+    lines = [json.loads(line) for line in (folder / "session_log.jsonl").read_text().splitlines()]
     assert lines == [{"role": "assistant", "content": "older"}, *history]
     opening = agent.build_initial_conversation()[1]["content"]
     assert opening == (
-        "Begin.\n\n[An earlier conversation ended with a message saved in tombstones/last_message.txt.]"
+        f"Begin.\n\n[An earlier conversation ended. It was saved in tombstones/{folder.name}, "
+        "which contains agent.py, chassis.py, message.txt, session_log.jsonl.]"
     )
 
 
-def test_a_failed_done_continues_the_conversation(home, monkeypatch):
+def test_each_conversation_gets_its_own_folder_and_only_its_own_messages(home, monkeypatch):
+    for word in ("first", "second"):
+        _history(monkeypatch, "done")
+        chassis.append_removed([{"role": "assistant", "content": word}])
+        (home / "agent.py").write_text(f"version = {word!r}\n")
+        with pytest.raises(SystemExit):
+            agent.done(word)
+    first, second = sorted((home / "tombstones").iterdir())
+    for folder, word, other in ((first, "first", "second"), (second, "second", "first")):
+        assert (folder / "message.txt").read_text() == word
+        assert word in (folder / "agent.py").read_text()
+        log = (folder / "session_log.jsonl").read_text()
+        assert word in log and other not in log
+    assert second.name in agent.build_initial_conversation()[1]["content"]
+
+
+def test_a_new_conversation_after_recovery_does_not_inherit_removed_messages(home):
+    (home / "session_context.json").write_text("bad")
+    chassis.append_removed([{"role": "assistant", "content": "older"}])
+    moved = home / watchdog.discard_session("recovered/x", str(home))
+    assert "older" in (moved / "removed_messages.jsonl").read_text()
+    assert not (home / chassis.REMOVED_FILE).exists()
+
+
+def _full(messages, work_dir=None):
+    path = os.path.join(work_dir, chassis.REMOVED_FILE)
+    with open(path, "a") as f:
+        f.write("half a li")
+    raise OSError(28, "No space left on device")
+
+
+@pytest.mark.parametrize("earlier", ["", "{}\n"])
+def test_a_failed_done_continues_the_conversation(home, monkeypatch, earlier):
     history = _history(monkeypatch, "done")
+    (home / "session_context.json").write_text("[]")
+    removed = home / chassis.REMOVED_FILE
+    removed.parent.mkdir()
+    if earlier:
+        removed.write_text(earlier)
 
-    def full(messages):
-        raise OSError(28, "No space left on device")
-
-    monkeypatch.setattr(chassis, "append_removed", full)
+    monkeypatch.setattr(chassis, "append_removed", _full)
     out = agent.done("bye")
     assert out.startswith("error ending the conversation; it continues: [Errno 28]")
-    assert len(history) == 2 and not list((home / "tombstones").glob("incarnation-*"))
+    assert len(history) == 2 and (home / "session_context.json").exists()
+    assert [p.name for p in removed.parent.iterdir()] == ([removed.name] if earlier else [])
+    assert not earlier or removed.read_text() == earlier
+
+
+def test_a_failed_last_step_puts_everything_back(home, monkeypatch):
+    _history(monkeypatch, "done")
+    chassis.append_removed([{"role": "assistant", "content": "older"}])
+    before = (home / chassis.REMOVED_FILE).read_bytes()
+
+    def rename(*args):
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(chassis.os, "rename", rename)
+    assert "it continues" in agent.done("bye")
+    assert [p.read_bytes() for p in (home / "tombstones").iterdir()] == [before]
+
+
+def test_reset_works_when_the_log_cannot_be_saved(home, monkeypatch):
+    _history(monkeypatch, "reset")
+    monkeypatch.setattr(chassis, "append_removed", _full)
+    with pytest.raises(SystemExit) as stop:
+        agent.reset("over")
+    assert stop.value.code == 42
+    (folder,) = (home / "tombstones").iterdir()
+    assert (folder / "message.txt").read_text() == "over"
+    assert (folder / "session_log_incomplete.jsonl").exists()
+    assert not (folder / "session_log.jsonl").exists()
+
+
+def test_the_opening_ignores_unfinished_and_unrelated_folders(home):
+    root = home / "tombstones"
+    for name in ("session-20990101_000000_000000-1.partial", "session-notes"):
+        (root / name).mkdir(parents=True)
+        (root / name / "message.txt").write_text("x")
+    (root / "session-20990101_000000_000000-2").mkdir()
+    assert agent.build_initial_conversation()[1]["content"] == "Begin."
 
 
 @pytest.mark.parametrize("message", ["", "over"])
@@ -191,9 +267,11 @@ def test_reset_clears_the_conversation_and_marks_the_end(home, monkeypatch, mess
     assert watchdog.plan_recovery(stop.value.code, [], [], [], 1.0)[0] == "archive_reset"
     assert not (home / "session_context.json").exists()
     assert not removed.exists()
-    note, last = sorted((home / "tombstones").iterdir())
-    assert TOMBSTONE_PATTERN.match(note.name) and last.read_bytes() == note.read_bytes()
-    assert note.read_text() == (message or "reset was called without a message.")
+    (folder,) = (home / "tombstones").iterdir()
+    assert sorted(p.name for p in folder.iterdir()) == PACKET
+    assert (folder / "message.txt").read_text() == (
+        message or "reset was called without a message."
+    )
 
 
 def test_only_reset_runs_the_hard_reset(monkeypatch):
@@ -279,12 +357,11 @@ def test_a_real_process_adds_a_tool_migrates_and_uses_it(home):
     assert "double" in [t["function"]["name"] for t in requests[1]["tools"]]
     results = [m["content"] for m in requests[2]["messages"] if m["role"] == "tool"]
     assert results[1].endswith(", double") and results[2] == "42"
-    first, last = sorted((home / "tombstones").glob("incarnation-*.txt"))
+    first, last = sorted((home / "tombstones").glob("session-*/message.txt"))
     assert [first.read_text(), last.read_text()] == ["so far", "finished"]
     fresh = requests[3]["messages"]
-    assert [m["role"] for m in fresh] == ["system", "user"] and agent.LAST_MESSAGE_FILE in fresh[1][
-        "content"
-    ]
+    assert [m["role"] for m in fresh] == ["system", "user"]
+    assert first.parent.name in fresh[1]["content"]
     assert "double" in [t["function"]["name"] for t in requests[3]["tools"]]
     assert requests[4]["messages"][-1]["content"] == "8"
     assert not (home / "session_context.json").exists()

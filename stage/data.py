@@ -399,25 +399,38 @@ def first_transcript_epoch(transcript_path, read_bytes=None):
     return None
 
 
+_SESSION_NAME = re.compile(r"session-\d{8}_\d{6}_\d{6}-\d+")
+
+
 def tombstone_paths(work_dir):
-    """Mirrored incarnation tombstone paths, newest first by filename.
+    """Message files of the mirrored tombstones, newest first by tombstone name.
+
+    A tombstone is a folder holding message.txt. Older runs wrote one text file each.
 
     Entries that resolve outside the mirror, or that are not regular files, are
     dropped.
     """
     directory = os.path.join(work_dir, "tombstones")
     try:
-        found = [
-            os.path.join(directory, name)
-            for name in directory_names(directory)
-            if fnmatch.fnmatchcase(name, "incarnation-*.txt")
-        ]
+        names = directory_names(directory)
     except OSError:
         return []
+    found = [
+        os.path.join(directory, n) for n in names if fnmatch.fnmatchcase(n, "incarnation-*.txt")
+    ]
+    found += [
+        os.path.join(directory, n, "message.txt") for n in names if _SESSION_NAME.fullmatch(n)
+    ]
     return sorted(
         (path for path in found if contained_file(work_dir, path) is not None),
         reverse=True,
     )
+
+
+def tombstone_label(path):
+    """The name of the tombstone that a path from tombstone_paths belongs to."""
+    folder, name = os.path.split(path)
+    return os.path.basename(folder) if name == "message.txt" else name
 
 
 def _sane_epoch(epoch, now):
@@ -432,7 +445,7 @@ def _sane_epoch(epoch, now):
 
 def _stamp_epoch(name):
     """Epoch parsed from a naive local `%Y%m%d_%H%M%S_%f` tombstone filename stamp."""
-    match = re.search(r"incarnation-(\d{8}_\d{6}_\d{6})-", name)
+    match = re.search(r"(?:incarnation|session)-(\d{8}_\d{6}_\d{6})-", name)
     if not match:
         return None
     try:
@@ -449,7 +462,7 @@ def _tombstone_epoch(path, now):
         epoch = None
     if epoch is not None:
         return epoch
-    return _sane_epoch(_stamp_epoch(os.path.basename(path)), now)
+    return _sane_epoch(_stamp_epoch(tombstone_label(path)), now)
 
 
 def tombstone_deaths(work_dir, now=None):
@@ -813,7 +826,7 @@ def lineage(work_dir, turns, limit=5, now=None):
         out.append(
             _lineage_entry(
                 "tombstone",
-                os.path.basename(path),
+                tombstone_label(path),
                 text,
                 len(notes) - position,
                 _ending_kind(text),

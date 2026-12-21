@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import tarfile
 from pathlib import Path
 
@@ -149,9 +150,21 @@ def test_export_keeps_subsecond_times_and_rejects_linked_notes(tmp_path):
     note = tombs / "incarnation-1.txt"
     note.write_text("one")
     (tombs / "incarnation-2.txt").symlink_to(note)
+    folder = tombs / "session-20261222_100000_000000-7"
+    folder.mkdir()
+    (folder / "message.txt").write_text("two")
+    os.utime(folder / "message.txt", ns=(5, 1797849151123456789))
+    (tombs / "session-20261222_100000_000000-8").symlink_to(folder)
     output = describe(tmp_path, env)
     assert "private" not in json.dumps(output)
-    assert output["agents"][0]["tombstone_mtimes_ns"] == {note.name: note.stat().st_mtime_ns}
+    assert output["agents"][0]["tombstone_mtimes_ns"] == {
+        note.name: note.stat().st_mtime_ns,
+        folder.name: 1797849151123456789,
+    }
+    capture.restore_times(root, {folder.name: 1797849151000000001})
+    assert (folder / "message.txt").stat().st_mtime_ns == 1797849151000000001
+    with pytest.raises(ValueError):
+        capture.restore_times(root, {"session-20261222_100000_000000-8": 1})
     with pytest.raises(ValueError):
         capture.restore_times(root, {"incarnation-2.txt": 1})
     with pytest.raises(ValueError):

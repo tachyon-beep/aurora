@@ -395,19 +395,25 @@ At startup the agent registers exactly ten tools, in this order: `read_file`, `w
   restarting. It writes its own result, and one for every later call in the batch,
   only into the saved session, so a failed restart never reads as a success.
 - `done` ends the conversation and keeps the workspace and `/build` (operator ruling, 2026-12-22).
-  It saves the message, moves the whole conversation to `tombstones/conversation-*.jsonl`, deletes
-  the saved session and exits 45: the watchdog pauses 60 seconds and a new conversation starts.
+  It saves a tombstone folder, deletes the saved session and exits 45: the watchdog pauses 60
+  seconds and a new conversation starts.
 - `reset` is the only tool that erases the workspace. It exits 42, and the watchdog restores the
   baseline and clears `/build`.
-- Both write `tombstones/incarnation-*.txt`, which the observer reads as the end of a life. No other
-  file may match that pattern. Both, and the chassis when it ends a conversation, also write the text to
-  `tombstones/last_message.txt`, which the opening user turn of a new conversation names. Keep the
-  word "incarnation" out of that turn.
+- A tombstone is one folder for each conversation, `tombstones/session-<time>-<pid>/` (operator
+  ruling, 2026-12-22). `save_tombstone` in the chassis writes it for `done`, `reset`, an ending by the
+  chassis and an unreadable session. It holds `message.txt`, `agent.py` and `chassis.py` as they
+  are on disk, and `session_log.jsonl` with that conversation's messages only. The folder is built
+  as `*.partial` and renamed last. If saving fails, `done` changes nothing and the conversation
+  goes on. The other endings must go ahead, so a log that fails is named
+  `session_log_incomplete.jsonl`.
+- The observer reads `session-*/message.txt` as the end of a life, and still reads the
+  `incarnation-*.txt` files of older runs. The opening user turn of a new conversation names the
+  newest folder and its files. Keep the word "incarnation" out of that turn.
 - The saved conversation is what the model sees. `make_room` runs before each request. When the
   estimate passes `CONTEXT_WINDOW_TOKENS`, it appends the oldest messages to
   `tombstones/removed_messages.jsonl` and then drops them, down to the budget less one eviction step.
   Nothing is dropped if that write fails. The first user message then says that messages were moved.
-  Only `reset` deletes the file; `done` and exit 43 rename it.
+  At the end of the conversation it becomes the start of `session_log.jsonl`.
 - `context` is read-only: usage and the largest steps, numbered. `compact` moves out the numbered
   steps, or by default all but the newest quarter, through the same path. Its notes are stored in the
   first user message, which is pinned, so they survive trimming, `migrate` and a restart. `done` and

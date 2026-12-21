@@ -67,7 +67,7 @@ ARCHIVE_NOT_FOUND = "archive not found; entries retained"
 WAIT_FOR_ARCHIVE_SECONDS = 300
 CORRUPT_TEXT = "archive could not be decompressed"
 CORRUPT_ARCHIVE = (gzip.BadGzipFile, EOFError, zlib.error)
-_TOMBSTONE_STAMP = re.compile(r"^incarnation-(\d{8}_\d{6}_\d{6})-")
+_TOMBSTONE_STAMP = re.compile(r"^(?:incarnation|session)-(\d{8}_\d{6}_\d{6})-")
 
 
 def _insert(table: str, columns: str) -> str:

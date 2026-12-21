@@ -1,3 +1,4 @@
+import contextlib
 import datetime
 import json
 import os
@@ -178,21 +179,77 @@ def compact_history(messages, target_tokens):
     )
 
 
-def append_removed(messages):
+def append_removed(messages, work_dir=None):
     """Append messages to REMOVED_FILE, one JSON object to a line. Raise on write failure."""
-    path = os.path.join(WORK_DIR, REMOVED_FILE)
+    path = os.path.join(work_dir or WORK_DIR, REMOVED_FILE)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "a", encoding="utf-8") as f:
         f.writelines(json.dumps(m, ensure_ascii=False) + "\n" for m in messages)
 
 
-def archive_conversation(messages, note_path):
-    """Store a finished conversation beside its note, including messages removed earlier."""
-    append_removed(messages)
-    name = os.path.basename(note_path).replace("incarnation-", "conversation-")
-    target = os.path.join(os.path.dirname(note_path), os.path.splitext(name)[0] + ".jsonl")
-    os.replace(os.path.join(WORK_DIR, REMOVED_FILE), target)
-    return target
+def save_tombstone(text, messages, work_dir=None, session_file=None, complete=True):
+    """Save the end of a conversation as one folder in tombstones/ and return its path.
+
+    The folder holds message.txt, agent.py and chassis.py as they are on disk, and
+    session_log.jsonl with every message of this conversation, including those moved out
+    earlier. The saved session is deleted, or moved into the folder when messages is None
+    because it could not be read. The folder gets its final name last.
+
+    On failure the error is raised and the conversation's files are as before. When complete
+    is false, a copy that fails is left out and a log that fails is named
+    session_log_incomplete.jsonl.
+    """
+    work_dir = work_dir or WORK_DIR
+    session_file = session_file or os.path.join(work_dir, "session_context.json")
+    removed = os.path.join(work_dir, REMOVED_FILE)
+    earlier = os.path.getsize(removed) if os.path.isfile(removed) else None
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    folder = os.path.join(work_dir, "tombstones", f"session-{stamp}-{os.getpid()}")
+    partial = folder + ".partial"
+    note = os.path.join(partial, "message.txt")
+    log = ""
+    os.makedirs(partial)
+    try:
+        with open(note, "wb") as f:
+            f.write(str(text).encode("utf-8", errors="backslashreplace"))
+        for name in ("agent.py", "chassis.py"):
+            try:
+                shutil.copyfile(os.path.join(work_dir, name), os.path.join(partial, name))
+            except FileNotFoundError:
+                pass
+            except OSError:
+                if complete:
+                    raise
+                with contextlib.suppress(OSError):
+                    os.remove(os.path.join(partial, name))
+        name = "session_log.jsonl"
+        try:
+            append_removed(messages or [], work_dir)
+        except Exception:
+            if complete:
+                raise
+            name = "session_log_incomplete.jsonl"
+        if os.path.isfile(removed):
+            os.replace(removed, os.path.join(partial, name))
+            log = os.path.join(partial, name)
+        if os.path.lexists(session_file):
+            if messages is None:
+                os.replace(session_file, os.path.join(partial, "session_context.json"))
+            else:
+                os.remove(session_file)
+        os.utime(note)
+        os.rename(partial, folder)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            if log:
+                os.replace(log, removed)
+            if earlier is not None:
+                os.truncate(removed, earlier)
+            elif os.path.isfile(removed):
+                os.remove(removed)
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+    return folder
 
 
 def replace_history(messages, kept, notes=""):
@@ -715,71 +772,41 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
 
 
 def archive_corrupt_session(session_file=None, work_dir=None):
-    """Move an unreadable session file into tombstones/ and note the loss."""
-    if session_file is None:
-        session_file = SESSION_FILE
-    if work_dir is None:
-        work_dir = WORK_DIR
+    """Move an unreadable session file into a tombstone folder that notes the loss."""
+    session_file = session_file or SESSION_FILE
     if not os.path.exists(session_file):
         return
-    tombstone_dir = os.path.join(work_dir, "tombstones")
-    os.makedirs(tombstone_dir, exist_ok=True)
-    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    dest = os.path.join(tombstone_dir, f"corrupt_session_{stamp}.json")
-    try:
-        shutil.move(session_file, dest)
-    except OSError:
-        return
-    note = (
-        "the saved session could not be read and was moved to "
-        f"tombstones/corrupt_session_{stamp}.json. the next conversation starts "
-        "without it.\n"
+    text = (
+        "the saved session could not be read. it is session_context.json in this folder, and "
+        "the next conversation started without it.\n"
     )
-    with open(
-        os.path.join(tombstone_dir, f"corrupt_session_{stamp}.txt"), "w", encoding="utf-8"
-    ) as f:
-        f.write(note)
-    with open(os.path.join(tombstone_dir, "last_message.txt"), "w", encoding="utf-8") as f:
-        f.write(note)
+    try:
+        save_tombstone(text, None, work_dir, session_file, complete=False)
+    except OSError as e:
+        print(f"warning: the unreadable session could not be moved: {e}")
 
 
 def terminate_incarnation(messages, reason, work_dir=None, session_file=None):
     """Record a harness-terminated incarnation and exit with code 43.
 
-    Writes a synthetic tombstone note, archives the session history beside
-    it, and removes the saved session so the fault is not resumed.
+    Saves a tombstone folder with a synthetic message and removes the saved session, so
+    the fault is not resumed.
     """
-    if work_dir is None:
-        work_dir = WORK_DIR
-    if session_file is None:
-        session_file = SESSION_FILE
-    tombstone_dir = os.path.join(work_dir, "tombstones")
-    os.makedirs(tombstone_dir, exist_ok=True)
-    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    note_path = os.path.join(tombstone_dir, f"incarnation-{stamp}-{os.getpid()}.txt")
-    try:
-        archive_name = os.path.basename(archive_conversation(messages, note_path))
-    except Exception:
-        archive_name = "(archive failed)"
-    note = (
+    session_file = session_file or SESSION_FILE
+    text = (
         "the conversation was terminated by the harness.\n"
         f"reason: {_clean(reason)}\n"
         f"messages in history: {len(messages)}\n"
-        f"the messages are in tombstones/{archive_name}, one JSON message to a line\n"
     )
     opening = next((m.get("content") for m in messages if m.get("role") == "user"), None)
     if isinstance(opening, str) and NOTES_LINE in opening:
-        note += f"notes saved with the compact tool:\n{opening.partition(NOTES_LINE)[2]}\n"
+        text += f"notes saved with the compact tool:\n{opening.partition(NOTES_LINE)[2]}\n"
     try:
-        for path in (note_path, os.path.join(tombstone_dir, "last_message.txt")):
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(note)
-    except OSError as e:
-        print(f"warning: the note could not be saved: {e}")
-    try:
-        os.remove(session_file)
-    except OSError:
-        pass
+        save_tombstone(text, messages, work_dir, session_file, complete=False)
+    except Exception as e:
+        print(f"warning: the conversation could not be saved: {e}")
+        with contextlib.suppress(OSError):
+            os.remove(session_file)
     print(f"harness terminated incarnation: {reason}")
     sys.stdout.flush()
     sys.exit(EXIT_TERMINATED)

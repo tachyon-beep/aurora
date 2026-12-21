@@ -220,9 +220,17 @@ def discard_session(directory="", work_dir=WORK_DIR):
     try:
         os.makedirs(os.path.join(work_dir, directory), exist_ok=True)
         os.replace(source, os.path.join(work_dir, directory, "session_context.json"))
-        return directory
     except OSError:
         return ""
+    # Messages moved out of that conversation go with it, not into the next one's log.
+    try:
+        name = "removed_messages.jsonl"
+        os.replace(
+            os.path.join(work_dir, "tombstones", name), os.path.join(work_dir, directory, name)
+        )
+    except OSError:
+        pass
+    return directory
 
 
 def _mirror_ignore(directory, names):

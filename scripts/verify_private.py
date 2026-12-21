@@ -285,6 +285,8 @@ def snapshot(folder, count):
             assert row["stage"]["stats"]["incarnation"] >= 1
             for name, ns in row["tombstone_mtimes_ns"].items():
                 path = folder / f"agent-{n}/telemetry/work/tombstones" / name
+                if path.is_dir():
+                    path /= "message.txt"
                 assert path.stat().st_mtime_ns == ns
         assert len(list((folder / "workspaces").glob("work*.tar"))) == count
         root = folder / "agent-1/transcripts"

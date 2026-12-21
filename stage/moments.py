@@ -12,7 +12,6 @@ reads the cache. The desk waits for a life's digest before rating it, so a
 verdict is argued from the whole life rather than from a note alone.
 """
 
-import os
 import re
 import threading
 import time
@@ -510,7 +509,7 @@ def restore(work_dir):
         return None
     notes = data.tombstone_paths(work_dir)
     ordinals = {
-        os.path.basename(path): len(notes) - position for position, path in enumerate(notes)
+        data.tombstone_label(path): len(notes) - position for position, path in enumerate(notes)
     }
     for label, digest in saved["digests"].items():
         ordinal = ordinals.get(label)

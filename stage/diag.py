@@ -155,7 +155,7 @@ def incarnations(transcript_path, work_dir, now=None):
         ordinal = len(notes) - position
         text = data._read_capped(work_dir, path, data.TOMBSTONE_READ_BYTES) or ""
         endings[ordinal] = {
-            "label": os.path.basename(path),
+            "label": data.tombstone_label(path),
             "summary": data.first_sentence(text, cap=320, floor=data.MIN_SUMMARY_CHARS),
             "ending_kind": data._ending_kind(text),
             "ended_epoch": data._tombstone_epoch(path, now),

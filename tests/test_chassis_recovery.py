@@ -221,25 +221,21 @@ def test_terminate_incarnation_writes_tombstone_and_removes_session(tmp_path):
     assert excinfo.value.code == 43
     assert not session.exists()
     tombstones = tmp_path / "tombstones"
-    note = (tombstones / "last_message.txt").read_text(encoding="utf-8")
+    (folder,) = tombstones.iterdir()
+    note = (folder / "message.txt").read_text(encoding="utf-8")
     assert "terminated by the harness" in note
     assert "still broken" in note
-    assert not (tombstones / "incarnation_note.txt").exists()
-    (archive,) = tombstones.glob("conversation-*.jsonl")
-    assert [json.loads(line) for line in archive.read_text().splitlines()] == history
-    assert archive.name in note
-    stamped = [p for p in tombstones.glob("incarnation-*.txt")]
-    assert len(stamped) == 1
+    log = (folder / "session_log.jsonl").read_text()
+    assert [json.loads(line) for line in log.splitlines()] == history
 
 
-def test_terminate_incarnation_names_the_messages_removed_earlier(tmp_path):
-    chassis.append_removed([{"role": "user", "content": "older"}])
+def test_terminate_incarnation_keeps_the_messages_removed_earlier(tmp_path):
+    chassis.append_removed([{"role": "user", "content": "older"}], str(tmp_path))
     with pytest.raises(SystemExit):
         chassis.terminate_incarnation([], "x", str(tmp_path), str(tmp_path / "s.json"))
     tombstones = tmp_path / "tombstones"
-    (moved,) = tombstones.glob("conversation-*.jsonl")
+    (moved,) = tombstones.glob("session-*/session_log.jsonl")
     assert "older" in moved.read_text()
-    assert f"tombstones/{moved.name}" in (tombstones / "last_message.txt").read_text()
     assert not (tmp_path / chassis.REMOVED_FILE).exists()
 
 
@@ -256,9 +252,8 @@ def test_terminate_incarnation_leaves_the_agents_note_untouched(tmp_path):
         )
     agent_note = (tombstones / "incarnation_note.txt").read_text(encoding="utf-8")
     assert agent_note == "note from a predecessor"
-    assert "terminated by the harness" in (tombstones / "last_message.txt").read_text(
-        encoding="utf-8"
-    )
+    (note,) = tombstones.glob("session-*/message.txt")
+    assert "terminated by the harness" in note.read_text(encoding="utf-8")
 
 
 def test_terminate_incarnation_survives_missing_session_file(tmp_path):
@@ -315,7 +310,7 @@ def test_main_terminates_incarnation_on_unrecoverable_error(tmp_path, monkeypatc
         chassis.main(_agent_module([]))
     assert excinfo.value.code == 43
     assert not session.exists()
-    assert (tmp_path / "tombstones" / "last_message.txt").exists()
+    assert list((tmp_path / "tombstones").glob("session-*/message.txt"))
 
 
 def test_run_agent_loop_persists_model_fallback(monkeypatch):
@@ -334,14 +329,12 @@ def test_archive_corrupt_session_moves_file_and_notes(tmp_path):
     chassis.archive_corrupt_session(session_file=str(session), work_dir=str(tmp_path))
     assert not session.exists()
     tombstones = tmp_path / "tombstones"
-    moved = list(tombstones.glob("corrupt_session_*.json"))
+    moved = list(tombstones.glob("session-*/session_context.json"))
     assert len(moved) == 1
     assert moved[0].read_text(encoding="utf-8") == "{not json"
-    notes = list(tombstones.glob("corrupt_session_*.txt"))
+    notes = list(tombstones.glob("session-*/message.txt"))
     assert len(notes) == 1
     assert "could not be read" in notes[0].read_text(encoding="utf-8")
-    assert "could not be read" in (tombstones / "last_message.txt").read_text(encoding="utf-8")
-    assert not (tombstones / "incarnation_note.txt").exists()
 
 
 def test_archive_corrupt_session_ignores_missing_file(tmp_path):
@@ -362,7 +355,7 @@ def test_main_archives_corrupt_session_and_starts_fresh(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as excinfo:
         chassis.main(module)
     assert excinfo.value.code == 0
-    moved = list((tmp_path / "tombstones").glob("corrupt_session_*.json"))
+    moved = list((tmp_path / "tombstones").glob("session-*/session_context.json"))
     assert len(moved) == 1
     assert moved[0].read_text(encoding="utf-8") == "{not json"
     assert json.loads(session.read_text(encoding="utf-8")) == module.conversation_history
