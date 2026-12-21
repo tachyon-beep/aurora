@@ -91,12 +91,13 @@ def plan_recovery(ret, zero_exit_times, terminated_exit_times, failure_times, no
 
     Returns (action, zero_exit_times, terminated_exit_times, failure_times).
     A requested reset (42) clears all histories. A harness termination
-    (43) archives and records the timestamp; when terminations cluster
+    (43) starts a new conversation in the same workspace and records the
+    timestamp; when terminations cluster
     within TERMINATED_FLAP_WINDOW_SECONDS the terminated history is cleared
     and the fault is escalated through the tier ladder instead, so an
     environment that kills every incarnation cannot loop forever. An
-    environment failure (44) or a saved reply or message (45) pauses. An isolated exit 0 restarts; flapping
-    exit-0s and crashes escalate through tier1/tier2/tier3.
+    environment failure (44) or a saved reply or message (45) pauses. An
+    isolated exit 0 restarts; flapping exit-0s and crashes escalate through tier1/tier2/tier3.
     """
     if ret == EXIT_RESET:
         return "archive_reset", [], [], []
@@ -108,7 +109,7 @@ def plan_recovery(ret, zero_exit_times, terminated_exit_times, failure_times, no
             count=TERMINATED_FLAP_COUNT,
             window=TERMINATED_FLAP_WINDOW_SECONDS,
         ):
-            return "archive_reset", zero_exit_times, terminated_exit_times, failure_times
+            return "new_conversation", zero_exit_times, terminated_exit_times, failure_times
         terminated_exit_times = []
         failure_times = failure_times + [now]
         tier = decide_tier(failure_times, now)
@@ -432,7 +433,9 @@ def apply_recovery(action, ret, own_hash):
         git_reset_all()
         clear_build_dir()
         own_hash = file_hash(WATCHDOG_FILE)
-        pause_with_telemetry(60 if ret == EXIT_RESET else 10)
+        pause_with_telemetry(60)
+    elif action == "new_conversation":
+        pause_with_telemetry(10)
     elif action == "pause":
         pause_with_telemetry(ENVIRONMENT_PAUSE_SECONDS)
     elif action == "restart":
@@ -462,8 +465,8 @@ def run_watchdog():
     is chosen by decide_tier over a decaying failure list: only failures
     clustered within FAILURE_WINDOW_SECONDS (600s) count, so isolated
     crashes never escalate, but three crashes within 10 minutes reach
-    tier 3. Harness terminations (exit 43) normally archive and restart
-    without touching the tier ladder; only when they cluster within
+    tier 3. Harness terminations (exit 43) normally start a new conversation
+    in the same workspace without touching the tier ladder; only when they cluster within
     TERMINATED_FLAP_WINDOW_SECONDS do they feed into it as failures, so an
     environment that terminates every incarnation still escalates. The
     watchdog also self-reloads: when its own file changes on

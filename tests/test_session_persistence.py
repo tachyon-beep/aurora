@@ -283,9 +283,12 @@ def test_loop_clips_to_env_window(tmp_path, monkeypatch):
 
     sent = client.chat.completions.calls[0]["messages"]
     assert sent[0] == prior[0]
-    assert sent[1] == prior[1]
+    assert sent[1] == {"role": "user", "content": "u" + chassis.REMOVED_LINE}
     assert prior[2] not in sent
     assert sent[-2:] == [prior[-1], CONTINUATION]
+    moved = (tmp_path / chassis.REMOVED_FILE).read_text().splitlines()
+    saved = json.loads(session_file.read_text())
+    assert [json.loads(line) for line in moved] + saved[2:-2] == prior[2:]
 
 
 def test_resume_after_failed_request_does_not_repeat_continuation(tmp_path, monkeypatch):
@@ -354,7 +357,7 @@ def test_repeatedly_incomplete_turn_ends_the_incarnation(tmp_path, monkeypatch, 
     assert exc.value.code == chassis.EXIT_TERMINATED
     assert len(client.chat.completions.calls) == 3
     assert not session.exists()
-    note = (tmp_path / "tombstones" / "synthetic_note.txt").read_text()
+    note = (tmp_path / "tombstones" / "last_message.txt").read_text()
     assert f"reason: upstream completion ended with {finish} on 3 attempts" in note
     assert not (tmp_path / "tombstones" / "completion_hold.json").exists()
 

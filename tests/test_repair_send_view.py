@@ -71,7 +71,7 @@ def test_unanswered_tool_call_gets_synthetic_result():
     synthetic = repaired[2]
     assert synthetic["tool_call_id"] == "c2"
     assert synthetic["name"] == "validate"
-    assert synthetic["content"] == "result unavailable"
+    assert synthetic["content"] == chassis.UNAVAILABLE_RESULT
 
 
 def test_unanswered_tool_call_at_end_gets_synthetic_result():

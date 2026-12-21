@@ -97,9 +97,9 @@ def test_genesis_surface_is_exactly_ten_tools_in_order():
         "edit_file",
         "list_dir",
         "run_command",
-        "validate",
         "migrate",
         "reset",
+        "context",
         "compact",
         "done",
     ]

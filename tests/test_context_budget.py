@@ -105,7 +105,11 @@ def test_missing_or_invalid_usage_keeps_conservative_estimate(usage, monkeypatch
     call = _call("a")
     history = [{"role": "user", "content": "go"}, {"role": "assistant", "content": "earlier"}]
     _, second = _execute(history, [(call, usage), FINAL])
-    assert json.loads(second)["messages"] == [history[0], call, _result("a")]
+    head, *kept = json.loads(second)["messages"]
+    assert head["content"] == "go" + chassis.REMOVED_LINE
+    assert kept[0] == call
+    assert [m["tool_call_id"] for m in kept[1:]] == ["a"]
+    assert history[-2]["content"].startswith("ok\n\n[context: ")
 
 
 def test_compact_and_window_use_the_same_count_for_encrypted_reasoning(monkeypatch):
@@ -119,10 +123,10 @@ def test_compact_and_window_use_the_same_count_for_encrypted_reasoning(monkeypat
     expected = len(json.dumps(bare)) // 4 + 60
     monkeypatch.setattr(agent, "conversation_history", history)
     monkeypatch.setenv("CONTEXT_WINDOW_TOKENS", "1000")
-    assert f"{expected} of 1000" in agent.compact()
+    assert f"{expected} of 1000" in agent.context()
     assert chassis._estimate_tokens(history) == expected
     assert chassis.clip_to_window(history, expected) == history
-    assert "deleted 0 messages" in agent.compact(discard=True)
+    assert "Moved 0 messages" in agent.compact("")
     assert history[1]["aurora_reasoning"] == call["aurora_reasoning"]
 
 
@@ -195,7 +199,8 @@ def test_large_repeated_outputs_count_once_and_never_lose_their_reference(monkey
     history += [{"role": "assistant", "content": "b" * 20_000}, *retained]
     (body,) = _execute(history, [FINAL])
     sent = json.loads(body)["messages"]
-    assert sent[0] == pinned[0]
+    moved = chassis.REMOVED_LINE if constrain == "tokens" else ""
+    assert sent[0]["content"] == "go" + moved
     results = [m for m in sent if m["role"] == "tool"]
     assert [m["tool_call_id"] for m in results][-3:] == ["1", "2", "3"]
     assert results[0]["content"] == text
@@ -224,8 +229,8 @@ def test_compact_charges_one_copy_for_repeated_results(monkeypatch):
     monkeypatch.setattr(agent, "conversation_history", history)
     monkeypatch.setenv("CONTEXT_WINDOW_TOKENS", "5000")
     used = len(json.dumps(chassis.condense_duplicate_tool_results(history))) // 4
-    assert f"{used} of 5000" in agent.compact()
-    assert "deleted 0 messages" in agent.compact(discard=True)
+    assert f"{used} of 5000" in agent.context()
+    assert "Moved 0 messages" in agent.compact("")
     assert history[-1]["content"] == text
 
 
@@ -248,6 +253,6 @@ def test_compact_preserves_the_active_batch_even_when_it_exceeds_the_discard_tar
     history = [prompt, {"role": "assistant", "content": "old"}, call, first]
     monkeypatch.setattr(agent, "conversation_history", history)
     monkeypatch.setenv("CONTEXT_WINDOW_TOKENS", "1000")
-    assert "deleted 1 messages" in agent.compact(discard=True)
-    assert history == [prompt, call, first]
+    assert "Moved 1 messages" in agent.compact("")
+    assert history == [{**prompt, "content": "go" + chassis.REMOVED_LINE}, call, first]
     assert history[-1] is first and history[-1]["content"] == "new observation" * 1000

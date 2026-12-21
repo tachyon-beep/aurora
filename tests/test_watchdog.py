@@ -223,9 +223,9 @@ def test_plan_recovery_maps_deliberate_exits():
     assert zeros == [] and terminated == [] and failures == []
 
 
-def test_plan_recovery_isolated_termination_archives_and_records_it():
+def test_plan_recovery_isolated_termination_keeps_the_workspace_and_records_it():
     action, zeros, terminated, failures = watchdog.plan_recovery(43, [1.0], [], [2.0], 10.0)
-    assert action == "archive_reset"
+    assert action == "new_conversation"
     assert zeros == [1.0]
     assert terminated == [10.0]
     assert failures == [2.0]

@@ -28,7 +28,7 @@ Project page: <https://tachyon-beep.github.io/aurora/> (built from `site/`).
 ## What the agent starts with
 
 The agent begins with ten tools: `read_file`, `write_file`, `edit_file`, `list_dir`,
-`run_command`, `validate`, `migrate`, `reset`, `compact` and `done`. The file tools accept any path
+`run_command`, `migrate`, `reset`, `context`, `compact` and `done`. The file tools accept any path
 and default to its own source where a default makes sense. `run_command` runs a shell command as the
 agent's unprivileged user inside the same container limits.
 
@@ -48,9 +48,10 @@ At runtime the loader recreates a missing prompt with `Continue.` when it can.
 Keep sensitive data out of the starting workspace. The garden includes one optional text puzzle.
 `CLAUDE.md` records the rules for agent-facing text.
 
-Calling `done` saves a message, clears the conversation and starts a new one after 60 seconds. The
-workspace and `/build` are kept. `reset` does the same and also restores the workspace baseline and
-clears the shared `/build` directory. Saved messages survive both. `migrate` reloads edited code with the conversation intact.
+Calling `done` saves a message and ends the conversation. After 60 seconds a new one starts in the
+same workspace, and its first user message names the file holding the saved message. If the harness has
+to end a conversation, the workspace is also kept unless failures repeat. `reset` also
+restores the workspace baseline and clears the shared `/build` directory, keeping saved messages. `migrate` reloads edited code with the conversation intact.
 When a model replies without a tool call, Aurora saves the conversation and pauses
 that workspace for 60 seconds. Each time it resumes after such a reply, the harness
 sends `Continue.` as a single user turn.
@@ -64,11 +65,10 @@ conversations. Rebuild the agent image when changing the defaults for a new expe
 The send window defaults to 120,000 estimated tokens. When full, its starting point
 advances in steps of a quarter of the budget to keep the beginning of successive
 requests stable. Set `CONTEXT_WINDOW_EVICTION_TOKENS` to override the step. For
-example, 15,000 restores the previous step at the default window size. The complete
-local history survives this trimming. An explicit `compact(discard=True)` removes
-older history while preserving the opening messages and the active tool batch.
-Longer retained context can increase request and transcript sizes even if the
-number of uncached input tokens falls.
+example, 15,000 restores the previous step at the default window size. Messages that leave
+the conversation are appended to `tombstones/removed_messages.jsonl`, which `reset` deletes.
+The agent's `context` tool shows usage and the largest steps. Its `compact` tool moves
+steps out early and keeps the agent's notes in the pinned first user message.
 
 If the agent damages itself, a watchdog restores `agent.py` from a baseline built into the image,
 then resets the working tree, and finally the container is replaced.
@@ -256,8 +256,9 @@ uses its own OpenAI credential and can incur charges for the sampled activity it
 There is one workspace and one core model socket. Auxiliary model streams, Saltmere,
 the shared press and the fleet switcher are disabled. The dashboard opens on the agent
 and latest review. The garden, pump, cameras, outputs and history remain available.
-`done` clears the context, then the same agent starts again at `Begin.` in the same workspace.
-`reset` also restores the workspace.
+`done` saves a message and starts a new conversation in the same workspace. `reset` also restores
+the workspace. Each new conversation starts at `Begin.`, followed by the location of the last
+saved message if there is one.
 A plain reply still leads to `Continue.` after the usual pause.
 
 **Stop or switch** with `docker compose down`, then press Ctrl+C in the model terminal.

@@ -10,6 +10,14 @@ def _chdir_repo_root(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _chassis_files_in_tmp(monkeypatch, tmp_path):
+    """Messages moved out of a conversation are written below WORK_DIR."""
+    import chassis
+
+    monkeypatch.setattr(chassis, "WORK_DIR", str(tmp_path))
+
+
+@pytest.fixture(autouse=True)
 def _reset_stage_caches(monkeypatch):
     """The stage's snapshot and blog caches are module-level and outlive monkeypatched directories."""
     from stage import blog, server

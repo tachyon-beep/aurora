@@ -1,4 +1,4 @@
-"""Extension loading, migrate restarts, and the endings that done and reset perform."""
+"""Extension loading, migrate restarts, done and reset."""
 
 import json
 import os
@@ -41,6 +41,7 @@ def home(tmp_path, monkeypatch):
         shutil.copy(ROOT / name, tmp_path)
     (tmp_path / "user_prompt.txt").write_text("Begin.\n")
     monkeypatch.setattr(agent, "__file__", str(tmp_path / "agent.py"))
+    monkeypatch.setattr(chassis, "WORK_DIR", str(tmp_path))
     monkeypatch.setattr(agent.tools, "tools", dict(agent.tools.tools))
     monkeypatch.setattr(agent.tools, "schemas", list(agent.tools.schemas))
     return tmp_path
@@ -144,21 +145,54 @@ def test_a_failed_save_does_not_record_success(home, restarts, monkeypatch):
     assert len(history) == 2 and not restarts
 
 
-@pytest.mark.parametrize(
-    "tool, message, action",
-    [("done", "over", "pause"), ("reset", "over", "archive_reset"), ("reset", "", "archive_reset")],
-)
-def test_done_and_reset_end_the_conversation(home, monkeypatch, tool, message, action):
-    _history(monkeypatch, tool)
+def test_done_ends_the_conversation_and_keeps_the_workspace(home, monkeypatch):
+    history = _history(monkeypatch, "done", "list_dir")
     (home / "session_context.json").write_text("[]")
+    chassis.append_removed([{"role": "assistant", "content": "older"}])
     (home / "agent.py").write_text("changed = True\n")
     with pytest.raises(SystemExit) as stop:
-        getattr(agent, tool)(message)
-    assert watchdog.plan_recovery(stop.value.code, [], [], [], 1.0)[0] == action
+        agent.done(json.loads('"bye \\ud83d"'))
+    assert watchdog.plan_recovery(stop.value.code, [], [], [], 1.0)[0] == "pause"
     assert not (home / "session_context.json").exists()
     assert (home / "agent.py").read_text() == "changed = True\n"
-    (note,) = (home / "tombstones").iterdir()
-    assert TOMBSTONE_PATTERN.match(note.name)
+    conversation, note, last = sorted((home / "tombstones").iterdir())
+    assert last.read_bytes() == note.read_bytes()
+    assert note.read_text() == "bye \\ud83d"
+    assert TOMBSTONE_PATTERN.match(note.name) and not TOMBSTONE_PATTERN.match(conversation.name)
+    lines = [json.loads(line) for line in conversation.read_text().splitlines()]
+    assert lines == [{"role": "assistant", "content": "older"}, *history]
+    opening = agent.build_initial_conversation()[1]["content"]
+    assert opening == (
+        "Begin.\n\n[An earlier conversation ended with a message saved in tombstones/last_message.txt.]"
+    )
+
+
+def test_a_failed_done_continues_the_conversation(home, monkeypatch):
+    history = _history(monkeypatch, "done")
+
+    def full(messages):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(chassis, "append_removed", full)
+    out = agent.done("bye")
+    assert out.startswith("error ending the conversation; it continues: [Errno 28]")
+    assert len(history) == 2 and not list((home / "tombstones").glob("incarnation-*"))
+
+
+@pytest.mark.parametrize("message", ["", "over"])
+def test_reset_clears_the_conversation_and_marks_the_end(home, monkeypatch, message):
+    _history(monkeypatch, "reset")
+    (home / "session_context.json").write_text("[]")
+    removed = home / chassis.REMOVED_FILE
+    removed.parent.mkdir()
+    removed.write_text("{}\n")
+    with pytest.raises(SystemExit) as stop:
+        agent.reset(message)
+    assert watchdog.plan_recovery(stop.value.code, [], [], [], 1.0)[0] == "archive_reset"
+    assert not (home / "session_context.json").exists()
+    assert not removed.exists()
+    note, last = sorted((home / "tombstones").iterdir())
+    assert TOMBSTONE_PATTERN.match(note.name) and last.read_bytes() == note.read_bytes()
     assert note.read_text() == (message or "reset was called without a message.")
 
 
@@ -167,25 +201,17 @@ def test_only_reset_runs_the_hard_reset(monkeypatch):
     monkeypatch.setattr(watchdog, "git_reset_all", lambda: seen.append("git"))
     monkeypatch.setattr(watchdog, "clear_build_dir", lambda: seen.append("build"))
     monkeypatch.setattr(watchdog, "pause_with_telemetry", lambda seconds: seen.append(seconds))
-    for code in (45, 42):
+    for code in (45, 43, 42):
         action = watchdog.plan_recovery(code, [], [], [], 1.0)[0]
         watchdog.apply_recovery(action, code, "")
-    assert seen == [60, "git", "build", 60]
-
-
-def test_a_message_that_is_not_valid_text_is_still_saved(home, monkeypatch):
-    _history(monkeypatch, "done")
-    with pytest.raises(SystemExit):
-        agent.done(json.loads('"bye \\ud83d"'))
-    (note,) = (home / "tombstones").iterdir()
-    assert note.read_text() == "bye \\ud83d"
+    assert seen == [60, 10, "git", "build", 60]
 
 
 @pytest.mark.parametrize("tool", ["done", "reset"])
 def test_a_failed_ending_clears_nothing(home, monkeypatch, tool):
     _history(monkeypatch, tool)
     (home / "session_context.json").mkdir()
-    assert "nothing was cleared" in getattr(agent, tool)("over")
+    assert getattr(agent, tool)("over").startswith("error")
     assert (home / "session_context.json").exists()
     assert not list((home / "tombstones").iterdir())
 
@@ -259,10 +285,12 @@ def test_a_real_process_adds_a_tool_migrates_and_uses_it(home):
     assert "double" in [t["function"]["name"] for t in requests[1]["tools"]]
     results = [m["content"] for m in requests[2]["messages"] if m["role"] == "tool"]
     assert results[1].endswith(", double") and results[2] == "42"
-    assert [m["role"] for m in requests[3]["messages"]] == ["system", "user"]
-    assert "double" in [t["function"]["name"] for t in requests[3]["tools"]]
-    assert not (home / "session_context.json").exists()
-    assert [p.read_text() for p in sorted((home / "tombstones").iterdir())] == [
-        "so far",
-        "finished",
+    first, last = sorted((home / "tombstones").glob("incarnation-*.txt"))
+    assert [first.read_text(), last.read_text()] == ["so far", "finished"]
+    fresh = requests[3]["messages"]
+    assert [m["role"] for m in fresh] == ["system", "user"] and agent.LAST_MESSAGE_FILE in fresh[1][
+        "content"
     ]
+    assert "double" in [t["function"]["name"] for t in requests[3]["tools"]]
+    assert requests[4]["messages"][-1]["content"] == "8"
+    assert not (home / "session_context.json").exists()

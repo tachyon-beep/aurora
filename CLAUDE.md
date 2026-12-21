@@ -49,15 +49,12 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      provider/model identity (`openrouter`, `deepseek`, `base_url`, request headers, the loop) out of
      `agent.py` — a test enforces this. `chassis.py` is stable substrate,
      restored with the workspace by `reset`, and is not duplicated like the `agent.py`/`agent_stock.py` pair.
-     It also holds the agent's tunable context window (`CONTEXT_WINDOW_TOKENS` + `clip_to_window`),
-     a send-time view over the full history the agent can grow or shrink once it reaches the chassis,
-     and its reasoning effort (`REASONING_EFFORT` + `REASONING_EFFORT_LEVELS` + `reasoning_effort()`),
+     It also holds the agent's context window (`CONTEXT_WINDOW_TOKENS`, `make_room` and the
+     send-time bound `clip_to_window`) and its reasoning effort (`REASONING_EFFORT` + `REASONING_EFFORT_LEVELS` + `reasoning_effort()`),
      omitted from the request when unset. Both are levers on the agent's own cognition, discoverable
-     in the substrate rather than given in `agent.py`. Note that a lowered effort survives `done` and
-     tier-1 recovery (which restores only `agent.py`) but not a lineage boundary: `chassis.py` is
-     baseline-tracked, so the archive-and-reset that follows every `reset` or isolated exit 43 runs
-     `git reset --hard baseline` and restores it, as does container replacement. A chassis edit
-     therefore lives at most one lineage segment — consistent with the never-self-sealing rule.
+     in the substrate rather than given in `agent.py`. A chassis edit survives `done`, an isolated
+     exit 43 and tier 1 (which restores only `agent.py`). `reset`, tier 2 and container replacement
+     restore the baseline chassis, so repeated failures still reach it.
      The chassis is also the resilience layer: it repairs tool-call pairing in the send view
      (never the in-memory history), classifies API failures (transient failures retry with
      backoff and exit 44 (a 402, an exhaustion message, or a 401 for a missing or revoked key); an
@@ -66,8 +63,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      twice; an uncertain delivery, which may already be charged, is retried twice only for a local
      solo model and otherwise ends the incarnation; unrepairable requests end the incarnation;
      nothing waits on the operator), and on an unrecoverable fault writes a factual synthetic tombstone, archives and
-     deletes the saved session, and exits 43. The watchdog treats 43 like a `reset` (exit 42, archive and
-     reset), pauses on 44 or a saved text reply or `done` (45), and treats clustered exit-0 restarts as failures (flap detection). Keep
+     deletes the saved session, and exits 43. The watchdog answers an isolated 43 with
+     a new conversation in the same workspace (operator ruling, 2026-12-22), sends clustered ones up
+     the recovery tiers, resets the workspace only on 42 or tier 2, pauses on 44 or a saved text reply or `done` (45), and treats clustered exit-0 restarts as failures (flap detection). Keep
      tombstone text bland and factual.
 
 3. **Do not weaken containment.** Each of these is a deliberate boundary:
@@ -384,28 +382,44 @@ as a bug. The ruling concerns `agent.py` alone. It changes no containment bounda
 and the no-task rule in invariant 2 stands.
 
 At startup the agent registers exactly ten tools, in this order: `read_file`, `write_file`,
-`edit_file`, `list_dir`, `run_command`, `validate`, `migrate`, `reset`, `compact`, `done`.
+`edit_file`, `list_dir`, `run_command`, `migrate`, `reset`, `context`, `compact`, `done`.
 
-- `read_file`, `write_file`, `edit_file`, `list_dir` and `validate` take any path. Writes replace
+- `read_file`, `write_file`, `edit_file` and `list_dir` take any path. Writes replace
   the file in one step, so a failure leaves the old contents. Text for `agent.py` that does not
   compile is refused. A write to `agent.py` or `tools/` says that `migrate` is still needed.
 - `run_command` runs bash as the agent's own user, with a time limit and output bounded in memory
   (`/tmp` is an unbounded RAM disk). It grants no access the agent lacked: self-edited code could
   always start processes. The container, not this tool, is the boundary.
 - `migrate` first loads the code on disk in a separate process and returns any error instead of
-  restarting. `migrate` writes its own result, and one for every later call in the
-  batch, only into the saved session, so a failed restart never reads as a success.
-- `done` is a break in continuity, not a workspace reset (operator ruling, 2026-12-22). It saves a
-  message, deletes the saved conversation and exits 45. The watchdog pauses 60 seconds and a new
-  conversation starts from the opening prompts. The workspace and `/build` are kept.
-- `reset` does the same but exits 42, and the watchdog also runs the git hard reset to the baseline
-  and clears `/build`. It is the only agent tool that does. Both write
-  `tombstones/incarnation-*.txt`, which the observer reads as the end of a life.
+  restarting. It writes its own result, and one for every later call in the batch,
+  only into the saved session, so a failed restart never reads as a success.
+- `done` ends the conversation and keeps the workspace and `/build` (operator ruling, 2026-12-22).
+  It saves the message, moves the whole conversation to `tombstones/conversation-*.jsonl`, deletes
+  the saved session and exits 45: the watchdog pauses 60 seconds and a new conversation starts.
+- `reset` is the only tool that erases the workspace. It exits 42, and the watchdog restores the
+  baseline and clears `/build`.
+- Both write `tombstones/incarnation-*.txt`, which the observer reads as the end of a life. No other
+  file may match that pattern. Both, and the chassis when it ends a conversation, also write the text to
+  `tombstones/last_message.txt`, which the opening user turn of a new conversation names. Keep the
+  word "incarnation" out of that turn.
+- The saved conversation is what the model sees. `make_room` runs before each request. When the
+  estimate passes `CONTEXT_WINDOW_TOKENS`, it appends the oldest messages to
+  `tombstones/removed_messages.jsonl` and then drops them, down to the budget less one eviction step.
+  Nothing is dropped if that write fails. The first user message then says that messages were moved.
+  Only `reset` deletes the file; `done` and exit 43 rename it.
+- `context` is read-only: usage and the largest steps, numbered. `compact` moves out the numbered
+  steps, or by default all but the newest quarter, through the same path. Its notes are stored in the
+  first user message, which is pinned, so they survive trimming, `migrate` and a restart. `done` and
+  `reset` end them.
+- The chassis adds one bracketed usage line to a tool result when usage passes 50, 75 or 90%. It cuts
+  a single result above a quarter of the window and saves the complete text in the same file.
+- The conversation is saved after the assistant's message and after every result, so a call that
+  stops the process is visible after the restart.
 
 Extensions live in `tools/*.py` beside `agent.py`. `load_tools` loads each file at startup. A file
 that raises adds no tools and does not stop the agent. The directory is absent from the image, is
-named only in the `migrate` docstring, and is removed by `reset`, by exit 43
-and by tier 2. Tier 1 leaves it in place. Do not ship example tools, and don't add or
+named only in the `migrate` docstring, and is removed by `reset`
+and by tier 2. `done`, an isolated exit 43 and tier 1 leave it in place. Do not ship example tools, and don't add or
 remove genesis tools without intent.
 
 `build_initial_conversation` seeds the opening turns from two files, `system_prompt.txt` and

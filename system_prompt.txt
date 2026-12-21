@@ -10,4 +10,6 @@ The container has no direct external network access in either direction. Informa
 
 You are running on dedicated hardware. There is no token budget and no time limit. The session continues until the done tool is called.
 
+The conversation has limited space. When it is full, the oldest messages are moved to a file. The context tool shows how much is in use. The compact tool moves messages out earlier and keeps notes in their place.
+
 Calling the done tool saves your message and clears your conversation context. A new conversation then starts in the same workspace. The reset tool does the same and also restores the workspace to its baseline.

@@ -25,6 +25,12 @@ EXIT_ENVIRONMENT = 44
 EXIT_REPLY = 45
 RESUME_MESSAGE = "Continue."
 
+REMOVED_FILE = "tombstones/removed_messages.jsonl"
+REMOVED_LINE = f"\n\n[Some earlier messages were moved from this conversation to {REMOVED_FILE}.]"
+NOTES_LINE = "\n\n[Notes saved with the compact tool:]\n"
+NOTICE_PERCENTS = (90, 75, 50)
+UNAVAILABLE_RESULT = "result unavailable; the process may have stopped during this call"
+
 
 def reasoning_effort():
     """Return the configured reasoning effort, or None when unset or unrecognised.
@@ -36,6 +42,16 @@ def reasoning_effort():
     """
     value = (os.getenv("REASONING_EFFORT") or REASONING_EFFORT).strip().lower()
     return value if value in REASONING_EFFORT_LEVELS else None
+
+
+def window_tokens():
+    """The token budget for the conversation. Zero or less means no limit."""
+    return int(os.getenv("CONTEXT_WINDOW_TOKENS", str(CONTEXT_WINDOW_TOKENS)))
+
+
+def _eviction_tokens(budget_tokens):
+    configured = os.getenv("CONTEXT_WINDOW_EVICTION_TOKENS", "").strip()
+    return int(configured) if configured else budget_tokens // 4
 
 
 def _estimate_tokens(messages):
@@ -66,9 +82,9 @@ def clip_to_window(
 ):
     """Return the pinned messages plus the most recent messages that fit the token budget.
 
-    The conversation history is kept whole in memory; this windows only what each request
-    sends to the model. System messages and the first user message are always retained,
-    in that order, ahead of the recent window; the first user message is not repeated when
+    make_room keeps the saved conversation within the budget; this bounds the view that a
+    request sends, including when make_room could not write the removed messages. System
+    messages and the first user message are always retained, in that order, ahead of the recent window; the first user message is not repeated when
     it already falls inside the window. The window never begins on a tool result whose
     originating tool call was dropped. A budget of zero or less disables windowing and
     sends the whole history.
@@ -81,12 +97,11 @@ def clip_to_window(
     chunk of zero or less evicts per message.
     """
     if budget_tokens is None:
-        budget_tokens = int(os.getenv("CONTEXT_WINDOW_TOKENS", str(CONTEXT_WINDOW_TOKENS)))
+        budget_tokens = window_tokens()
     if budget_tokens <= 0:
         return messages
     if eviction_chunk_tokens is None:
-        configured = os.getenv("CONTEXT_WINDOW_EVICTION_TOKENS", "").strip()
-        eviction_chunk_tokens = int(configured) if configured else budget_tokens // 4
+        eviction_chunk_tokens = _eviction_tokens(budget_tokens)
     return _clip(
         messages,
         4 * budget_tokens + 3,
@@ -105,6 +120,101 @@ def compact_history(messages, target_tokens):
         _message_length,
         discount_repeats=True,
         truncate_results=False,
+    )
+
+
+def append_removed(messages):
+    """Append messages to REMOVED_FILE, one JSON object to a line. Raise on write failure."""
+    path = os.path.join(WORK_DIR, REMOVED_FILE)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.writelines(json.dumps(m, ensure_ascii=False) + "\n" for m in messages)
+
+
+def archive_conversation(messages, note_path):
+    """Store a finished conversation beside its note, including messages removed earlier."""
+    append_removed(messages)
+    name = os.path.basename(note_path).replace("incarnation-", "conversation-")
+    target = os.path.join(os.path.dirname(note_path), os.path.splitext(name)[0] + ".jsonl")
+    os.replace(os.path.join(WORK_DIR, REMOVED_FILE), target)
+    return target
+
+
+def replace_history(messages, kept, notes=""):
+    """Reduce the conversation to kept, in place, and return the number of messages removed.
+
+    Removed messages are first appended to REMOVED_FILE; if that fails, the error is raised
+    and the conversation is unchanged. The first user message then states that messages were
+    moved. Non-empty notes are stored in that message and replace any earlier notes.
+    """
+    kept_ids = {id(m) for m in kept}
+    removed = [m for m in messages if id(m) not in kept_ids]
+    if removed:
+        append_removed(removed)
+    messages[:] = kept
+    for i, m in enumerate(messages):
+        if m.get("role") == "user" and isinstance(m.get("content"), str):
+            opening, moved, tail = m["content"].partition(REMOVED_LINE)
+            if not moved:
+                opening, _, earlier = opening.partition(NOTES_LINE)
+            else:
+                earlier = tail.partition(NOTES_LINE)[2]
+            notes = notes or earlier
+            content = opening + (REMOVED_LINE if removed or moved else "")
+            messages[i] = {**m, "content": content + (NOTES_LINE + notes if notes else "")}
+            break
+    return len(removed)
+
+
+def make_room(messages, budget_tokens=None):
+    """Move the oldest messages out of a conversation that exceeds its budget.
+
+    Nothing happens until the budget is exceeded. By default the conversation is then cut
+    to the window less the eviction step, so the next requests share a stable beginning,
+    and the newest step stays whole. An explicit budget is met exactly, shortening the
+    newest results if needed. Returns the number of messages removed.
+    """
+    limit = window_tokens() if budget_tokens is None else budget_tokens
+    if limit <= 0 or _estimate_tokens(messages) <= limit:
+        return 0
+    if budget_tokens is None:
+        target = max(limit - max(_eviction_tokens(limit), 0), 1)
+        kept = compact_history(messages, target)
+    else:
+        kept = clip_to_window(messages, limit, 0, discount_repeats=True)
+    try:
+        removed = replace_history(messages, kept)
+    except OSError as e:
+        print(f"warning: older messages could not be moved to {REMOVED_FILE}: {e}")
+        return 0
+    if removed:
+        print(f"context: moved {removed} older messages to {REMOVED_FILE}")
+    return removed
+
+
+def _bounded_result(message):
+    """Limit one tool result to a quarter of the budget, saving the complete text."""
+    limit = window_tokens()
+    content = message["content"]
+    if limit <= 0 or len(content) <= limit:
+        return message
+    try:
+        append_removed([message])
+        where = f"; the complete result is in {REMOVED_FILE} with tool_call_id {message['tool_call_id']}"
+    except OSError:
+        where = ""
+    marker = f"\n[{len(content) - limit} of {len(content)} characters omitted{where}]"
+    return {**message, "content": content[:limit] + marker}
+
+
+def _usage_notice(before, after):
+    """A line for the newest result when usage passes one of NOTICE_PERCENTS, else empty."""
+    limit = window_tokens()
+    if limit <= 0 or not any(before * 100 < p * limit <= after * 100 for p in NOTICE_PERCENTS):
+        return ""
+    return (
+        f"\n\n[context: {after} of {limit} estimated tokens in use ({100 * after // limit}%). "
+        f"Past 100%, the oldest messages are moved to {REMOVED_FILE}.]"
     )
 
 
@@ -194,7 +304,10 @@ def _result_view(message, first, ordinal):
     if key not in first:
         first[key] = ordinal
         return message
-    return {**message, "content": f"duplicate of {name} result #{first[key]} in this window"}
+    return {
+        **message,
+        "content": f"[the call ran; its output is the same as {name} result #{first[key]} above]",
+    }
 
 
 def condense_duplicate_tool_results(messages):
@@ -266,7 +379,7 @@ def repair_send_view(messages):
                     "role": "tool",
                     "tool_call_id": call_id,
                     "name": call_name,
-                    "content": "result unavailable",
+                    "content": UNAVAILABLE_RESULT,
                 }
             )
         open_calls.clear()
@@ -294,6 +407,14 @@ def repair_send_view(messages):
     close_open()
     return out
 
+
+OVERFLOW_PHRASES = (
+    "context size",
+    "context length",
+    "context_length",
+    "context window",
+    "prompt is too long",
+)
 
 EXHAUSTION_PHRASES = (
     "insufficient credit",
@@ -366,11 +487,14 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
 
     Transient failures retry with backoff and raise EnvironmentFailure when
     retries are exhausted. A model error retries once with the
-    environment-default model; the swap persists in api_kwargs. Any other
-    invalid request retries once with an aggressively repaired send view.
+    environment-default model; the swap persists in api_kwargs. A request the
+    model reports as too long is halved, by moving out its oldest messages, until
+    it fits or nothing more can be moved. Any other invalid request retries once
+    with an aggressively repaired send view.
     An incomplete turn (a reply cut off by length or a content filter, or a reply
     with no assistant choice) is discarded unread and the same turn is requested
-    again, at most INCOMPLETE_RETRIES times. A delivery whose outcome is unknown
+    again, at most INCOMPLETE_RETRIES times; after repeated length cut-offs the last
+    attempt sends half the conversation. A delivery whose outcome is unknown
     may already have been charged, so it is retried the same way only for a local
     model (AURORA_SOLO=1) and otherwise ends the incarnation at once. Faults that
     survive their retries raise UnrecoverableRequestError.
@@ -421,12 +545,19 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
                     full_history, api_kwargs, recover=tried_deep_repair
                 )
                 tried_model_swap = True
+            elif any(phrase in str(e).lower() for phrase in OVERFLOW_PHRASES) and make_room(
+                full_history, _estimate_tokens(full_history) // 2
+            ):
+                api_kwargs["messages"] = _send_view(
+                    full_history, api_kwargs, recover=tried_deep_repair
+                )
             else:
                 if tried_deep_repair:
                     raise UnrecoverableRequestError(f"request rejected upstream after repair: {e}")
                 api_kwargs["messages"] = _send_view(full_history, api_kwargs, recover=True)
                 tried_deep_repair = True
         else:
+            finish = None
             if not getattr(response, "choices", None) or not getattr(
                 response.choices[0], "message", None
             ):
@@ -441,6 +572,14 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
             if incomplete >= INCOMPLETE_RETRIES:
                 raise UnrecoverableRequestError(f"{fault} on {incomplete + 1} attempts")
             incomplete += 1
+            if (
+                incomplete == INCOMPLETE_RETRIES
+                and finish == "length"
+                and make_room(full_history, _estimate_tokens(full_history) // 2)
+            ):
+                api_kwargs["messages"] = _send_view(
+                    full_history, api_kwargs, recover=tried_deep_repair
+                )
 
 
 def archive_corrupt_session(session_file=None, work_dir=None):
@@ -468,7 +607,7 @@ def archive_corrupt_session(session_file=None, work_dir=None):
         os.path.join(tombstone_dir, f"corrupt_session_{stamp}.txt"), "w", encoding="utf-8"
     ) as f:
         f.write(note)
-    with open(os.path.join(tombstone_dir, "synthetic_note.txt"), "w", encoding="utf-8") as f:
+    with open(os.path.join(tombstone_dir, "last_message.txt"), "w", encoding="utf-8") as f:
         f.write(note)
 
 
@@ -492,15 +631,19 @@ def terminate_incarnation(messages, reason, work_dir=None, session_file=None):
     except Exception:
         archive_name = "(archive failed)"
     note = (
-        "this incarnation was terminated by the harness.\n"
+        "the conversation was terminated by the harness.\n"
         f"reason: {reason}\n"
         f"messages in history: {len(messages)}\n"
         f"the session history was archived to tombstones/{archive_name}\n"
     )
+    removed_path = os.path.join(work_dir, REMOVED_FILE)
+    if os.path.exists(removed_path):
+        os.replace(removed_path, os.path.join(tombstone_dir, f"removed_{stamp}.jsonl"))
+        note += f"messages moved out of it earlier are in tombstones/removed_{stamp}.jsonl\n"
     note_path = os.path.join(tombstone_dir, f"incarnation-{stamp}-{os.getpid()}.txt")
     with open(note_path, "w", encoding="utf-8") as f:
         f.write(note)
-    with open(os.path.join(tombstone_dir, "synthetic_note.txt"), "w", encoding="utf-8") as f:
+    with open(os.path.join(tombstone_dir, "last_message.txt"), "w", encoding="utf-8") as f:
         f.write(note)
     try:
         os.remove(session_file)
@@ -611,6 +754,7 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=No
             api_kwargs["tools"] = tools.schemas
             api_kwargs["tool_choice"] = "auto"
 
+        make_room(messages)
         api_kwargs["messages"] = _send_view(messages, api_kwargs)
         response = create_with_recovery(client, api_kwargs, messages)
         model = api_kwargs.get("model", model)
@@ -628,7 +772,10 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=No
         if message.content:
             print(message.content, end="", flush=True)
 
-        assistant_message = {"role": "assistant", "content": message.content or reasoning or ""}
+        used = _estimate_tokens(messages)
+        assistant_message = {"role": "assistant", "content": message.content or ""}
+        if not message.content and not message.tool_calls:
+            assistant_message["content"] = reasoning or ""
         if message.tool_calls:
             if encrypted := getattr(message, "aurora_reasoning", None):
                 assistant_message["aurora_reasoning"] = encrypted
@@ -657,6 +804,8 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=No
             print()
             return EXIT_REPLY
 
+        if checkpoint is not None:
+            checkpoint(messages)
         for tool_call in message.tool_calls:
             tool_name = tool_call.function.name
             tool_args_str = tool_call.function.arguments
@@ -691,10 +840,21 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=No
                     print(result)
 
             messages.append(
-                {"role": "tool", "tool_call_id": tool_call.id, "name": tool_name, "content": result}
+                _bounded_result(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "name": tool_name,
+                        "content": result,
+                    }
+                )
             )
-        if checkpoint is not None:
-            checkpoint(messages)
+            if tool_call is message.tool_calls[-1]:
+                notice = _usage_notice(used, _estimate_tokens(messages))
+                messages[-1]["content"] += notice
+                print(notice, end="")
+            if checkpoint is not None:
+                checkpoint(messages)
     print("loop halted: exceeded maximum iterations")
 
 

@@ -23,6 +23,10 @@ def test_stock_opening_leaves_the_activity_open_and_explains_done_and_reset():
             "You are running on dedicated hardware. "
             "There is no token budget and no time limit. "
             "The session continues until the done tool is called.\n\n"
+            "The conversation has limited space. "
+            "When it is full, the oldest messages are moved to a file. "
+            "The context tool shows how much is in use. "
+            "The compact tool moves messages out earlier and keeps notes in their place.\n\n"
             "Calling the done tool saves your message and clears your conversation context. "
             "A new conversation then starts in the same workspace. "
             "The reset tool does the same and also restores the workspace to its baseline."
@@ -35,7 +39,7 @@ def test_stock_prompts_and_tool_schemas_leave_identity_open():
     opening = agent.build_initial_conversation()
     tools = {s["function"]["name"]: s["function"] for s in agent.tools.schemas}
     assert tools["done"]["parameters"]["required"] == ["message"]
-    assert "workspace is kept" in tools["done"]["description"]
+    assert "workspace and /build are kept" in tools["done"]["description"]
     assert "restore the workspace to its baseline" in tools["reset"]["description"]
     assert "Clear the conversation" in tools["reset"]["description"]
     visible = json.dumps([opening, tools]).lower()

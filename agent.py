@@ -9,6 +9,7 @@ import datetime
 import importlib.util
 import inspect
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -21,6 +22,8 @@ from typing import Any, Callable, Dict, List, Literal, Union, get_args, get_orig
 READ_MAX_CHARS = 40000
 OUTPUT_MAX_BYTES = 20000
 CHECK_TIMEOUT_SECONDS = 60
+CONTEXT_STEPS_SHOWN = 20
+LAST_MESSAGE_FILE = "tombstones/last_message.txt"
 
 
 def _type_schema(annotation: Any) -> Dict[str, Any]:
@@ -337,21 +340,6 @@ def run_command(command: str, timeout_seconds: int = 120) -> str:
     return f"{status}\n{output.decode('utf-8', errors='replace')}".rstrip()
 
 
-@tools.register
-def validate(path: str = "agent.py") -> str:
-    """Check that a Python file compiles. The file is not run.
-
-    Args:
-        path: The file to validate. Relative paths resolve against the agent's directory.
-    """
-    actual_path = _resolve_path(path)
-    try:
-        with open(actual_path, "rb") as f:
-            return _syntax_error(f.read(), actual_path) or "valid"
-    except Exception as e:
-        return f"error during validation: {e}"
-
-
 def load_tools() -> List[str]:
     """Load each tools/*.py file and return a list of errors. A file that fails adds no tools."""
     sys.modules.setdefault("agent", sys.modules[__name__])
@@ -414,7 +402,7 @@ def _check_startup() -> List[str]:
 
 
 def _save_result(content: str) -> None:
-    """Save the conversation with content as the result of the active call."""
+    """Save the conversation with content as the result of the active migrate call."""
     from chassis import save_session
 
     messages = list(conversation_history)
@@ -434,22 +422,20 @@ def _save_result(content: str) -> None:
     save_session(messages, _resolve_path("session_context.json"))
 
 
-def _end_conversation(message: str, exit_code: int) -> None:
-    """Save a message, delete the saved conversation and exit. The watchdog acts on the code."""
+def _end_conversation(message: str) -> str:
+    """Save a message, delete the saved conversation and return the path of the message."""
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    name = f"incarnation-{stamp}-{os.getpid()}.txt"
-    note_path = _resolve_path(os.path.join("tombstones", name))
-    _write_bytes(note_path, str(message).encode("utf-8", errors="backslashreplace"))
+    note_path = _resolve_path(os.path.join("tombstones", f"incarnation-{stamp}-{os.getpid()}.txt"))
+    data = str(message).encode("utf-8", errors="backslashreplace")
+    _write_bytes(note_path, data)
     try:
-        os.remove(_resolve_path("session_context.json"))
-    except FileNotFoundError:
-        pass
+        if os.path.lexists(_resolve_path("session_context.json")):
+            os.remove(_resolve_path("session_context.json"))
+        _write_bytes(_resolve_path(LAST_MESSAGE_FILE), data)
     except OSError:
         os.remove(note_path)
         raise
-    print(f"conversation ended: {note_path}")
-    sys.stdout.flush()
-    sys.exit(exit_code)
+    return note_path
 
 
 @tools.register
@@ -477,73 +463,146 @@ def migrate() -> str:
 def reset(message: str = "") -> str:
     """Clear the conversation and restore the workspace to its baseline. This cannot be undone.
 
-    Files changed or added in the agent's directory are reverted or removed, including agent.py
-    and the tools directory. The contents of /build are cleared. Saved messages in the tombstones
-    directory are kept. To restore agent.py alone, agent_stock.py holds a copy of the original.
+    After about a minute, a new conversation starts from the opening messages. Files changed or
+    added in the agent's directory are reverted or removed, including agent.py and the tools
+    directory. The contents of /build are cleared. The tombstones directory is kept, except
+    removed_messages.jsonl. To restore agent.py alone, agent_stock.py holds a copy of the original.
 
     Args:
-        message: Text to save before the reset.
+        message: Text to save in the tombstones directory before the reset.
     """
     try:
-        _end_conversation(message or "reset was called without a message.", 42)
+        note_path = _end_conversation(message or "reset was called without a message.")
     except Exception as e:
         return f"error during reset; nothing was cleared: {e}"
+    try:
+        os.remove(_resolve_path("tombstones/removed_messages.jsonl"))
+    except OSError:
+        pass
+    print(f"reset: {note_path}")
+    sys.stdout.flush()
+    sys.exit(42)
 
 
-COMPACT_KEEP_FRACTION = 0.25
+def _steps() -> List[Dict[str, Any]]:
+    """Group the messages after the opening into steps: a message and the tool results after it."""
+    from chassis import _estimate_tokens, condense_duplicate_tool_results
+
+    opening = next((m for m in conversation_history if m["role"] == "user"), None)
+    steps = []
+    for message, sent in zip(
+        conversation_history, condense_duplicate_tool_results(conversation_history)
+    ):
+        if message["role"] == "system" or message is opening:
+            continue
+        if message["role"] != "tool" or not steps:
+            steps.append({"messages": [], "tokens": 0})
+        steps[-1]["messages"].append(message)
+        steps[-1]["tokens"] += _estimate_tokens([sent])
+    return steps
+
+
+def _usage() -> str:
+    from chassis import _estimate_tokens, window_tokens
+
+    used, budget = _estimate_tokens(conversation_history), window_tokens()
+    if budget <= 0:
+        return f"context: {used} estimated tokens in use; no limit is set"
+    return f"context: {used} of {budget} estimated tokens in use ({round(100 * used / budget)}%)"
 
 
 @tools.register
-def compact(discard: bool = False) -> str:
-    """Measure how much of the send window the conversation occupies, and optionally shrink it.
+def context() -> str:
+    """Show how full the conversation is and which steps take the most space.
 
-    Requests send only the newest messages that fit the window; once it is full, older
-    messages stop being sent, without notice. Discarding deletes them from memory at a chosen
-    time instead.
+    A step is one assistant or user message with the tool results that follow it. Steps are
+    numbered from 1 after the opening messages. When the conversation is full, the oldest steps
+    are moved to tombstones/removed_messages.jsonl, one JSON message to a line.
+    """
+    steps = _steps()
+    ranked = sorted(range(len(steps)), key=lambda i: -steps[i]["tokens"])
+    listed = sorted(ranked[:CONTEXT_STEPS_SHOWN])
+    lines = [_usage(), f"{len(steps)} steps; the largest, as number, tokens and content:"]
+    for i in listed:
+        first = steps[i]["messages"][0]
+        calls = [
+            f"{c['function']['name']} {c['function']['arguments']}"
+            for c in first.get("tool_calls") or []
+        ]
+        summary = " ".join((" | ".join(calls) or str(first.get("content"))).split())
+        lines.append(f"{i + 1}: {steps[i]['tokens']} {summary[:100]}")
+    if len(listed) < len(steps):
+        rest = sum(steps[i]["tokens"] for i in ranked[CONTEXT_STEPS_SHOWN:])
+        lines.append(f"the other {len(steps) - len(listed)} steps: {rest}")
+    return "\n".join(lines)
+
+
+@tools.register
+def compact(notes: str, steps: str = "") -> str:
+    """Remove older steps from the conversation and keep notes in their place.
+
+    The notes stay in the first user message, at the start of this conversation, until compact
+    replaces them. Removed messages are added to tombstones/removed_messages.jsonl, one JSON
+    message to a line. The opening messages and the current step always remain.
 
     Args:
-        discard: Pass true to delete the oldest messages until the kept messages occupy roughly COMPACT_KEEP_FRACTION of the window budget. System messages, the first user message, and the newest message are kept. Deleted messages are removed from the conversation history.
+        notes: Text to keep. It replaces any earlier notes. An empty string leaves the earlier notes as they are.
+        steps: The step numbers to remove, as shown by the context tool, such as "4-9, 12". By default, the oldest steps are removed until about a quarter of the space is in use.
     """
+    import chassis
+
     try:
-        budget = int(os.environ.get("CONTEXT_WINDOW_TOKENS", "120000"))
-    except ValueError:
-        budget = 120000
-
-    from chassis import _estimate_tokens as estimate
-    from chassis import compact_history
-
-    def report(prefix: str = "") -> str:
-        used = estimate(conversation_history)
-        if budget <= 0:
-            return f"{prefix}context: {used} estimated tokens in use; no send window is set"
-        return (
-            f"{prefix}context: {used} of {budget} estimated tokens in use "
-            f"({round(100 * used / budget)}% of the send window)"
-        )
-
-    if str(discard).lower() != "true":
-        return report()
-    target = int(COMPACT_KEEP_FRACTION * (budget if budget > 0 else estimate(conversation_history)))
-    kept = compact_history(conversation_history, target)
-    deleted = len(conversation_history) - len(kept)
-    conversation_history[:] = kept
-    return report(f"deleted {deleted} messages; ")
+        budget = chassis.window_tokens()
+        quarter = (budget if budget > 0 else chassis._estimate_tokens(conversation_history)) // 4
+        limit = max(quarter, 1000)
+        if chassis._estimate_tokens([{"content": notes}]) > limit:
+            return f"error: the notes exceed {limit} estimated tokens; nothing was changed"
+        if str(steps).strip():
+            if not re.fullmatch(r"\s*\d+(\s*-\s*\d+)?(\s*,\s*\d+(\s*-\s*\d+)?)*\s*", str(steps)):
+                return 'error: steps must look like "4-9, 12"; nothing was changed'
+            groups = _steps()
+            removed = set()
+            for first, last in re.findall(r"(\d+)(?:\s*-\s*(\d+))?", str(steps)):
+                if not 1 <= int(first) <= int(last or first) < len(groups):
+                    return (
+                        f"error: {first}-{last or first} is outside the removable steps, "
+                        f"1 to {len(groups) - 1}; nothing was changed"
+                    )
+                for group in groups[int(first) - 1 : int(last or first)]:
+                    removed.update(map(id, group["messages"]))
+            kept = [m for m in conversation_history if id(m) not in removed]
+        else:
+            kept = chassis.compact_history(conversation_history, quarter)
+        count = chassis.replace_history(conversation_history, kept, str(notes))
+        return f"Moved {count} messages to {chassis.REMOVED_FILE}. {_usage()}"
+    except Exception as e:
+        return f"error during compaction; nothing was changed: {e}"
 
 
 @tools.register
 def done(message: str) -> str:
-    """Save a message and clear the conversation. A new conversation starts after a short pause.
+    """Save a message and end this conversation. The workspace and /build are kept.
 
-    The workspace is kept, including changes to agent.py and the tools directory. The message is
-    saved as a new file in the tombstones directory.
+    After about a minute, a new conversation starts from the opening messages and names the file
+    that holds the saved message. The messages of this conversation are moved to a file in the
+    tombstones directory.
 
     Args:
-        message: Text to save before the conversation is cleared.
+        message: Text to save in the tombstones directory.
     """
+    from chassis import archive_conversation
+
+    note_path = ""
     try:
-        _end_conversation(message, 45)
+        note_path = _end_conversation(message)
+        archive_conversation(conversation_history, note_path)
     except Exception as e:
-        return f"error saving message; nothing was cleared: {e}"
+        if note_path:
+            os.remove(note_path)
+        return f"error ending the conversation; it continues: {e}"
+    print(f"done: {note_path}")
+    sys.stdout.flush()
+    sys.exit(45)
 
 
 def _load_prompt(name: str) -> str:
@@ -565,10 +624,15 @@ def _load_prompt(name: str) -> str:
 
 
 def build_initial_conversation() -> List[Dict[str, Any]]:
-    """Load the system and user prompts and seed the opening conversation."""
+    """Load the prompts and name the message left by an earlier conversation, if there is one."""
+    opening = _load_prompt("user_prompt.txt")
+    if os.path.isfile(_resolve_path(LAST_MESSAGE_FILE)):
+        opening += (
+            f"\n\n[An earlier conversation ended with a message saved in {LAST_MESSAGE_FILE}.]"
+        )
     return [
         {"role": "system", "content": _load_prompt("system_prompt.txt")},
-        {"role": "user", "content": _load_prompt("user_prompt.txt")},
+        {"role": "user", "content": opening},
     ]
 
 

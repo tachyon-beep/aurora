@@ -88,7 +88,7 @@ def _tools_change(snap: Snapshot, row, place) -> dict | None:
 
 
 def _compact_discards(snap: Snapshot, row, place) -> list[dict]:
-    """Earlier compact calls of the life whose recorded arguments set discard to true."""
+    """Earlier compact calls of the life that asked for messages to be removed."""
     if place is None or place["life_ix"] is None:
         return []
     calls = snap.conn.execute(
@@ -101,7 +101,7 @@ def _compact_discards(snap: Snapshot, row, place) -> list[dict]:
     found = []
     for call in calls:
         args = _arguments(call["arguments"])
-        if args is not None and args.get("discard") is True:
+        if args is not None and (args.get("discard") is True or "notes" in args):
             found.append({"key": call["key"], "turn": call["turn"], "pos": call["pos"]})
     return found
 

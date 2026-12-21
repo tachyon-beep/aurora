@@ -106,20 +106,6 @@ def test_edit_file_keeps_other_line_endings(home):
     assert (home / "dos").read_bytes() == b"a\r\nc\r\n"
 
 
-@pytest.mark.parametrize(
-    "source, expected",
-    [
-        ("x = 1\n", "valid"),
-        ("def (:\n", "SyntaxError at line 1"),
-        ("return 1\n", "'return' outside function"),
-        ("def f(a, a): pass\n", "duplicate argument"),
-    ],
-)
-def test_validate_reports_what_python_would(home, source, expected):
-    (home / "v.py").write_text(source)
-    assert expected in agent.validate("v.py")
-
-
 def test_run_command_returns_status_and_combined_output(home):
     out = agent.run_command("pwd; echo err >&2; exit 3")
     assert out == f"exit code 3\n{home}\nerr"
