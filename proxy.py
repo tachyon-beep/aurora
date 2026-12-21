@@ -1332,8 +1332,8 @@ def main():
             os.environ["STREAM_API_KEY"] = handle.read().strip()
         if not os.environ["STREAM_API_KEY"]:
             sys.exit("The configured stream API key file is empty.")
-    if LOCAL_MODEL and LOCAL_MODEL not in ("bolt", "qwen"):
-        sys.exit("Unknown local model. Choose bolt or qwen.")
+    if LOCAL_MODEL and LOCAL_MODEL not in recorder_local.MODELS:
+        sys.exit(f"Unknown local model. Choose from {', '.join(recorder_local.MODELS)}.")
     if (
         not LOCAL_MODEL
         and not os.environ.get("HOST_LLM_BASE_URL", "").strip()

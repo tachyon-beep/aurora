@@ -16,7 +16,7 @@ Project page: <https://tachyon-beep.github.io/aurora/> (built from `site/`).
 
 ## Status
 
-- Experimental. The Linux recorder supports [local Bolt or Qwen](#one-local-bolt-or-qwen-agent),
+- Experimental. The Linux recorder supports [local Bolt, Qwen or Muse](#one-local-bolt-qwen-or-muse-agent),
   OpenRouter, OpenAI-compatible endpoints, OpenAI Responses and native Anthropic Messages.
 - The default bounded storage mode needs root access to mount loop images. It reserves
   75.4375 GiB for one agent or 207.8125 GiB for four. External storage and Docker named
@@ -66,7 +66,8 @@ The send window defaults to 120,000 estimated tokens. When full, its starting po
 advances in steps of a quarter of the budget to keep the beginning of successive
 requests stable. Set `CONTEXT_WINDOW_EVICTION_TOKENS` to override the step. For
 example, 15,000 restores the previous step at the default window size. Messages that leave
-the conversation are appended to `tombstones/removed_messages.jsonl`, which `reset` deletes.
+the conversation are appended to `tombstones/removed_messages.jsonl`. When a conversation ends,
+its message, `agent.py`, `chassis.py` and full log are saved in a new `tombstones/session-*` folder.
 The agent's `context` tool shows usage and the largest steps. Its `compact` tool moves
 steps out early and keeps the agent's notes in the pinned first user message.
 
@@ -204,7 +205,7 @@ The bounded data images survive container replacement and Compose teardown.
 The private HTTP socket uses a small Compose volume. Recreating it has no effect on saved
 evidence or the separately mounted login and TLS files.
 
-### One local Bolt or Qwen agent
+### One local Bolt, Qwen or Muse agent
 
 Use a stopped [external storage installation](#one-instance-with-four-agents-and-external-storage)
 with its dashboard login and reviewer files already prepared. This profile uses
@@ -221,14 +222,22 @@ and prepares a new directory on the experiment disk. Keep both files private.
 docker compose build
 ```
 
-Choose `bolt` or `qwen`, optionally followed by `balanced` (default), `speed` or `long`.
+Choose `bolt`, `qwen`, `qwen4` or `muse`, optionally followed by `balanced` (default), `speed`
+or `long`.
 Aurora budgets 75% of the model context for estimated message tokens, leaving space for
 the tool definitions, estimation error and generation.
 
 | Model | Balanced | Speed | Long |
 | --- | ---: | ---: | ---: |
 | Bolt | 98,304 | 65,536 | 262,144 |
-| Qwen | 131,072 | 65,536 | 196,608 |
+| Qwen3.8 (`qwen`) | 131,072 | 65,536 | 196,608 |
+| Qwen4 | 262,144 | 131,072 | 393,216 |
+| Muse | 262,144 | not offered | 524,288 |
+
+Muse has no `speed` profile because its draft model
+[can corrupt tool calls](https://github.com/ggml-org/llama.cpp/issues/35393). Its chat template
+also shows `<|` and `<image>` to the model with an added space, so text containing them that the
+model copies into `edit_file` may not match.
 
 **Start the selected model** in a foreground terminal. For an already configured and
 built episode, start here.
@@ -259,14 +268,14 @@ There is one workspace and one core model socket. Auxiliary model streams, Saltm
 the shared press and the fleet switcher are disabled. The dashboard opens on the agent
 and latest review. The garden, pump, cameras, outputs and history remain available.
 `done` saves a message and starts a new conversation in the same workspace. `reset` also restores
-the workspace. Each new conversation starts at `Begin.`, followed by the location of the last
-saved message if there is one.
+the workspace. Each new conversation starts at `Begin.`, followed by the name of the
+folder that the previous conversation left, if there is one.
 A plain reply still leads to `Continue.` after the usual pause.
 
 **Stop or switch** with `docker compose down`, then press Ctrl+C in the model terminal.
 [Capture first](#saving-a-run) to save the RAM workspace. Run
 `.venv/bin/python scripts/local_episode.py configure qwen speed` for a fresh Qwen run,
-then repeat the two start commands. The solo images work for both models. To restore
+then repeat the two start commands. The solo images work for every model. To restore
 the original project settings and its previous run directory, use
 `.venv/bin/python scripts/local_episode.py restore` and rebuild with `docker compose build`.
 Switching leaves prior run directories intact and starts no services.
@@ -498,7 +507,7 @@ frames have smaller limits. See `.env.example` for operator settings.
 
 ## Unified experiment console
 
-Outside the [solo profile](#one-local-bolt-or-qwen-agent), the Compose observer
+Outside the [solo profile](#one-local-bolt-qwen-or-muse-agent), the Compose observer
 opens on [Fleet overview](https://192.168.1.240:8089/#fleet).
 Highlights select from the latest 40 indexed core exchanges per agent and recent shared
 publications. The first visit covers 15 minutes. Later visits use the last fleet observation

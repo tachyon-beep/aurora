@@ -12,7 +12,7 @@ services:
     dns: !reset []
     environment: !override
       TRANSCRIPT_DIR: /transcripts
-      AURORA_LOCAL_MODEL: ${LLM_MODEL:?Choose bolt or qwen}
+      AURORA_LOCAL_MODEL: ${LLM_MODEL:?Choose a local model}
       AURORA_LOCAL_WINDOW: ${CONTEXT_WINDOW_TOKENS:?Choose a context profile}
     volumes: !override
       - <<: *bind
@@ -44,7 +44,7 @@ services:
         condition: service_healthy
     environment: !override
       AURORA_SOLO: "1"
-      LLM_MODEL: ${LLM_MODEL:?Choose bolt or qwen}
+      LLM_MODEL: ${LLM_MODEL:?Choose a local model}
       LLM_BASE_URL: http://localhost/api/v1
       CONTEXT_WINDOW_TOKENS: ${CONTEXT_WINDOW_TOKENS:?Choose a context profile}
       PUMP_MAX_ENTRIES: ${PUMP_MAX_ENTRIES:-32}
@@ -80,5 +80,5 @@ services:
   observer:
     environment:
       AURORA_SOLO: "1"
-      HOST1_LLM_MODEL: ${LLM_MODEL:?Choose bolt or qwen}
+      HOST1_LLM_MODEL: ${LLM_MODEL:?Choose a local model}
       HOST1_REASONING_EFFORT: ""

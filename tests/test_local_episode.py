@@ -44,6 +44,11 @@ def original(tmp_path):
         ("qwen", "balanced", 131072),
         ("qwen", "speed", 65536),
         ("qwen", "long", 196608),
+        ("qwen4", "balanced", 262144),
+        ("qwen4", "speed", 131072),
+        ("qwen4", "long", 393216),
+        ("muse", "balanced", 262144),
+        ("muse", "long", 524288),
     ],
 )
 def test_local_model_profile(original, model, profile, capacity):
@@ -330,10 +335,13 @@ def test_the_recorder_waits_for_a_context_that_fits_the_window(
     assert recorder_local.ready(proxy._LOCAL_OPENER, "bolt", window) is expected
 
 
-def test_configure_names_the_profiles_of_the_chosen_model(tmp_path, monkeypatch):
-    monkeypatch.setitem(local_episode.CONTEXTS, "other", {"wide": 262144})
-    with pytest.raises(SystemExit, match="other has no balanced profile. Choose from wide."):
-        local_episode.configure(tmp_path / ".env", "other", "balanced")
+def test_configure_names_the_profiles_of_the_chosen_model(tmp_path):
+    with pytest.raises(SystemExit, match="muse has no speed profile. Choose from balanced, long."):
+        local_episode.configure(tmp_path / ".env", "muse", "speed")
+
+
+def test_the_recorder_accepts_exactly_the_models_that_can_be_configured():
+    assert set(recorder_local.MODELS) == set(local_episode.CONTEXTS)
 
 
 def test_local_recorder_waits_for_matching_alias_and_ignores_console(tmp_path, local_stub):

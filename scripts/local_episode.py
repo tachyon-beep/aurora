@@ -24,6 +24,9 @@ ROOT = Path(__file__).resolve().parents[1]
 CONTEXTS = {
     "bolt": {"balanced": 98304, "speed": 65536, "long": 262144},
     "qwen": {"balanced": 131072, "speed": 65536, "long": 196608},
+    "qwen4": {"balanced": 262144, "speed": 131072, "long": 393216},
+    # No speed profile: its draft model can corrupt tool calls (llama.cpp #35393).
+    "muse": {"balanced": 262144, "long": 524288},
 }
 KEEP = (
     "AURORA_ASSETS_DIR",
