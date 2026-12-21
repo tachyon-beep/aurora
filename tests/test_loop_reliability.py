@@ -14,6 +14,7 @@ import pytest
 
 import agent
 import chassis
+import recorder_local
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = ("agent.py", "agent_stock.py", "chassis.py", "watchdog.py", "system_prompt.txt")
@@ -177,6 +178,12 @@ def test_local_replies_are_limited_and_others_are_not(monkeypatch):
     assert _run(["ok"], {})[1][0]["max_tokens"] == 32000
     monkeypatch.delenv("AURORA_SOLO")
     assert "max_tokens" not in _run(["ok"], {})[1][0]
+
+
+def test_a_local_reply_can_reach_its_limit_before_the_timeouts():
+    slowest_tokens_per_second = 10
+    assert recorder_local.TIMEOUT * slowest_tokens_per_second >= chassis.LOCAL_REPLY_TOKENS
+    assert chassis.LOCAL_TIMEOUT_SECONDS > recorder_local.TIMEOUT
 
 
 def test_repeated_cut_offs_shrink_a_local_conversation_until_it_works(monkeypatch):

@@ -10,7 +10,7 @@ import urllib.request
 
 BASE = "http://localhost/v1"
 SOCKET_PATH = os.environ.get("AURORA_LOCAL_SOCKET", "/run/llama/llama.sock")
-TIMEOUT = 1800
+TIMEOUT = 3600
 
 
 class _Connection(http.client.HTTPConnection):

@@ -421,7 +421,9 @@ At startup the agent registers exactly ten tools, in this order: `read_file`, `w
   digits take about one token each on Qwen. The scale never goes below four characters to a token.
 - Every string that enters the conversation passes `_clean`, because one lone surrogate would make
   every later request fail. A tool that calls `sys.exit` returns an error; only 42 and 45 pass.
-- A local solo reply is limited to `LOCAL_REPLY_TOKENS` (32,000).
+- A local solo reply is limited to `LOCAL_REPLY_TOKENS` (32,000). Keep the recorder's local timeout
+  (60 minutes) long enough to generate that many, or the timeout ends the reply and the same request
+  is repeated. Qwen was measured at about 12 tokens a second on 2026-12-22.
 
 **Crash recovery keeps the agent's files** (operator ruling, 2026-12-22). A crash after a completed
 tool call only restarts the process. Otherwise failures within 10 minutes escalate: tier 1 restores

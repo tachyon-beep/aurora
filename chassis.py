@@ -33,6 +33,7 @@ NOTICE_PERCENTS = (90, 75, 50)
 UNAVAILABLE_RESULT = "result unavailable; the process may have stopped during this call"
 
 LOCAL_REPLY_TOKENS = 32_000
+LOCAL_TIMEOUT_SECONDS = 3630.0
 SAVE_RETRY_SECONDS = 60
 MAX_TOKEN_SCALE = 8.0
 _token_scale = 1.0
@@ -765,7 +766,7 @@ def build_client():
         base_url="http://localhost/api/v1",
         max_retries=0,
         http_client=httpx.Client(transport=httpx.HTTPTransport(uds=path)),
-        **({"timeout": 1830.0} if os.getenv("AURORA_SOLO") == "1" else {}),
+        **({"timeout": LOCAL_TIMEOUT_SECONDS} if os.getenv("AURORA_SOLO") == "1" else {}),
     )
     return client, model
 
