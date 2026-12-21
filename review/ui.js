@@ -461,15 +461,25 @@ async function inspect(view, s, signal) {
     [stamp(entry.epoch), entry.stream, entry.model, entry.outcome].filter(Boolean).join(" · "),
   );
   const tools = add(p, "div", "", "tools");
+  const hasReply = !!preview.reply;
   for (const [name, id] of [
     ["Request", "request"],
-    ["Response text", "output"],
+    ...(hasReply ? [["Response text", "output"]] : []),
     ["Recorded JSON", "raw"],
   ])
     localLink(tools, s, name, { ...without, key, field: id });
   link(tools, "Download record", endpoint(s.agent, "raw", { key }), "btn").download =
     "exchange.json";
-  if (field) {
+  if (field === "output" && !hasReply) {
+    const b = panel(view, "Field · output");
+    add(
+      b,
+      "p",
+      entry.actions?.length
+        ? "The model called tools in this exchange and wrote no response text."
+        : "No response text was recorded for this exchange.",
+    );
+  } else if (field) {
     const f = await req("field", { field, page });
     const b = panel(view, "Field · " + field);
     if (field === "output") add(b, "p", f.text || "(empty)", "reply-text");

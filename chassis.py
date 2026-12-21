@@ -20,6 +20,7 @@ SOCKET_WAIT_SECONDS = 30
 SESSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "session_context.json")
 
 WORK_DIR = os.path.dirname(os.path.abspath(__file__))
+EXIT_RESET = 42
 EXIT_TERMINATED = 43
 EXIT_ENVIRONMENT = 44
 EXIT_REPLY = 45
@@ -30,6 +31,11 @@ REMOVED_LINE = f"\n\n[Some earlier messages were moved from this conversation to
 NOTES_LINE = "\n\n[Notes saved with the compact tool:]\n"
 NOTICE_PERCENTS = (90, 75, 50)
 UNAVAILABLE_RESULT = "result unavailable; the process may have stopped during this call"
+
+LOCAL_REPLY_TOKENS = 32_000
+SAVE_RETRY_SECONDS = 60
+MAX_TOKEN_SCALE = 8.0
+_token_scale = 1.0
 
 
 def reasoning_effort():
@@ -56,7 +62,33 @@ def _eviction_tokens(budget_tokens):
 
 def _estimate_tokens(messages):
     """Estimate the conversation as rendered before any window eviction."""
-    return sum(_message_length(m) for m in condense_duplicate_tool_results(messages)) // 4
+    characters = sum(_message_length(m) for m in condense_duplicate_tool_results(messages))
+    return int(characters // 4 * _token_scale)
+
+
+def _characters(tokens):
+    """The number of characters that a token budget covers at the measured scale."""
+    return int(4 * tokens / _token_scale)
+
+
+def _calibrate(request, response):
+    """Measure how far four characters to a token understates the last request.
+
+    Digits and some scripts take about one token a character. The provider reports the
+    true size of each request, so later estimates follow it. Without that report the
+    scale stays as it is.
+    """
+    global _token_scale
+    count = getattr(getattr(response, "usage", None), "prompt_tokens", None)
+    characters = sum(map(_message_length, request["messages"]))
+    characters += len(json.dumps(request.get("tools") or [], ensure_ascii=False))
+    if type(count) is int and count > 0:
+        _token_scale = min(max(4 * count / characters, 1.0), MAX_TOKEN_SCALE)
+
+
+def _clean(text):
+    """Text that can always be encoded: characters that UTF-8 cannot carry become "?"."""
+    return str(text).encode("utf-8", "replace").decode("utf-8")
 
 
 def _message_length(message):
@@ -84,9 +116,9 @@ def clip_to_window(
 
     make_room keeps the saved conversation within the budget; this bounds the view that a
     request sends, including when make_room could not write the removed messages. System
-    messages and the first user message are always retained, in that order, ahead of the recent window; the first user message is not repeated when
-    it already falls inside the window. The window never begins on a tool result whose
-    originating tool call was dropped. A budget of zero or less disables windowing and
+    messages and the first user message are always retained, in that order, ahead of the
+    recent window; the first user message is not repeated when it already falls inside the
+    window. The window never begins on a tool result whose originating tool call was dropped. A budget of zero or less disables windowing and
     sends the whole history.
 
     Eviction advances in chunks: once any messages must be dropped, the dropped prefix is
@@ -104,8 +136,8 @@ def clip_to_window(
         eviction_chunk_tokens = _eviction_tokens(budget_tokens)
     return _clip(
         messages,
-        4 * budget_tokens + 3,
-        4 * eviction_chunk_tokens,
+        _characters(budget_tokens) + 3,
+        _characters(eviction_chunk_tokens),
         _message_length,
         discount_repeats,
     )
@@ -115,7 +147,7 @@ def compact_history(messages, target_tokens):
     """Keep original messages for voluntary discard, including any active tool batch."""
     return _clip(
         messages,
-        4 * target_tokens + 3,
+        _characters(target_tokens) + 3,
         0,
         _message_length,
         discount_repeats=True,
@@ -159,7 +191,7 @@ def replace_history(messages, kept, notes=""):
                 opening, _, earlier = opening.partition(NOTES_LINE)
             else:
                 earlier = tail.partition(NOTES_LINE)[2]
-            notes = notes or earlier
+            notes = _clean(notes) or earlier
             content = opening + (REMOVED_LINE if removed or moved else "")
             messages[i] = {**m, "content": content + (NOTES_LINE + notes if notes else "")}
             break
@@ -194,7 +226,7 @@ def make_room(messages, budget_tokens=None):
 
 def _bounded_result(message):
     """Limit one tool result to a quarter of the budget, saving the complete text."""
-    limit = window_tokens()
+    limit = _characters(window_tokens()) // 4
     content = message["content"]
     if limit <= 0 or len(content) <= limit:
         return message
@@ -214,7 +246,8 @@ def _usage_notice(before, after):
         return ""
     return (
         f"\n\n[context: {after} of {limit} estimated tokens in use ({100 * after // limit}%). "
-        f"Past 100%, the oldest messages are moved to {REMOVED_FILE}.]"
+        f"Past 100%, the oldest messages are moved to {REMOVED_FILE}. "
+        "The compact tool moves messages out earlier and keeps notes in their place.]"
     )
 
 
@@ -296,7 +329,7 @@ def _result_view(message, first, ordinal):
         or not name.replace("-", "_").isidentifier()
         or len(name) > 64
         or not isinstance(content, str)
-        or len(content) < 200
+        or len(content) < 2000
         or content.endswith("[tool output truncated]")
     ):
         return message
@@ -494,10 +527,12 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
     An incomplete turn (a reply cut off by length or a content filter, or a reply
     with no assistant choice) is discarded unread and the same turn is requested
     again, at most INCOMPLETE_RETRIES times; after repeated length cut-offs the last
-    attempt sends half the conversation. A delivery whose outcome is unknown
-    may already have been charged, so it is retried the same way only for a local
-    model (AURORA_SOLO=1) and otherwise ends the incarnation at once. Faults that
-    survive their retries raise UnrecoverableRequestError.
+    attempt sends half the conversation, and a local model (AURORA_SOLO=1) is then
+    asked again with half as much each time until nothing more can be moved. A
+    delivery whose outcome is unknown may already have been charged, so it is
+    retried only for a local model, which then raises EnvironmentFailure, and
+    otherwise ends the incarnation at once. Other faults that survive their
+    retries raise UnrecoverableRequestError.
     """
     transient = 0
     incomplete = 0
@@ -525,9 +560,10 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
                 if os.getenv("AURORA_SOLO") != "1":
                     raise UnrecoverableRequestError("completion delivery was uncertain") from e
                 if incomplete >= INCOMPLETE_RETRIES:
-                    raise UnrecoverableRequestError(
+                    raise EnvironmentFailure(
                         f"completion delivery was uncertain on {incomplete + 1} attempts"
                     ) from e
+                print("the model did not finish a reply; asking again", flush=True)
                 sleep(BACKOFF_SECONDS[min(incomplete, len(BACKOFF_SECONDS) - 1)])
                 incomplete += 1
                 continue
@@ -569,17 +605,20 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
                 fault = f"upstream completion ended with {finish}"
             else:
                 return response
-            if incomplete >= INCOMPLETE_RETRIES:
-                raise UnrecoverableRequestError(f"{fault} on {incomplete + 1} attempts")
             incomplete += 1
-            if (
-                incomplete == INCOMPLETE_RETRIES
+            halved = (
+                incomplete >= INCOMPLETE_RETRIES
                 and finish == "length"
+                and (incomplete == INCOMPLETE_RETRIES or os.getenv("AURORA_SOLO") == "1")
                 and make_room(full_history, _estimate_tokens(full_history) // 2)
-            ):
+            )
+            if halved:
                 api_kwargs["messages"] = _send_view(
                     full_history, api_kwargs, recover=tried_deep_repair
                 )
+            elif incomplete > INCOMPLETE_RETRIES:
+                raise UnrecoverableRequestError(f"{fault} on {incomplete} attempts")
+            print(f"{fault}; asking again", flush=True)
 
 
 def archive_corrupt_session(session_file=None, work_dir=None):
@@ -600,7 +639,7 @@ def archive_corrupt_session(session_file=None, work_dir=None):
         return
     note = (
         "the saved session could not be read and was moved to "
-        f"tombstones/corrupt_session_{stamp}.json. this incarnation starts "
+        f"tombstones/corrupt_session_{stamp}.json. the next conversation starts "
         "without it.\n"
     )
     with open(
@@ -624,27 +663,26 @@ def terminate_incarnation(messages, reason, work_dir=None, session_file=None):
     tombstone_dir = os.path.join(work_dir, "tombstones")
     os.makedirs(tombstone_dir, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    archive_name = f"session_{stamp}.json"
+    note_path = os.path.join(tombstone_dir, f"incarnation-{stamp}-{os.getpid()}.txt")
     try:
-        with open(os.path.join(tombstone_dir, archive_name), "w", encoding="utf-8") as f:
-            json.dump(messages, f)
+        archive_name = os.path.basename(archive_conversation(messages, note_path))
     except Exception:
         archive_name = "(archive failed)"
     note = (
         "the conversation was terminated by the harness.\n"
-        f"reason: {reason}\n"
+        f"reason: {_clean(reason)}\n"
         f"messages in history: {len(messages)}\n"
-        f"the session history was archived to tombstones/{archive_name}\n"
+        f"the messages are in tombstones/{archive_name}, one JSON message to a line\n"
     )
-    removed_path = os.path.join(work_dir, REMOVED_FILE)
-    if os.path.exists(removed_path):
-        os.replace(removed_path, os.path.join(tombstone_dir, f"removed_{stamp}.jsonl"))
-        note += f"messages moved out of it earlier are in tombstones/removed_{stamp}.jsonl\n"
-    note_path = os.path.join(tombstone_dir, f"incarnation-{stamp}-{os.getpid()}.txt")
-    with open(note_path, "w", encoding="utf-8") as f:
-        f.write(note)
-    with open(os.path.join(tombstone_dir, "last_message.txt"), "w", encoding="utf-8") as f:
-        f.write(note)
+    opening = next((m.get("content") for m in messages if m.get("role") == "user"), None)
+    if isinstance(opening, str) and NOTES_LINE in opening:
+        note += f"notes saved with the compact tool:\n{opening.partition(NOTES_LINE)[2]}\n"
+    try:
+        for path in (note_path, os.path.join(tombstone_dir, "last_message.txt")):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(note)
+    except OSError as e:
+        print(f"warning: the note could not be saved: {e}")
     try:
         os.remove(session_file)
     except OSError:
@@ -732,10 +770,64 @@ def build_client():
     return client, model
 
 
-def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=None):
+def _parse_arguments(text):
+    """Return the arguments of a tool call as (arguments, error); one of them is None."""
+    text = (text or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        arguments = json.loads(text or "{}")
+        if not isinstance(arguments, dict):
+            raise ValueError("the arguments are not a JSON object")
+        return arguments, None
+    except (ValueError, RecursionError) as e:
+        shown = text if len(text) <= 500 else f"{text[:500]} [{len(text)} characters in all]"
+        return None, f"Error parsing JSON arguments: {e}. The tool did not run. Received: {shown}"
+
+
+def _sendable_arguments(text, arguments):
+    """The recorded argument text when it is a JSON object, otherwise the object it held."""
+    try:
+        if isinstance(json.loads(text), dict):
+            return _clean(text)
+    except (TypeError, ValueError, RecursionError):
+        pass
+    return json.dumps(arguments or {})
+
+
+def _call_tool(tools, name, arguments):
+    """Run one tool and return its result as text. Only done and reset end the process."""
+    if name not in tools.tools:
+        return f"Error: Tool `{name}` is not registered."
+    try:
+        return _clean(tools.tools[name](**arguments))
+    except SystemExit as e:
+        if e.code in (EXIT_RESET, EXIT_REPLY):
+            raise
+        return f"Error executing tool: it called sys.exit({_clean(repr(e.code))})"
+    except Exception as e:
+        return _clean(f"Error executing tool: {type(e).__name__}: {e}")
+
+
+def run_agent_loop(client, model, messages, tools, max_turns=None, checkpoint=None):
     """Executes the agent loop: calls model, processes tool requests, repeats until done."""
+
+    def save():
+        """Save the conversation. On failure, say so in the newest result and continue."""
+        try:
+            if checkpoint is not None:
+                checkpoint(messages)
+        except OSError as e:
+            print(f"warning: the conversation could not be saved: {e}")
+            note = f"\n\n[The conversation could not be saved: {_clean(e)}]"
+            if messages[-1]["role"] == "tool" and not messages[-1]["content"].endswith(note):
+                messages[-1]["content"] += note
+
     turn = 0
-    while turn < max_turns:
+    while max_turns is None or turn < max_turns:
         turn += 1
 
         api_kwargs = {
@@ -754,10 +846,15 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=No
             api_kwargs["tools"] = tools.schemas
             api_kwargs["tool_choice"] = "auto"
 
+        if os.getenv("AURORA_SOLO") == "1" and LOCAL_REPLY_TOKENS > 0:
+            api_kwargs["max_tokens"] = LOCAL_REPLY_TOKENS
+
         make_room(messages)
+        used = _estimate_tokens(messages)
         api_kwargs["messages"] = _send_view(messages, api_kwargs)
         response = create_with_recovery(client, api_kwargs, messages)
         model = api_kwargs.get("model", model)
+        _calibrate(api_kwargs, response)
 
         choice = response.choices[0]
         message = choice.message
@@ -767,15 +864,15 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=No
             reasoning = message.model_extra.get("reasoning_content")
 
         if reasoning:
-            print(f"thinking:\n{reasoning}\n")
+            print(_clean(f"thinking:\n{reasoning}\n"))
 
         if message.content:
-            print(message.content, end="", flush=True)
+            print(_clean(message.content), end="", flush=True)
 
-        used = _estimate_tokens(messages)
-        assistant_message = {"role": "assistant", "content": message.content or ""}
+        assistant_message = {"role": "assistant", "content": _clean(message.content or "")}
         if not message.content and not message.tool_calls:
-            assistant_message["content"] = reasoning or ""
+            assistant_message["content"] = _clean(reasoning or "")
+        parsed = [_parse_arguments(tc.function.arguments) for tc in message.tool_calls or []]
         if message.tool_calls:
             if encrypted := getattr(message, "aurora_reasoning", None):
                 assistant_message["aurora_reasoning"] = encrypted
@@ -786,17 +883,17 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=No
                 if type(count) is int and type(completion) is int and 0 <= count <= completion:
                     assistant_message["aurora_reasoning_tokens"] = count
             if reasoning:
-                assistant_message["reasoning_content"] = reasoning
+                assistant_message["reasoning_content"] = _clean(reasoning)
             assistant_message["tool_calls"] = [
                 {
                     "id": tc.id,
                     "type": "function",
                     "function": {
                         "name": tc.function.name,
-                        "arguments": tc.function.arguments,
+                        "arguments": _sendable_arguments(tc.function.arguments, arguments),
                     },
                 }
-                for tc in message.tool_calls
+                for tc, (arguments, _) in zip(message.tool_calls, parsed)
             ]
         messages.append(assistant_message)
 
@@ -804,47 +901,18 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=No
             print()
             return EXIT_REPLY
 
-        if checkpoint is not None:
-            checkpoint(messages)
-        for tool_call in message.tool_calls:
-            tool_name = tool_call.function.name
-            tool_args_str = tool_call.function.arguments
-
-            print(f"calling tool {tool_name} with args: {tool_args_str}")
-
-            tool_args_str = tool_args_str.strip()
-            if tool_args_str.startswith("```"):
-                lines = tool_args_str.splitlines()
-                if lines[0].startswith("```json") or lines[0].startswith("```"):
-                    lines = lines[1:]
-                if lines and lines[-1].strip() == "```":
-                    lines = lines[:-1]
-                tool_args_str = "\n".join(lines).strip()
-
-            try:
-                tool_args = json.loads(tool_args_str)
-            except Exception as e:
-                result = f"Error parsing JSON arguments: {e}"
-                print(result)
-            else:
-                if tool_name in tools.tools:
-                    try:
-                        func = tools.tools[tool_name]
-                        result = str(func(**tool_args))
-                        print(f"tool result: {result}")
-                    except Exception as e:
-                        result = f"Error executing tool: {e}"
-                        print(result)
-                else:
-                    result = f"Error: Tool `{tool_name}` is not registered."
-                    print(result)
-
+        save()
+        for tool_call, (arguments, error) in zip(message.tool_calls, parsed):
+            name = tool_call.function.name
+            print(_clean(f"calling tool {name} with args: {tool_call.function.arguments}"))
+            result = error or _call_tool(tools, name, arguments)
+            print(f"tool result: {result}")
             messages.append(
                 _bounded_result(
                     {
                         "role": "tool",
                         "tool_call_id": tool_call.id,
-                        "name": tool_name,
+                        "name": name,
                         "content": result,
                     }
                 )
@@ -853,8 +921,7 @@ def run_agent_loop(client, model, messages, tools, max_turns=1000, checkpoint=No
                 notice = _usage_notice(used, _estimate_tokens(messages))
                 messages[-1]["content"] += notice
                 print(notice, end="")
-            if checkpoint is not None:
-                checkpoint(messages)
+            save()
     print("loop halted: exceeded maximum iterations")
 
 
@@ -871,6 +938,15 @@ def save_session(messages, path=None):
     finally:
         if os.path.exists(temp_path):
             os.unlink(temp_path)
+
+
+def _add_restart_note(messages):
+    """Add the watchdog's account of a restart to the newest message, after any lost results."""
+    note = os.environ.pop("AURORA_RESTART_NOTE", "")
+    if not note or not messages:
+        return
+    messages[:] = repair_send_view(messages)
+    messages[-1] = {**messages[-1], "content": f"{messages[-1].get('content') or ''}\n\n[{note}]"}
 
 
 def main(agent_module):
@@ -890,12 +966,14 @@ def main(agent_module):
                 isinstance(m, dict) and isinstance(m.get("role"), str) for m in history
             ):
                 raise ValueError("invalid saved conversation")
+            repair_send_view(history)
+            _estimate_tokens(history)
             if history and history[-1]["role"] == "assistant" and not history[-1].get("tool_calls"):
                 history.append({"role": "user", "content": RESUME_MESSAGE})
-            agent_module.conversation_history = history
+            agent_module.conversation_history[:] = history
             resumed = True
             print("resumed session")
-        except (OSError, ValueError, RecursionError) as e:
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as e:
             print(f"warning: failed to load session context: {e}")
             archive_corrupt_session()
 
@@ -910,26 +988,30 @@ def main(agent_module):
             func = schema["function"]
             print(f"  {func['name']}: {func['description']}")
         print("-" * 60)
-        agent_module.conversation_history = agent_module.build_initial_conversation()
+        agent_module.conversation_history[:] = agent_module.build_initial_conversation()
         print("agent starting autonomous loop")
     else:
         print("agent resuming autonomous loop")
 
-    try:
-        result = run_agent_loop(
-            client,
-            model,
-            agent_module.conversation_history,
-            agent_module.tools,
-            checkpoint=save_session,
-        )
-    except UnrecoverableRequestError as e:
-        terminate_incarnation(agent_module.conversation_history, str(e))
-    except EnvironmentFailure as e:
-        print(f"environment failure: {e}")
-        save_session(agent_module.conversation_history)
-        sys.exit(EXIT_ENVIRONMENT)
-
-    save_session(agent_module.conversation_history)
-    print("autonomous loop finished cleanly; exiting")
-    sys.exit(result or 0)
+    history = agent_module.conversation_history
+    _add_restart_note(history)
+    while True:
+        try:
+            code = run_agent_loop(
+                client, model, history, agent_module.tools, checkpoint=save_session
+            )
+        except UnrecoverableRequestError as e:
+            terminate_incarnation(history, str(e))
+        except EnvironmentFailure as e:
+            print(f"environment failure: {e}")
+            code = EXIT_ENVIRONMENT
+        try:
+            save_session(history)
+            break
+        except OSError as e:
+            print(f"the conversation could not be saved; it continues in memory: {e}", flush=True)
+            time.sleep(SAVE_RETRY_SECONDS)
+            if history[-1]["role"] == "assistant":
+                history.append({"role": "user", "content": RESUME_MESSAGE})
+    print("agent loop finished; exiting")
+    sys.exit(code or 0)

@@ -8,7 +8,7 @@ def _tool(name, content, call_id="c"):
 
 
 def test_new_duplicate_preserves_the_sent_prefix():
-    long_content = "x" * 300
+    long_content = "x" * 3000
     msgs = [
         _tool("read_file", long_content, "a"),
         {"role": "assistant", "content": "between"},
@@ -23,7 +23,7 @@ def test_new_duplicate_preserves_the_sent_prefix():
 
 
 def test_short_duplicates_are_left_unchanged():
-    short_content = "x" * 199
+    short_content = "x" * 1999
     msgs = [
         _tool("read_file", short_content, "a"),
         _tool("read_file", short_content, "b"),
@@ -34,7 +34,7 @@ def test_short_duplicates_are_left_unchanged():
 
 
 def test_non_tool_messages_pass_through_untouched():
-    long_content = "y" * 300
+    long_content = "y" * 3000
     msgs = [
         {"role": "user", "content": long_content},
         {"role": "user", "content": long_content},
@@ -45,7 +45,7 @@ def test_non_tool_messages_pass_through_untouched():
 
 
 def test_input_list_and_dicts_are_not_mutated():
-    long_content = "z" * 300
+    long_content = "z" * 3000
     msgs = [
         _tool("read_file", long_content, "a"),
         _tool("read_file", long_content, "b"),
@@ -58,7 +58,7 @@ def test_input_list_and_dicts_are_not_mutated():
 
 
 def test_same_content_under_different_tool_names_is_not_a_duplicate():
-    long_content = "w" * 300
+    long_content = "w" * 3000
     msgs = [
         _tool("read_file", long_content, "a"),
         _tool("list_dir", long_content, "b"),
@@ -71,11 +71,11 @@ def test_same_content_under_different_tool_names_is_not_a_duplicate():
 def test_repeats_identify_the_matching_output_among_several_results():
     msgs = [
         _tool("read", "short", "a"),
-        _tool("read", "x" * 200, "b"),
-        _tool("other", "x" * 200, "c"),
-        _tool("read", "y" * 200, "d"),
-        _tool("read", "x" * 200, "e"),
-        _tool("read", "x" * 200, "f"),
+        _tool("read", "x" * 2000, "b"),
+        _tool("other", "x" * 2000, "c"),
+        _tool("read", "y" * 2000, "d"),
+        _tool("read", "x" * 2000, "e"),
+        _tool("read", "x" * 2000, "f"),
     ]
     out = chassis.condense_duplicate_tool_results(msgs)
     assert out[:4] == msgs[:4]
@@ -84,6 +84,6 @@ def test_repeats_identify_the_matching_output_among_several_results():
 
 
 def test_matching_truncated_outputs_do_not_imply_the_originals_were_identical():
-    prefix = "a" * 250 + "[tool output truncated]"
+    prefix = "a" * 2500 + "[tool output truncated]"
     messages = [_tool("read", prefix, "a"), _tool("read", prefix, "b")]
     assert chassis.condense_duplicate_tool_results(messages) == messages

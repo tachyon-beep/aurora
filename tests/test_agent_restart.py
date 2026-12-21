@@ -198,7 +198,7 @@ def test_reset_clears_the_conversation_and_marks_the_end(home, monkeypatch, mess
 
 def test_only_reset_runs_the_hard_reset(monkeypatch):
     seen = []
-    monkeypatch.setattr(watchdog, "git_reset_all", lambda: seen.append("git"))
+    monkeypatch.setattr(watchdog, "git_reset_all", lambda **_: seen.append("git"))
     monkeypatch.setattr(watchdog, "clear_build_dir", lambda: seen.append("build"))
     monkeypatch.setattr(watchdog, "pause_with_telemetry", lambda seconds: seen.append(seconds))
     for code in (45, 43, 42):
@@ -214,12 +214,6 @@ def test_a_failed_ending_clears_nothing(home, monkeypatch, tool):
     assert getattr(agent, tool)("over").startswith("error")
     assert (home / "session_context.json").exists()
     assert not list((home / "tombstones").iterdir())
-
-
-def test_the_watchdog_leaves_the_stock_source_unpatched(home):
-    before = (home / "agent.py").read_bytes()
-    watchdog.sanitize_stdin(str(home / "agent.py"))
-    assert (home / "agent.py").read_bytes() == before
 
 
 def test_a_real_process_adds_a_tool_migrates_and_uses_it(home):

@@ -192,6 +192,8 @@ def read_file(path: str = "agent.py", start_line: int = 1, end_line: int = 0) ->
         end_line: The last line to read. Pass 0 to read to the end of the file. Long output stops early and names the next line.
     """
     try:
+        if os.path.exists(_resolve_path(path)) and not os.path.isfile(_resolve_path(path)):
+            return f"error: {path} is not a regular file"
         first = max(int(start_line), 1)
         last = int(end_line)
         shown = []
@@ -289,6 +291,7 @@ def run_command(command: str, timeout_seconds: int = 120) -> str:
     """Run a shell command in the agent's directory and return its exit code and output.
 
     Standard output and standard error are combined. The middle of long output is omitted.
+    A background process keeps running after migrate only if its output goes to a file.
 
     Args:
         command: The command line, run by bash.
@@ -387,18 +390,32 @@ def _check_startup() -> List[str]:
         "print('\\ntools:' + ','.join(agent.tools.tools))\n"
         "sys.exit('\\n'.join(errors) or None)\n"
     )
-    result = subprocess.run(
-        [sys.executable, "-B", "-c", script],
-        cwd=os.path.dirname(path),
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        errors="replace",
-        timeout=CHECK_TIMEOUT_SECONDS,
-    )
-    if result.returncode:
-        raise ValueError(result.stderr.strip()[-4000:] or f"exit code {result.returncode}")
-    return result.stdout.rsplit("\ntools:", 1)[-1].strip().split(",")
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(
+            [sys.executable, "-B", "-c", script],
+            cwd=os.path.dirname(path),
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=err,
+            start_new_session=True,
+        )
+        try:
+            code = proc.wait(timeout=CHECK_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            raise ValueError(f"loading the code took more than {CHECK_TIMEOUT_SECONDS} seconds")
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        out.seek(0)
+        err.seek(0)
+        output = out.read().decode("utf-8", errors="replace")
+        errors = err.read().decode("utf-8", errors="replace").strip()
+    if code:
+        raise ValueError(errors[-4000:] or f"exit code {code}")
+    return output.rsplit("\ntools:", 1)[-1].strip().split(",")
 
 
 def _save_result(content: str) -> None:
@@ -543,7 +560,8 @@ def compact(notes: str, steps: str = "") -> str:
 
     The notes stay in the first user message, at the start of this conversation, until compact
     replaces them. Removed messages are added to tombstones/removed_messages.jsonl, one JSON
-    message to a line. The opening messages and the current step always remain.
+    message to a line. The opening messages and the current step always remain. The steps that
+    remain are numbered again from 1.
 
     Args:
         notes: Text to keep. It replaces any earlier notes. An empty string leaves the earlier notes as they are.
@@ -574,7 +592,10 @@ def compact(notes: str, steps: str = "") -> str:
         else:
             kept = chassis.compact_history(conversation_history, quarter)
         count = chassis.replace_history(conversation_history, kept, str(notes))
-        return f"Moved {count} messages to {chassis.REMOVED_FILE}. {_usage()}"
+        return (
+            f"Moved {count} messages to {chassis.REMOVED_FILE}. "
+            f"The remaining steps are now numbered 1 to {len(_steps())}. {_usage()}"
+        )
     except Exception as e:
         return f"error during compaction; nothing was changed: {e}"
 

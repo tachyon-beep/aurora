@@ -70,8 +70,10 @@ the conversation are appended to `tombstones/removed_messages.jsonl`, which `res
 The agent's `context` tool shows usage and the largest steps. Its `compact` tool moves
 steps out early and keeps the agent's notes in the pinned first user message.
 
-If the agent damages itself, a watchdog restores `agent.py` from a baseline built into the image,
-then resets the working tree, and finally the container is replaced.
+If the agent process crashes, a watchdog restarts it with the conversation intact. If it keeps
+failing, the watchdog restores `agent.py` from a baseline built into the image, then all of the
+original files, then also starts a new conversation. It moves what it replaces into `recovered/` and
+tells the agent where. If that does not help, the container is replaced, which clears the workspace.
 
 ## Architecture
 

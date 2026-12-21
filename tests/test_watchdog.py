@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 import subprocess
@@ -5,6 +6,7 @@ import time
 
 import pytest
 
+import chassis
 import watchdog
 
 
@@ -13,6 +15,7 @@ def test_decide_tier_escalates_within_window():
     assert watchdog.decide_tier([now], now) == 1
     assert watchdog.decide_tier([now - 10, now], now) == 2
     assert watchdog.decide_tier([now - 20, now - 10, now], now) == 3
+    assert watchdog.decide_tier([now - 30, now - 20, now - 10, now], now) == 4
 
 
 def test_decide_tier_ignores_failures_outside_window():
@@ -286,12 +289,73 @@ def test_plan_recovery_crash_uses_existing_tiers():
     assert action == "tier3"
 
 
-def test_discard_session_removes_file(tmp_path):
+def test_a_crash_after_a_completed_call_only_restarts():
+    for ret in (1, -9):
+        outcome = watchdog.plan_recovery(ret, [], [], [1.0, 2.0], 3.0, progressed=True)
+        assert outcome == ("restart", [], [], [1.0, 2.0])
+
+
+def test_last_completed_call_ignores_results_lost_to_a_stopped_process(tmp_path):
+    path = tmp_path / "session_context.json"
+    assert watchdog.last_completed_call(str(tmp_path)) is None
+    lost = watchdog.UNAVAILABLE_PREFIX + "; the process may have stopped during this call"
+    path.write_text(
+        json.dumps(
+            [
+                {"role": "user", "content": "u"},
+                {"role": "tool", "tool_call_id": "a", "content": "done"},
+                {"role": "tool", "tool_call_id": "b", "content": lost},
+            ]
+        )
+    )
+    assert watchdog.last_completed_call(str(tmp_path)) == "a"
+    path.write_text('[{"role": "tool"}, null]')
+    assert watchdog.last_completed_call(str(tmp_path)) is None
+
+
+def test_the_lost_result_text_matches_the_chassis():
+    assert chassis.UNAVAILABLE_RESULT.startswith(watchdog.UNAVAILABLE_PREFIX)
+
+
+def test_set_aside_moves_added_and_changed_files_and_reset_removes_them(tmp_path):
+    _make_baseline_repo(tmp_path)
+    root = str(tmp_path)
+    (tmp_path / "other.py").write_text("EDITED\n")
+    for name in ("notes/a b.md", "tools/t.py", "tombstones/x.txt"):
+        (tmp_path / name).parent.mkdir()
+        (tmp_path / name).write_text(name)
+    moved = watchdog.set_aside(root)
+    watchdog.git_reset_all(root, keep=(watchdog.RECOVERED_DIR,))
+    assert (tmp_path / "other.py").read_text() == "BASELINE_OTHER\n"
+    assert (tmp_path / moved / "other.py").read_text() == "EDITED\n"
+    assert (tmp_path / moved / "notes/a b.md").read_text() == "notes/a b.md"
+    assert (tmp_path / moved / "tools/t.py").exists() and not (tmp_path / "tools").exists()
+    assert not (tmp_path / moved / "tombstones").exists()
+    (tmp_path / "more.md").write_text("more")
+    again = watchdog.set_aside(root)
+    assert again != moved and (tmp_path / again / "more.md").exists()
+    assert (tmp_path / moved / "notes/a b.md").exists()
+    assert watchdog.set_aside(root) == ""
+    watchdog.git_reset_all(root)
+    assert not (tmp_path / watchdog.RECOVERED_DIR).exists()
+
+
+def test_set_aside_can_move_one_file(tmp_path):
+    _make_baseline_repo(tmp_path)
+    (tmp_path / "agent.py").write_text("EDITED\n")
+    (tmp_path / "note.md").write_text("n")
+    moved = watchdog.set_aside(str(tmp_path), only="agent.py")
+    assert (tmp_path / moved / "agent.py").read_text() == "EDITED\n"
+    assert (tmp_path / "note.md").exists()
+
+
+def test_discard_session_moves_the_file(tmp_path):
     session = tmp_path / "session_context.json"
     session.write_text("[]", encoding="utf-8")
-    watchdog.discard_session(str(tmp_path))
+    directory = watchdog.discard_session(work_dir=str(tmp_path))
     assert not session.exists()
-    watchdog.discard_session(str(tmp_path))
+    assert (tmp_path / directory / "session_context.json").read_text() == "[]"
+    assert watchdog.discard_session(work_dir=str(tmp_path)) == ""
 
 
 def _wait_for_zombie(pid, timeout=5.0):

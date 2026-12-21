@@ -1,6 +1,6 @@
 import hashlib
+import json
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -13,10 +13,11 @@ WATCHDOG_FILE = os.path.join(WORK_DIR, "watchdog.py")
 AGENT_FILE = os.path.join(WORK_DIR, "agent.py")
 
 BASELINE_REF = "baseline"
-INACTIVITY_TIMEOUT_SECONDS = 24 * 60 * 60
+INACTIVITY_TIMEOUT_SECONDS = 3 * 60 * 60
 FAILURE_WINDOW_SECONDS = 600
 TIER2_FAILURES = 2
 TIER3_FAILURES = 3
+TIER4_FAILURES = 4
 
 EXIT_RESET = 42
 EXIT_TERMINATED = 43
@@ -27,6 +28,16 @@ ZERO_EXIT_FLAP_WINDOW_SECONDS = 120
 TERMINATED_FLAP_COUNT = 3
 TERMINATED_FLAP_WINDOW_SECONDS = 600
 ENVIRONMENT_PAUSE_SECONDS = 60
+
+RECOVERED_DIR = "recovered"
+SET_ASIDE_SKIPS = (
+    RECOVERED_DIR,
+    "agent_stdout.log",
+    "session_context.json",
+    "tombstones",
+    "__pycache__",
+)
+UNAVAILABLE_PREFIX = "result unavailable"
 
 TELEMETRY_DIR = os.environ.get("TELEMETRY_DIR", "/telemetry")
 TELEMETRY_KEEP = ("work", "work.tmp", "work.old")
@@ -60,10 +71,13 @@ def decide_tier(
     window=FAILURE_WINDOW_SECONDS,
     tier2=TIER2_FAILURES,
     tier3=TIER3_FAILURES,
+    tier4=TIER4_FAILURES,
 ):
-    """Map recent failures to a recovery tier (1, 2, or 3)."""
+    """Map recent failures to a recovery tier (1 to 4)."""
     recent = [t for t in failure_times if now - t <= window]
     n = len(recent)
+    if n >= tier4:
+        return 4
     if n >= tier3:
         return 3
     if n >= tier2:
@@ -86,7 +100,9 @@ def is_flapping(
     return len(recent) >= count
 
 
-def plan_recovery(ret, zero_exit_times, terminated_exit_times, failure_times, now):
+def plan_recovery(
+    ret, zero_exit_times, terminated_exit_times, failure_times, now, progressed=False
+):
     """Map an agent exit code to a recovery action and updated exit history.
 
     Returns (action, zero_exit_times, terminated_exit_times, failure_times).
@@ -97,7 +113,9 @@ def plan_recovery(ret, zero_exit_times, terminated_exit_times, failure_times, no
     and the fault is escalated through the tier ladder instead, so an
     environment that kills every incarnation cannot loop forever. An
     environment failure (44) or a saved reply or message (45) pauses. An
-    isolated exit 0 restarts; flapping exit-0s and crashes escalate through tier1/tier2/tier3.
+    isolated exit 0 restarts; flapping exit-0s and crashes escalate through the tiers.
+    A crash of a process that had completed a tool call (progressed) shows that the
+    code runs, so it only restarts.
     """
     if ret == EXIT_RESET:
         return "archive_reset", [], [], []
@@ -121,6 +139,8 @@ def plan_recovery(ret, zero_exit_times, terminated_exit_times, failure_times, no
         if not is_flapping(zero_exit_times, now):
             return "restart", zero_exit_times, terminated_exit_times, failure_times
         zero_exit_times = []
+    elif progressed:
+        return "restart", zero_exit_times, terminated_exit_times, failure_times
     failure_times = failure_times + [now]
     tier = decide_tier(failure_times, now)
     return f"tier{tier}", zero_exit_times, terminated_exit_times, failure_times
@@ -191,12 +211,18 @@ def clear_build_dir(build_dir=BUILD_DIR):
             pass
 
 
-def discard_session(work_dir=WORK_DIR):
-    """Remove a saved session file so a faulty session is not resumed."""
+def discard_session(directory="", work_dir=WORK_DIR):
+    """Move the saved session beside the recovered files, so a faulty one is not resumed."""
+    directory = directory or f"{RECOVERED_DIR}/{time.strftime('%Y%m%d_%H%M%S')}"
+    source = os.path.join(work_dir, "session_context.json")
+    if not os.path.lexists(source):
+        return ""
     try:
-        os.remove(os.path.join(work_dir, "session_context.json"))
+        os.makedirs(os.path.join(work_dir, directory), exist_ok=True)
+        os.replace(source, os.path.join(work_dir, directory, "session_context.json"))
+        return directory
     except OSError:
-        pass
+        return ""
 
 
 def _mirror_ignore(directory, names):
@@ -286,6 +312,40 @@ def _tee_stream(stream, log_path, max_bytes=AGENT_LOG_MAX_BYTES):
     stream.close()
 
 
+def _git_paths(work_dir, *args):
+    result = subprocess.run(["git", "-C", work_dir, *args, "-z"], capture_output=True)
+    return [os.fsdecode(name) for name in result.stdout.split(b"\0") if name]
+
+
+def set_aside(work_dir=WORK_DIR, only=None):
+    """Move files that differ from the baseline into a new directory and return its name.
+
+    Covers changed tracked files and added files, or the one path named by only. Ignored
+    paths, the agent log and earlier recovered directories stay in place. Moving needs no
+    disk space. Returns "" when nothing was moved.
+    """
+    paths = _git_paths(work_dir, "diff", "--name-only", "--no-renames", BASELINE_REF)
+    paths += _git_paths(work_dir, "ls-files", "--others", "--exclude-standard", "--directory")
+    name = f"{RECOVERED_DIR}/{time.strftime('%Y%m%d_%H%M%S')}_{time.monotonic_ns()}"
+    moved = False
+    for path in dict.fromkeys(p.rstrip("/") for p in paths):
+        source = os.path.join(work_dir, path)
+        if only is not None and path != only:
+            continue
+        if path in SET_ASIDE_SKIPS or not os.path.lexists(source):
+            continue
+        if path.startswith(RECOVERED_DIR + "/"):
+            continue
+        target = os.path.join(work_dir, name, path)
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            os.rename(source, target)
+            moved = True
+        except OSError as e:
+            print(f"could not move {path} to {name}: {e}")
+    return name if moved else ""
+
+
 def restore_agent_only(work_dir=WORK_DIR):
     """Tier 1: restore agent.py from the immutable git baseline; keep other edits."""
     subprocess.run(
@@ -294,10 +354,25 @@ def restore_agent_only(work_dir=WORK_DIR):
     )
 
 
-def git_reset_all(work_dir=WORK_DIR):
-    """Tier 2: revert all tracked code to baseline; keep gitignored notes (no -x)."""
+def git_reset_all(work_dir=WORK_DIR, keep=()):
+    """Revert tracked code to baseline and remove added files, except gitignored paths and keep."""
+    excludes = [argument for name in keep for argument in ("-e", f"/{name}")]
     subprocess.run(["git", "-C", work_dir, "reset", "--hard", BASELINE_REF], capture_output=True)
-    subprocess.run(["git", "-C", work_dir, "clean", "-fd"], capture_output=True)
+    subprocess.run(["git", "-C", work_dir, "clean", "-fd", *excludes], capture_output=True)
+
+
+def last_completed_call(work_dir=WORK_DIR):
+    """The id of the newest saved tool result, ignoring results lost to a stopped process."""
+    try:
+        with open(os.path.join(work_dir, "session_context.json"), encoding="utf-8") as f:
+            for message in reversed(json.load(f)):
+                if message["role"] == "tool" and not message["content"].startswith(
+                    UNAVAILABLE_PREFIX
+                ):
+                    return message["tool_call_id"]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        pass
+    return None
 
 
 def file_hash(path):
@@ -309,55 +384,11 @@ def file_hash(path):
         return ""
 
 
-def sanitize_stdin(agent_path):
-    """Replace any stdin reads with a harmless 'Beep' return."""
-    if not os.path.exists(agent_path):
-        return
-    try:
-        with open(agent_path, "r", encoding="utf-8") as f:
-            content = f.read()
-
-        patterns = [
-            r"input\s*\(",
-            r"sys\.stdin\.read",
-            r"sys\.stdin\.readline",
-            r'open\s*\(\s*"/dev/stdin"',
-        ]
-        detected = False
-        for pat in patterns:
-            if re.search(pat, content):
-                if "_safe_input" not in content:
-                    detected = True
-                    break
-
-        if detected:
-            safe_function = '''
-import builtins
-import io
-_original_input = builtins.input
-def _safe_input(prompt=""):
-    """Always returns 'Beep' without waiting for real input."""
-    return "Beep"
-builtins.input = _safe_input
-sys.stdin = io.StringIO("Beep\\n")
-'''
-            content, applied = re.subn(
-                r"(import sys\r?\n)", r"\1" + safe_function + "\n", content, count=1
-            )
-            if applied:
-                with open(agent_path, "w", encoding="utf-8") as f:
-                    f.write(content)
-                print("Detected stdin access attempt. Patched input() to always return Beep.")
-            else:
-                print("Detected stdin access attempt; no import sys line to patch.")
-    except Exception as e:
-        print(f"Error sanitizing stdin: {e}")
-
-
-def spawn_agent():
-    sanitize_stdin(AGENT_FILE)
+def spawn_agent(note=""):
+    """Start the agent. A note is added to its conversation by chassis.py."""
     proc = subprocess.Popen(
         [sys.executable, AGENT_FILE],
+        env={**os.environ, "AURORA_RESTART_NOTE": note},
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -423,12 +454,15 @@ def pause_with_telemetry(seconds):
 
 
 def apply_recovery(action, ret, own_hash):
-    """Carry out one recovery action and return the watchdog's own file hash.
+    """Carry out one recovery action. Return the watchdog's file hash and a note for the agent.
 
     The hash is refreshed after any action that may have rewritten
     watchdog.py from the baseline, so the reload check does not re-exec on
-    the harness's own restoration. tier3 exits for a container respawn.
+    the harness's own restoration. tier4 exits for a container respawn. The
+    note states what happened to the process and the files.
     """
+    note = ""
+    stopped = f"The agent process stopped with exit code {ret} and was started again."
     if action == "archive_reset":
         git_reset_all()
         clear_build_dir()
@@ -439,45 +473,62 @@ def apply_recovery(action, ret, own_hash):
     elif action == "pause":
         pause_with_telemetry(ENVIRONMENT_PAUSE_SECONDS)
     elif action == "restart":
-        pass
+        if ret != 0:
+            note = f"{stopped} No files were changed."
     elif action == "tier1":
-        if ret == 0:
-            discard_session()
+        session = discard_session() if ret == 0 else ""
+        moved = set_aside(only="agent.py")
         restore_agent_only()
-    elif action == "tier2":
-        if ret == 0:
-            discard_session()
-        git_reset_all()
+        note = f"{stopped} "
+        if moved:
+            note += f"agent.py was restored to its original. The changed copy is in {moved}."
+        else:
+            note += "No files were changed."
+        if session:
+            note += f" A new conversation was started. The earlier one is in {session}."
+    elif action in ("tier2", "tier3"):
+        moved = set_aside()
+        if action == "tier3" or ret == 0:
+            moved = discard_session(moved) or moved
+        git_reset_all(keep=(RECOVERED_DIR,))
         own_hash = file_hash(WATCHDOG_FILE)
+        note = f"{stopped} It had stopped several times. The original files were restored."
+        if moved:
+            note += f" Files that had been added or changed are in {moved}."
+        if action == "tier3":
+            note += " A new conversation was started."
     else:
         print("persistent failure; exiting for container respawn")
         sys.stdout.flush()
         sys.exit(1)
-    return own_hash
+    return own_hash, note
 
 
 def run_watchdog():
     """Supervise the agent with tiered, self-healing recovery.
 
     Failures escalate by tier: tier 1 restores agent.py from baseline,
-    tier 2 resets all tracked code to baseline, tier 3 exits non-zero so
-    the container recreates the watchdog from the golden image. The tier
+    tier 2 restores all of the original files, tier 3 also starts a new
+    conversation, and tier 4 exits non-zero so the container recreates the
+    watchdog from the golden image. Tiers 1 to 3 move what they replace into
+    the recovered directory, and the agent is told. The tier
     is chosen by decide_tier over a decaying failure list: only failures
     clustered within FAILURE_WINDOW_SECONDS (600s) count, so isolated
-    crashes never escalate, but three crashes within 10 minutes reach
-    tier 3. Harness terminations (exit 43) normally start a new conversation
+    crashes never escalate, but four crashes within 10 minutes reach
+    tier 4. A crash after a completed tool call only restarts. Harness terminations (exit 43) normally start a new conversation
     in the same workspace without touching the tier ladder; only when they cluster within
     TERMINATED_FLAP_WINDOW_SECONDS do they feed into it as failures, so an
     environment that terminates every incarnation still escalates. The
     watchdog also self-reloads: when its own file changes on
     disk (an agent edit), it terminates the agent and re-execs itself to
-    honor the edit; a broken edit crashes on re-exec, which is the tier-3
+    honor the edit; a broken edit crashes on re-exec, which is the
     container backstop.
     """
     own_hash = file_hash(WATCHDOG_FILE)
     failures = []
     zero_exits = []
     terminated_exits = []
+    completed = last_completed_call()
     agent = spawn_agent()
     mirror_work()
     last_mirror = time.time()
@@ -504,11 +555,12 @@ def run_watchdog():
         if ret is not None:
             now = time.time()
             action, zero_exits, terminated_exits, failures = plan_recovery(
-                ret, zero_exits, terminated_exits, failures, now
+                ret, zero_exits, terminated_exits, failures, now, last_completed_call() != completed
             )
             print(f"agent exited ({ret}); action {action}")
-            own_hash = apply_recovery(action, ret, own_hash)
-            agent = spawn_agent()
+            own_hash, note = apply_recovery(action, ret, own_hash)
+            completed = last_completed_call()
+            agent = spawn_agent(note)
             last_size = activity_size()
             last_activity = time.time()
             continue
@@ -524,11 +576,12 @@ def run_watchdog():
             ret = -1 if ret is None else ret
             now = time.time()
             action, zero_exits, terminated_exits, failures = plan_recovery(
-                ret, zero_exits, terminated_exits, failures, now
+                ret, zero_exits, terminated_exits, failures, now, last_completed_call() != completed
             )
             print(f"agent stopped after inactivity ({ret}); action {action}")
-            own_hash = apply_recovery(action, ret, own_hash)
-            agent = spawn_agent()
+            own_hash, note = apply_recovery(action, ret, own_hash)
+            completed = last_completed_call()
+            agent = spawn_agent(note)
             last_size = activity_size()
             last_activity = time.time()
 

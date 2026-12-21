@@ -15,6 +15,7 @@ def _chassis_files_in_tmp(monkeypatch, tmp_path):
     import chassis
 
     monkeypatch.setattr(chassis, "WORK_DIR", str(tmp_path))
+    monkeypatch.setattr(chassis, "_token_scale", 1.0)
 
 
 @pytest.fixture(autouse=True)

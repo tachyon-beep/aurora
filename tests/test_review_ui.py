@@ -422,3 +422,29 @@ def test_solo_issue_fills_the_column_with_earlier_dispatches(tmp_path, solo):
     else:
         assert "From earlier editions" not in body and "Report 4" not in body
         assert 'data-asked=""' in body
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+@pytest.mark.parametrize("reply", [None, "A written reply."])
+def test_an_exchange_without_response_text_still_opens(tmp_path, reply):
+    entry = {"seq": 6, "epoch": 1, "actions": [{"name": "list_dir", "pos": 1}]}
+    shown = reply and {"text": reply, "lines_shown": 1, "lines_total": 1}
+    script = f"""
+    const entry = {json.dumps(entry)}, reply = {json.dumps(shown)};
+    window.fetch = async (url) => {{
+      if (url === "/api/fleet") return Response.json({{mode: "live",
+        agents: [{{agent: 1, model: "qwen", solo: true, stage: {{stats: {{}}}}}}]}});
+      if (url.includes("/entry?")) return Response.json(entry);
+      if (url.includes("/preview?")) return Response.json({{reply}});
+      if (url.includes("/field?")) return reply
+        ? Response.json({{text: reply.text, page: 1, pages: 1}})
+        : Response.json({{error: "field_unavailable"}}, {{status: 404}});
+      return Response.json({{}});
+    }};
+    """
+    dom = render(tmp_path, "#agent/1/history?timeline=1&key=abc&field=output", script)
+    body = dom.split("<body", 1)[1].split("<script", 1)[0]
+    assert "HTTP 404" not in body
+    assert ">list_dir</a>" in body
+    assert ("Response text</a>" in body) == bool(reply)
+    assert (reply or "called tools in this exchange and wrote no response text") in body

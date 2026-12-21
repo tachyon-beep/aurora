@@ -53,19 +53,20 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      send-time bound `clip_to_window`) and its reasoning effort (`REASONING_EFFORT` + `REASONING_EFFORT_LEVELS` + `reasoning_effort()`),
      omitted from the request when unset. Both are levers on the agent's own cognition, discoverable
      in the substrate rather than given in `agent.py`. A chassis edit survives `done`, an isolated
-     exit 43 and tier 1 (which restores only `agent.py`). `reset`, tier 2 and container replacement
-     restore the baseline chassis, so repeated failures still reach it.
+     exit 43 and tier 1 (which restores only `agent.py`). `reset`, tiers 2 and 3 and container
+     replacement restore the baseline chassis, so repeated failures still reach it.
      The chassis is also the resilience layer: it repairs tool-call pairing in the send view
      (never the in-memory history), classifies API failures (transient failures retry with
      backoff and exit 44 (a 402, an exhaustion message, or a 401 for a missing or revoked key); an
      invalid model falls back to the environment default; an incomplete turn (a reply cut off
      by length or a content filter, or no assistant choice) is discarded unexecuted and retried
-     twice; an uncertain delivery, which may already be charged, is retried twice only for a local
-     solo model and otherwise ends the incarnation; unrepairable requests end the incarnation;
+     twice, and a local solo model that keeps hitting the length limit is then asked with half the
+     conversation each time; an uncertain delivery, which may already be charged, is retried twice
+     and then pauses (44) only for a local solo model and otherwise ends the incarnation; unrepairable requests end the incarnation;
      nothing waits on the operator), and on an unrecoverable fault writes a factual synthetic tombstone, archives and
      deletes the saved session, and exits 43. The watchdog answers an isolated 43 with
      a new conversation in the same workspace (operator ruling, 2026-12-22), sends clustered ones up
-     the recovery tiers, resets the workspace only on 42 or tier 2, pauses on 44 or a saved text reply or `done` (45), and treats clustered exit-0 restarts as failures (flap detection). Keep
+     the recovery tiers, deletes workspace files only on 42, pauses on 44 or a saved text reply or `done` (45), and treats clustered exit-0 restarts as failures (flap detection). Keep
      tombstone text bland and factual.
 
 3. **Do not weaken containment.** Each of these is a deliberate boundary:
@@ -414,12 +415,26 @@ At startup the agent registers exactly ten tools, in this order: `read_file`, `w
 - The chassis adds one bracketed usage line to a tool result when usage passes 50, 75 or 90%. It cuts
   a single result above a quarter of the window and saves the complete text in the same file.
 - The conversation is saved after the assistant's message and after every result, so a call that
-  stops the process is visible after the restart.
+  stops the process is visible after the restart. If saving fails, the loop continues in memory and
+  the newest result says so, because the agent needs its tools to free the space.
+- Token estimates follow the `prompt_tokens` reported for the last request (`_calibrate`), because
+  digits take about one token each on Qwen. The scale never goes below four characters to a token.
+- Every string that enters the conversation passes `_clean`, because one lone surrogate would make
+  every later request fail. A tool that calls `sys.exit` returns an error; only 42 and 45 pass.
+- A local solo reply is limited to `LOCAL_REPLY_TOKENS` (32,000).
+
+**Crash recovery keeps the agent's files** (operator ruling, 2026-12-22). A crash after a completed
+tool call only restarts the process. Otherwise failures within 10 minutes escalate: tier 1 restores
+`agent.py`, tier 2 restores all original files, tier 3 also starts a new conversation, and tier 4
+exits for a container respawn, which loses the RAM workspace. Tiers 1 to 3 move what they replace
+into `recovered/<time>/` and pass one factual sentence to the conversation through
+`AURORA_RESTART_NOTE`. Only `reset` deletes `recovered/`. The watchdog restarts an agent that has
+printed nothing for 3 hours.
 
 Extensions live in `tools/*.py` beside `agent.py`. `load_tools` loads each file at startup. A file
 that raises adds no tools and does not stop the agent. The directory is absent from the image, is
 named only in the `migrate` docstring, and is removed by `reset`
-and by tier 2. `done`, an isolated exit 43 and tier 1 leave it in place. Do not ship example tools, and don't add or
+and set aside by tiers 2 and 3. `done`, an isolated exit 43 and tier 1 leave it in place. Do not ship example tools, and don't add or
 remove genesis tools without intent.
 
 `build_initial_conversation` seeds the opening turns from two files, `system_prompt.txt` and

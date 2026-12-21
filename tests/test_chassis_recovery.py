@@ -225,9 +225,9 @@ def test_terminate_incarnation_writes_tombstone_and_removes_session(tmp_path):
     assert "terminated by the harness" in note
     assert "still broken" in note
     assert not (tombstones / "incarnation_note.txt").exists()
-    archives = list(tombstones.glob("session_*.json"))
-    assert len(archives) == 1
-    assert json.loads(archives[0].read_text(encoding="utf-8")) == history
+    (archive,) = tombstones.glob("conversation-*.jsonl")
+    assert [json.loads(line) for line in archive.read_text().splitlines()] == history
+    assert archive.name in note
     stamped = [p for p in tombstones.glob("incarnation-*.txt")]
     assert len(stamped) == 1
 
@@ -237,7 +237,7 @@ def test_terminate_incarnation_names_the_messages_removed_earlier(tmp_path):
     with pytest.raises(SystemExit):
         chassis.terminate_incarnation([], "x", str(tmp_path), str(tmp_path / "s.json"))
     tombstones = tmp_path / "tombstones"
-    (moved,) = tombstones.glob("removed_*.jsonl")
+    (moved,) = tombstones.glob("conversation-*.jsonl")
     assert "older" in moved.read_text()
     assert f"tombstones/{moved.name}" in (tombstones / "last_message.txt").read_text()
     assert not (tmp_path / chassis.REMOVED_FILE).exists()
@@ -418,7 +418,7 @@ def test_ambiguous_delivery_retries_the_turn_for_a_local_model(monkeypatch):
     assert sleeps == [1, 2]
 
 
-def test_persistent_ambiguous_delivery_ends_a_local_incarnation(monkeypatch):
+def test_persistent_ambiguous_delivery_pauses_a_local_run(monkeypatch):
     import httpx
 
     monkeypatch.setenv("AURORA_SOLO", "1")
@@ -426,7 +426,7 @@ def test_persistent_ambiguous_delivery_ends_a_local_incarnation(monkeypatch):
     errors = [_unknown_outcome(), httpx.ReadTimeout("timed out"), _unknown_outcome()]
     client, completions = _client(errors)
 
-    with pytest.raises(chassis.UnrecoverableRequestError, match="uncertain on 3 attempts"):
+    with pytest.raises(chassis.EnvironmentFailure, match="uncertain on 3 attempts"):
         chassis.create_with_recovery(client, {}, [], sleep=lambda _: None)
 
     assert len(completions.calls) == 3
@@ -494,7 +494,7 @@ def test_transport_sees_each_attempt_once(monkeypatch):
 
 def test_invalid_request_keeps_first_result_after_pair_repair():
     def result(key):
-        return {"role": "tool", "tool_call_id": key, "name": "read", "content": "a" * 300}
+        return {"role": "tool", "tool_call_id": key, "name": "read", "content": "a" * 3000}
 
     def turn(key):
         call = {"id": key, "function": {"name": "read", "arguments": "{}"}}
