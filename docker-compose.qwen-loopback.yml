@@ -8,7 +8,7 @@ services:
   observer:
     environment: *review-schedule
   qwen-relay:
-    image: alpine/socat:latest
+    image: alpine/socat@sha256:9377a8c05fe81402d2f68885eb417d485c02c1456b9ca6b8b60ce09064252908
     network_mode: host
     user: "${AURORA_EDGE_UID:?}:65532"
     read_only: true

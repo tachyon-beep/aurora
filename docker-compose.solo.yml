@@ -13,6 +13,7 @@ services:
     environment: !override
       TRANSCRIPT_DIR: /transcripts
       AURORA_LOCAL_MODEL: ${LLM_MODEL:?Choose bolt or qwen}
+      AURORA_LOCAL_WINDOW: ${CONTEXT_WINDOW_TOKENS:?Choose a context profile}
     volumes: !override
       - <<: *bind
         source: ${AURORA_VOLUMES_DIR:?}/transcripts/data

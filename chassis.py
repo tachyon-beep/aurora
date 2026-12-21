@@ -37,6 +37,8 @@ LOCAL_TIMEOUT_SECONDS = 3630.0
 SAVE_RETRY_SECONDS = 60
 MAX_TOKEN_SCALE = 8.0
 _token_scale = 1.0
+_reply_limit = LOCAL_REPLY_TOKENS
+_refused_effort = None
 
 
 def reasoning_effort():
@@ -85,6 +87,26 @@ def _calibrate(request, response):
     characters += len(json.dumps(request.get("tools") or [], ensure_ascii=False))
     if type(count) is int and count > 0:
         _token_scale = min(max(4 * count / characters, 1.0), MAX_TOKEN_SCALE)
+
+
+def _measure_speed(response):
+    """Keep the reply limit low enough for a local model to reach it before the timeout."""
+    global _reply_limit
+    timings = getattr(response, "timings", None)
+    try:
+        if timings["predicted_n"] >= 100:
+            reachable = int(timings["predicted_per_second"] * LOCAL_TIMEOUT_SECONDS * 0.75)
+            _reply_limit = min(LOCAL_REPLY_TOKENS, max(reachable, 1000))
+    except (TypeError, KeyError, ValueError, OverflowError):
+        pass
+
+
+def _tell(messages, text):
+    """Add one bracketed line from the harness to the newest message."""
+    if messages:
+        content = messages[-1].get("content")
+        if content is None or isinstance(content, str):
+            messages[-1] = {**messages[-1], "content": f"{content or ''}\n\n[{text}]"}
 
 
 def _clean(text):
@@ -497,6 +519,10 @@ class UnrecoverableRequestError(Exception):
     """An unrepairable request fault; the incarnation must end."""
 
 
+class SettingsFailure(Exception):
+    """The model accepts a plain request but not one with the current tools and settings."""
+
+
 class EnvironmentFailure(Exception):
     """The upstream stayed unreachable through bounded retries."""
 
@@ -516,29 +542,60 @@ def strip_reasoning(messages):
     return out
 
 
+def _locate_fault(client, api_kwargs, messages):
+    """Find what a local server refuses: "server", "settings" or "conversation".
+
+    Two one-token requests are sent: a plain one, then the opening messages with the
+    current tools and settings.
+    """
+    opening = [m for m in messages if m.get("role") == "system"]
+    opening += [m for m in messages if m.get("role") == "user"][:1]
+    plain = {"messages": [{"role": "user", "content": RESUME_MESSAGE}], "max_tokens": 1}
+    if "model" in api_kwargs:
+        plain["model"] = api_kwargs["model"]
+    for fault, request in (
+        ("server", plain),
+        ("settings", {**api_kwargs, "messages": opening, "max_tokens": 1}),
+    ):
+        try:
+            client.chat.completions.create(**request)
+        except Exception as e:
+            print(f"a test request failed too: {e}")
+            return fault if getattr(e, "status_code", None) in (400, 422, 500) else "server"
+    return "conversation"
+
+
 def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
     """Send one completion request, recovering from classified failures.
 
     Transient failures retry with backoff and raise EnvironmentFailure when
-    retries are exhausted. A model error retries once with the
+    retries are exhausted. A reasoning effort the model refuses is dropped, and the
+    newest message says so. When a local server (AURORA_SOLO=1) keeps answering 400
+    or 500, _locate_fault decides: a server fault raises EnvironmentFailure, refused
+    tools or settings raise SettingsFailure, and a refused conversation is halved by
+    moving out its oldest messages until it is accepted or nothing more can be moved. A model error retries once with the
     environment-default model; the swap persists in api_kwargs. A request the
     model reports as too long is halved, by moving out its oldest messages, until
     it fits or nothing more can be moved. Any other invalid request retries once
     with an aggressively repaired send view.
     An incomplete turn (a reply cut off by length or a content filter, or a reply
     with no assistant choice) is discarded unread and the same turn is requested
-    again, at most INCOMPLETE_RETRIES times; after repeated length cut-offs the last
-    attempt sends half the conversation, and a local model (AURORA_SOLO=1) is then
-    asked again with half as much each time until nothing more can be moved. A
+    again, at most INCOMPLETE_RETRIES times. After a length cut-off the newest message
+    says that the reply was discarded, and the last attempt sends half the
+    conversation. A local model gets one more attempt before that, and is then asked
+    again with half as much each time until nothing more can be moved. A
     delivery whose outcome is unknown may already have been charged, so it is
     retried only for a local model, which then raises EnvironmentFailure, and
     otherwise ends the incarnation at once. Other faults that survive their
     retries raise UnrecoverableRequestError.
     """
+    global _refused_effort
     transient = 0
     incomplete = 0
     tried_model_swap = False
     tried_deep_repair = False
+    solo = os.getenv("AURORA_SOLO") == "1"
+    fault_place = ""
     attempt = 0
     while True:
         attempt += 1
@@ -558,7 +615,7 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
                     )
                 )
             ):
-                if os.getenv("AURORA_SOLO") != "1":
+                if not solo:
                     raise UnrecoverableRequestError("completion delivery was uncertain") from e
                 if incomplete >= INCOMPLETE_RETRIES:
                     raise EnvironmentFailure(
@@ -568,7 +625,27 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
                 sleep(BACKOFF_SECONDS[min(incomplete, len(BACKOFF_SECONDS) - 1)])
                 incomplete += 1
                 continue
+            status = getattr(e, "status_code", None)
+            text = str(e).lower()
+            if (
+                "reasoning_effort" in api_kwargs
+                and status in (400, 422, 500)
+                and "reasoning" in text
+                and "effort" in text
+            ):
+                _refused_effort = api_kwargs.pop("reasoning_effort")
+                _tell(
+                    full_history,
+                    f"The model does not accept the reasoning effort {_refused_effort}. "
+                    "Requests are sent without one.",
+                )
+                api_kwargs["messages"] = _send_view(
+                    full_history, api_kwargs, recover=tried_deep_repair
+                )
+                continue
             kind = classify_error(e)
+            if solo and kind == "transient" and status == 500 and transient >= TRANSIENT_RETRIES:
+                kind = "invalid_request"
             if kind == "transient":
                 if transient >= TRANSIENT_RETRIES:
                     raise EnvironmentFailure(str(e))
@@ -590,7 +667,16 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
                 )
             else:
                 if tried_deep_repair:
-                    raise UnrecoverableRequestError(f"request rejected upstream after repair: {e}")
+                    if solo and not fault_place:
+                        fault_place = _locate_fault(client, api_kwargs, full_history)
+                    if fault_place == "server":
+                        raise EnvironmentFailure(str(e))
+                    if fault_place == "settings":
+                        raise SettingsFailure(str(e))
+                    if not solo or not make_room(full_history, _estimate_tokens(full_history) // 2):
+                        raise UnrecoverableRequestError(
+                            f"request rejected upstream after repair: {e}"
+                        )
                 api_kwargs["messages"] = _send_view(full_history, api_kwargs, recover=True)
                 tried_deep_repair = True
         else:
@@ -607,13 +693,19 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
             else:
                 return response
             incomplete += 1
+            told = finish == "length" and incomplete == 1
+            if told:
+                _tell(
+                    full_history,
+                    "The next reply reached its length limit before it finished. "
+                    "It was discarded, and the model was asked again.",
+                )
             halved = (
-                incomplete >= INCOMPLETE_RETRIES
-                and finish == "length"
-                and (incomplete == INCOMPLETE_RETRIES or os.getenv("AURORA_SOLO") == "1")
+                finish == "length"
+                and (incomplete > INCOMPLETE_RETRIES if solo else incomplete == INCOMPLETE_RETRIES)
                 and make_room(full_history, _estimate_tokens(full_history) // 2)
             )
-            if halved:
+            if told or halved:
                 api_kwargs["messages"] = _send_view(
                     full_history, api_kwargs, recover=tried_deep_repair
                 )
@@ -840,15 +932,15 @@ def run_agent_loop(client, model, messages, tools, max_turns=None, checkpoint=No
         }
 
         effort = reasoning_effort()
-        if effort:
+        if effort and effort != _refused_effort:
             api_kwargs["reasoning_effort"] = effort
 
         if tools.schemas:
             api_kwargs["tools"] = tools.schemas
             api_kwargs["tool_choice"] = "auto"
 
-        if os.getenv("AURORA_SOLO") == "1" and LOCAL_REPLY_TOKENS > 0:
-            api_kwargs["max_tokens"] = LOCAL_REPLY_TOKENS
+        if os.getenv("AURORA_SOLO") == "1" and _reply_limit > 0:
+            api_kwargs["max_tokens"] = _reply_limit
 
         make_room(messages)
         used = _estimate_tokens(messages)
@@ -856,6 +948,7 @@ def run_agent_loop(client, model, messages, tools, max_turns=None, checkpoint=No
         response = create_with_recovery(client, api_kwargs, messages)
         model = api_kwargs.get("model", model)
         _calibrate(api_kwargs, response)
+        _measure_speed(response)
 
         choice = response.choices[0]
         message = choice.message
@@ -947,7 +1040,7 @@ def _add_restart_note(messages):
     if not note or not messages:
         return
     messages[:] = repair_send_view(messages)
-    messages[-1] = {**messages[-1], "content": f"{messages[-1].get('content') or ''}\n\n[{note}]"}
+    _tell(messages, note)
 
 
 def main(agent_module):
@@ -1006,6 +1099,9 @@ def main(agent_module):
         except EnvironmentFailure as e:
             print(f"environment failure: {e}")
             code = EXIT_ENVIRONMENT
+        except SettingsFailure as e:
+            print(f"the model refuses the current tools or settings: {e}")
+            code = 1
         try:
             save_session(history)
             break

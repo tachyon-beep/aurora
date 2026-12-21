@@ -337,7 +337,9 @@ _LOCAL_OPENER = urllib.request.build_opener(
 
 
 def local_ready():
-    return recorder_local.ready(_LOCAL_OPENER, LOCAL_MODEL)
+    return recorder_local.ready(
+        _LOCAL_OPENER, LOCAL_MODEL, int(os.environ.get("AURORA_LOCAL_WINDOW") or 0)
+    )
 
 
 def forward_open(req, timeout=60):

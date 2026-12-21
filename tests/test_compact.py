@@ -236,7 +236,9 @@ def test_a_newest_batch_the_model_finds_too_long_is_shortened(history, tmp_path)
 
 def test_the_last_attempt_after_length_cut_offs_sends_half(history):
     sent = _loop(history, ["length", "length", "ok"])
-    assert sent[0] == sent[1]
+    assert sent[0][:-1] == sent[1][:-1]
+    assert sent[1][-1]["content"].startswith(sent[0][-1]["content"])
+    assert "reached its length limit" in sent[1][-1]["content"]
     assert chassis._estimate_tokens(sent[2]) <= chassis._estimate_tokens(sent[0]) // 2
 
 

@@ -25,15 +25,32 @@ class Handler(urllib.request.HTTPHandler):
         return self.do_open(_Connection, req)
 
 
-def ready(opener, model):
-    """llama.cpp can list its alias while the weights are still loading."""
+def ready(opener, model, window=0):
+    """llama.cpp can list its alias while the weights are still loading.
+
+    A window is the agent's CONTEXT_WINDOW_TOKENS. It must fit in three quarters of the
+    server's context, which leaves the rest for tools, estimation error and the reply.
+    """
     try:
         with opener.open("http://localhost/health", timeout=3) as response:
             if json.loads(response.read(4096))["status"] != "ok":
                 return False
         with opener.open(BASE + "/models", timeout=3) as response:
             models = json.loads(response.read(65536))
-            return any(item["id"] == model for item in models["data"])
+            if not any(item["id"] == model for item in models["data"]):
+                return False
+        if not window:
+            return True
+        with opener.open("http://localhost/props", timeout=3) as response:
+            context = json.loads(response.read(2**20))["default_generation_settings"]["n_ctx"]
+        if 4 * window <= 3 * context:
+            return True
+        print(
+            f"The server's context of {context} tokens is too small for a window of {window}. "
+            "Restart it with the configured context size.",
+            flush=True,
+        )
+        return False
     except urllib.error.HTTPError as exc:
         exc.close()
         return False

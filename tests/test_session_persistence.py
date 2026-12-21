@@ -335,9 +335,11 @@ def test_incomplete_turn_is_retried_without_executing_partial_call(tmp_path, mon
 
     assert exc.value.code == chassis.EXIT_REPLY
     assert len(client.chat.completions.calls) == 2
-    assert json.loads(session.read_text()) == module.build_initial_conversation() + [
-        {"role": "assistant", "content": "finished"}
-    ]
+    system, opening, reply = json.loads(session.read_text())
+    expected = module.build_initial_conversation()
+    assert system == expected[0] and reply == {"role": "assistant", "content": "finished"}
+    assert opening["content"].startswith(expected[1]["content"])
+    assert ("reached its length limit" in opening["content"]) == (finish == "length")
     assert not (tmp_path / "tombstones").exists()
 
 

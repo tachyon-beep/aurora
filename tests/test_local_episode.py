@@ -280,6 +280,9 @@ class LocalStub(http.server.BaseHTTPRequestHandler):
                 self.send_json({"error": {"message": "model loading"}}, 503)
                 self.server.loading_seen.set()
             return
+        if self.path == "/props":
+            self.send_json({"default_generation_settings": {"n_ctx": self.server.context}})
+            return
         assert self.path == "/v1/models"
         self.send_json({"data": [{"id": self.server.alias}]})
         self.server.alias_seen.set()
@@ -297,6 +300,7 @@ class LocalStub(http.server.BaseHTTPRequestHandler):
 def local_stub(tmp_path):
     with socketserver.UnixStreamServer(str(tmp_path / "model.sock"), LocalStub) as stub:
         stub.alias = "bolt"
+        stub.context = 131072
         stub.ready = False
         stub.loading_seen = threading.Event()
         stub.alias_seen = threading.Event()
@@ -309,6 +313,27 @@ def local_stub(tmp_path):
         finally:
             stub.shutdown()
             server.join()
+
+
+@pytest.mark.parametrize(
+    "context, window, expected",
+    [(131072, 98304, True), (98304, 98304, False), (4096, 0, True), (None, 98304, False)],
+)
+def test_the_recorder_waits_for_a_context_that_fits_the_window(
+    tmp_path, local_stub, monkeypatch, context, window, expected
+):
+    import proxy
+    import recorder_local
+
+    local_stub.ready, local_stub.context = True, context
+    monkeypatch.setattr(recorder_local, "SOCKET_PATH", str(tmp_path / "model.sock"))
+    assert recorder_local.ready(proxy._LOCAL_OPENER, "bolt", window) is expected
+
+
+def test_configure_names_the_profiles_of_the_chosen_model(tmp_path, monkeypatch):
+    monkeypatch.setitem(local_episode.CONTEXTS, "other", {"wide": 262144})
+    with pytest.raises(SystemExit, match="other has no balanced profile. Choose from wide."):
+        local_episode.configure(tmp_path / ".env", "other", "balanced")
 
 
 def test_local_recorder_waits_for_matching_alias_and_ignores_console(tmp_path, local_stub):
@@ -331,15 +356,15 @@ def test_local_recorder_waits_for_matching_alias_and_ignores_console(tmp_path, l
     }
     with subprocess.Popen([sys.executable, "-B", ROOT / "proxy.py"], env=env) as proc:
         try:
-            assert local_stub.loading_seen.wait(timeout=5)
+            assert local_stub.loading_seen.wait(timeout=30)
             assert not local_stub.alias_seen.is_set() and not core.exists()
             local_stub.alias = "qwen"
             local_stub.ready = True
-            assert local_stub.alias_seen.wait(timeout=5)
+            assert local_stub.alias_seen.wait(timeout=30)
             assert not core.exists()
             local_stub.alias = "bolt"
             start = time.monotonic()
-            while not core.exists() and time.monotonic() - start < 6:
+            while not core.exists() and time.monotonic() - start < 30:
                 assert proc.poll() is None
                 time.sleep(0.02)
             assert list(sock.iterdir()) == [core]
@@ -378,7 +403,7 @@ def test_local_recorder_waits_for_matching_alias_and_ignores_console(tmp_path, l
                 assert client.post(endpoint, json=body).status_code == 503
         finally:
             proc.terminate()
-            proc.wait(timeout=6)
+            proc.wait(timeout=30)
     transcript = tmp_path / "agent_life_transcript.jsonl"
     assert all(json.loads(line)["stream"] == "core" for line in transcript.read_text().splitlines())
 

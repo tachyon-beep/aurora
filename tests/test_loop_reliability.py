@@ -190,11 +190,106 @@ def test_repeated_cut_offs_shrink_a_local_conversation_until_it_works(monkeypatc
     monkeypatch.setenv("AURORA_SOLO", "1")
     history = [{"role": "user", "content": "u"}]
     history += [{"role": "user", "content": f"{n} " + "x" * 2000} for n in range(16)]
-    _, sent = _run(["length"] * 4 + ["ok"], {}, history=list(history))
+    _, sent = _run(["length"] * 5 + ["ok"], {}, history=list(history))
     sizes = [len(r["messages"]) for r in sent]
-    assert sizes[0] == sizes[1] > sizes[2] > sizes[3] > sizes[4]
+    assert sizes[0] == sizes[1] == sizes[2] > sizes[3] > sizes[4] > sizes[5]
+    assert json.dumps(sent[2]).count("reached its length limit") == 1
     with pytest.raises(chassis.UnrecoverableRequestError, match="length"):
         _run(["length"] * 40, {}, history=list(history))
+
+
+class _Refused(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status_code = status
+
+
+EFFORT_ERROR = (
+    'reasoning_effort "high" is not supported by the chat template, '
+    "supported levels: low, medium, xhigh"
+)
+
+
+def test_a_refused_reasoning_effort_is_dropped_and_reported(monkeypatch):
+    monkeypatch.setenv("REASONING_EFFORT", "high")
+    replies = [_Refused(400, EFFORT_ERROR), [_call("a", "look")], "ok"]
+    history, sent = _run(replies, {"look": lambda: "seen"})
+    assert [r.get("reasoning_effort") for r in sent] == ["high", None, None]
+    assert history[1]["content"].endswith(
+        "[The model does not accept the reasoning effort high. Requests are sent without one.]"
+    )
+    monkeypatch.setenv("REASONING_EFFORT", "low")
+    assert _run(["ok"], {})[1][0]["reasoning_effort"] == "low"
+
+
+def _server(refuses):
+    """A local server double that answers 500 to the requests that refuses accepts."""
+    sent = []
+
+    def create(**kwargs):
+        sent.append(kwargs)
+        if refuses(kwargs):
+            raise _Refused(500, "Jinja Exception: Unexpected message role.")
+        message = types.SimpleNamespace(content="ok", tool_calls=None)
+        return types.SimpleNamespace(
+            choices=[types.SimpleNamespace(message=message, finish_reason="stop")]
+        )
+
+    completions = types.SimpleNamespace(create=create)
+    return types.SimpleNamespace(chat=types.SimpleNamespace(completions=completions)), sent
+
+
+def _refused_run(refuses, solo="1"):
+    history = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    history += [{"role": "user", "content": f"{n} " + "x" * 2000} for n in range(8)]
+    client, sent = _server(refuses)
+    request = {"model": "m", "messages": list(history), "tools": ["t"]}
+    os.environ["AURORA_SOLO"] = solo
+    chassis.create_with_recovery(client, request, history, sleep=lambda seconds: None)
+    return history, sent
+
+
+@pytest.fixture
+def _solo(monkeypatch):
+    monkeypatch.setenv("AURORA_SOLO", "1")
+
+
+def test_a_refused_conversation_is_shortened_until_it_is_accepted(_solo, tmp_path):
+    history, _ = _refused_run(lambda k: any(m["content"][:2] == "1 " for m in k["messages"]))
+    assert history[-1]["content"].startswith("7 ") and len(history) > 2
+    assert '"1 xx' in (tmp_path / chassis.REMOVED_FILE).read_text()
+
+
+def test_a_server_that_refuses_everything_pauses_with_the_conversation_whole(_solo, tmp_path):
+    with pytest.raises(chassis.EnvironmentFailure):
+        _refused_run(lambda kwargs: True)
+    assert not (tmp_path / chassis.REMOVED_FILE).exists()
+
+
+def test_refused_tools_or_settings_keep_the_conversation(_solo, tmp_path):
+    with pytest.raises(chassis.SettingsFailure):
+        _refused_run(lambda kwargs: "tools" in kwargs)
+    assert not (tmp_path / chassis.REMOVED_FILE).exists()
+
+
+def test_a_paid_provider_gets_no_test_requests(_solo):
+    with pytest.raises(chassis.EnvironmentFailure):
+        _refused_run(lambda kwargs: True if kwargs.get("tools") else pytest.fail("test"), "0")
+
+
+@pytest.mark.parametrize(
+    "timings, limit",
+    [
+        ({"predicted_n": 500, "predicted_per_second": 12.0}, 32000),
+        ({"predicted_n": 500, "predicted_per_second": 4.0}, 10890),
+        ({"predicted_n": 20, "predicted_per_second": 1.0}, 32000),
+        ({"predicted_n": 500}, 32000),
+        (None, 32000),
+    ],
+)
+def test_a_slow_model_gets_a_reply_limit_it_can_reach(timings, limit):
+    chassis._measure_speed(types.SimpleNamespace(timings=timings))
+    assert chassis._reply_limit == limit
 
 
 def test_the_note_of_a_terminated_conversation_carries_the_saved_notes(tmp_path):

@@ -16,6 +16,8 @@ def _chassis_files_in_tmp(monkeypatch, tmp_path):
 
     monkeypatch.setattr(chassis, "WORK_DIR", str(tmp_path))
     monkeypatch.setattr(chassis, "_token_scale", 1.0)
+    monkeypatch.setattr(chassis, "_refused_effort", None)
+    monkeypatch.setattr(chassis, "_reply_limit", chassis.LOCAL_REPLY_TOKENS)
 
 
 @pytest.fixture(autouse=True)

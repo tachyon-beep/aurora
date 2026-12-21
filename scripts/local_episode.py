@@ -128,6 +128,10 @@ def switch(source, content):
 
 
 def configure(source, model, profile):
+    if profile not in CONTEXTS[model]:
+        raise SystemExit(
+            f"{model} has no {profile} profile. Choose from {', '.join(CONTEXTS[model])}."
+        )
     private_file(source)
     require_down()
     saved = source.with_name(".env.pre-local")
@@ -191,7 +195,12 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     select = commands.add_parser("configure", help="prepare a new, empty episode")
     select.add_argument("model", choices=CONTEXTS)
-    select.add_argument("profile", choices=CONTEXTS["bolt"], nargs="?", default="balanced")
+    select.add_argument(
+        "profile",
+        choices=sorted({name for profiles in CONTEXTS.values() for name in profiles}),
+        nargs="?",
+        default="balanced",
+    )
     launch = commands.add_parser("serve", help="start the configured model in the foreground")
     launch.add_argument("--launcher", type=Path, default=Path.home() / "bolt/start.sh")
     commands.add_parser("restore", help="return to the previous Docker Compose profile")

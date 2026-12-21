@@ -60,7 +60,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      backoff and exit 44 (a 402, an exhaustion message, or a 401 for a missing or revoked key); an
      invalid model falls back to the environment default; an incomplete turn (a reply cut off
      by length or a content filter, or no assistant choice) is discarded unexecuted and retried
-     twice, and a local solo model that keeps hitting the length limit is then asked with half the
+     twice, and a local solo model that hits the length limit three times is then asked with half the
      conversation each time; an uncertain delivery, which may already be charged, is retried twice
      and then pauses (44) only for a local solo model and otherwise ends the incarnation; unrepairable requests end the incarnation;
      nothing waits on the operator), and on an unrecoverable fault writes a factual synthetic tombstone, archives and
@@ -421,7 +421,14 @@ At startup the agent registers exactly ten tools, in this order: `read_file`, `w
   digits take about one token each on Qwen. The scale never goes below four characters to a token.
 - Every string that enters the conversation passes `_clean`, because one lone surrogate would make
   every later request fail. A tool that calls `sys.exit` returns an error; only 42 and 45 pass.
-- A local solo reply is limited to `LOCAL_REPLY_TOKENS` (32,000). Keep the recorder's local timeout
+- A reasoning effort the model refuses is dropped and the newest message says so. When a local
+  server keeps answering 400 or 500, `_locate_fault` sends two one-token requests to tell a broken
+  server (pause, 44) from refused tools or settings (exit 1, the recovery tiers, conversation kept)
+  and a refused conversation (halved until accepted, then ended).
+- The local recorder refuses requests unless `CONTEXT_WINDOW_TOKENS` fits in three quarters of the
+  server's context, so a server started too small is noticed instead of silently losing history.
+- A local solo reply is limited to `LOCAL_REPLY_TOKENS` (32,000), or less when the measured speed
+  could not reach that in time. Keep the recorder's local timeout
   (60 minutes) long enough to generate that many, or the timeout ends the reply and the same request
   is repeated. Qwen was measured at about 12 tokens a second on 2026-12-22.
 
