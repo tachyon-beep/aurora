@@ -15,23 +15,23 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from aurora_history import config
-from aurora_history.fixtures import build_fixture
-from aurora_history.indexer import Indexer
-from aurora_history.server import (
+from aurora_history import config  # noqa: E402
+from aurora_history.fixtures import build_fixture  # noqa: E402
+from aurora_history.indexer import Indexer  # noqa: E402
+from aurora_history.server import (  # noqa: E402
     BIND,
     DEFAULT_PORT,
     HostRuntime,
     make_server,
     start_background,
 )
-from aurora_history.sources import (
+from aurora_history.sources import (  # noqa: E402
     DirectorySource,
     Source,
 )
-from aurora_history.store import Store
-from aurora_history.summaries import DemoWriter, HttpWriter, Writer
-from aurora_history.worker import Worker, jobs_resume, jobs_retry, jobs_status
+from aurora_history.store import Store  # noqa: E402
+from aurora_history.summaries import DemoWriter, HttpWriter, Writer  # noqa: E402
+from aurora_history.worker import Worker, jobs_resume, jobs_retry, jobs_status  # noqa: E402
 
 INDEX_NAME = "index.sqlite"
 SEGMENTS_NAME = "segments"

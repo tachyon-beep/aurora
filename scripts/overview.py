@@ -7,11 +7,11 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
-from aurora_history.sources import DirectorySource
-from scripts import volume_images
-from scripts.build_compose import primary_model
-from scripts.build_console_seed import env_value, source_path
-from stage import data
+from aurora_history.sources import DirectorySource  # noqa: E402
+from scripts import volume_images  # noqa: E402
+from scripts.build_compose import primary_model  # noqa: E402
+from scripts.build_console_seed import env_value, source_path  # noqa: E402
+from stage import data  # noqa: E402
 
 
 def _env(name, default=""):

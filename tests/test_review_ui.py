@@ -294,10 +294,13 @@ def test_highlights_offer_a_distinct_story_when_the_roster_shows_the_last_reply(
 
 
 @pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
-@pytest.mark.parametrize("query,error,label", [
-    ("path=unknown", "directory_not_found", "This folder is unavailable."),
-    ("path=output&file=output%2Fold.txt", "file_not_found", "Back to folder"),
-])
+@pytest.mark.parametrize(
+    "query,error,label",
+    [
+        ("path=unknown", "directory_not_found", "This folder is unavailable."),
+        ("path=output&file=output%2Fold.txt", "file_not_found", "Back to folder"),
+    ],
+)
 def test_missing_file_browser_item_keeps_navigation(tmp_path, query, error, label):
     script = """
     window.fetch = async (url) => {
