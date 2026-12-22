@@ -93,7 +93,9 @@ def render_video() -> str:
         "until video_watch selects another.",
         f"in an hour, video_search and video_transcript give at most "
         f"{_hourly('VIDEO_TEXT_HOURLY_MAX')} answers together, video_still at most "
-        f"{_hourly('VIDEO_STILL_HOURLY_MAX')}, and video_watch at most {_hourly('VIDEO_HOURLY_MAX')}.",
+        f"{_hourly('VIDEO_STILL_HOURLY_MAX')}, and video_watch at most {_hourly('VIDEO_HOURLY_MAX')}. "
+        f"video_watch does not count the first {_hourly('VIDEO_MISSING_HOURLY_MAX')} ids in an hour "
+        "that have no available video.",
     )
 
 

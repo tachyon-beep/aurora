@@ -312,7 +312,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      media in dedicated workers with allowlisted environments. These workers share
      the diode container, including its filesystem, but inherit no speech key.
      Model calls stay on the recorder sockets. The video client applies the operator-side
-     `VIDEO_HOURLY_MAX`,
+     `VIDEO_HOURLY_MAX` (less the first `VIDEO_MISSING_HOURLY_MAX` ids with no video),
      `VIDEO_STILL_HOURLY_MAX` and `VIDEO_TEXT_HOURLY_MAX`, one count for all hosts, held in the
      service's own memory. It writes nothing that an outward-facing page renders. An agent can
      still pass something it read outward through a diode call. Ingested

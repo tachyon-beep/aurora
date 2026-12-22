@@ -75,6 +75,8 @@ def theatre(tmp_path, monkeypatch):
         asked.append(args)
         if args[:2] == ("watch", "-unavailab1"):
             raise OSError("media unavailable")
+        if args[:2] == ("watch", "nosuchvideo"):
+            return json.dumps(media_link.NO_VIDEO).encode()
         return replies.get(args[0], b"\xff\xd8frame")
 
     monkeypatch.setattr(media_link, "request", media)
@@ -319,10 +321,11 @@ def test_video_limits_and_failures_are_stated(theatre):
         answered, _, _ = recorder_diode.attach(request("video_watch"), reply(call))
         return answered["choices"][0]["message"]["aurora_results"]["c"]["text"]
 
-    assert watch("-unavailab1") == "video unavailable"
+    assert watch("nosuchvideo") == "video unavailable"
+    assert watch("-unavailab1") == video.SERVICE_FAILED
     assert watch("aaaaaaaaaaa").startswith("aaaaaaaaaaa is bound")
     assert watch("bbbbbbbbbbb").startswith("bbbbbbbbbbb is bound")
-    assert "is bound" not in watch("ccccccccccc") and len(theatre.asked) == 3
+    assert "is bound" not in watch("ccccccccccc") and len(theatre.asked) == 4
 
 
 def test_an_agents_own_video_tool_runs(theatre):

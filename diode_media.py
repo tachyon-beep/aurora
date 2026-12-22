@@ -49,9 +49,12 @@ class VideoHandler:
                 end = None if end is None else video.validated_offset(end, None)
                 return video.transcript(vid, start, end).encode()
             case ["watch", vid]:
-                binding = video.resolve_binding(video.validated_video_id(vid))
+                try:
+                    binding = video.resolve_binding(video.validated_video_id(vid))
+                except video.NoVideo:
+                    return json.dumps(media_link.NO_VIDEO).encode()
                 if binding is None:
-                    raise OSError("video unavailable")
+                    raise OSError("lookup failed")
                 self.binding = binding
                 return json.dumps(binding.duration).encode()
             case ["still", vid, seconds]:

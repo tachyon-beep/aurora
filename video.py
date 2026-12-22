@@ -300,6 +300,21 @@ YT_DLP = ("yt-dlp", "--ignore-config", "--no-plugin-dirs")
 RESOLVE_TIMEOUT_SECONDS = 60
 STILL_TIMEOUT_SECONDS = 120
 MAX_STDOUT_BYTES = 32 * 1024 * 1024
+MAX_ERROR_BYTES = 4096
+UNAVAILABLE = "video unavailable"
+SERVICE_FAILED = "the video service could not complete the call. the video may still be available."
+# The resolver's words for an id with no video to show. A refusal that asks for a later try or
+# a sign-in check is about this service instead, and matches neither pattern as a whole.
+NO_VIDEO = re.compile(
+    r"\b(?:this video is (?:unavailable|private|not available)|video unavailable|private video"
+    r"|this video has been removed)\b",
+    re.IGNORECASE,
+)
+TRY_LATER = re.compile(r"try again later|rate.?limit|not a bot", re.IGNORECASE)
+
+
+class NoVideo(OSError):
+    """The id has no available video, as opposed to a lookup that failed."""
 
 
 def _kill_and_reap(process):
@@ -321,14 +336,15 @@ def _kill_and_reap(process):
         process.wait(timeout=5)
     except Exception:
         pass
-    try:
-        if process.stdout is not None:
-            process.stdout.close()
-    except Exception:
-        pass
+    for pipe in (process.stdout, process.stderr):
+        try:
+            if pipe is not None:
+                pipe.close()
+        except Exception:
+            pass
 
 
-def run_binary(args, timeout):
+def run_binary(args, timeout, errors=None):
     """Run an argument list, returning (returncode, stdout). Never raises.
 
     One subprocess is in flight at a time. Stdout is read incrementally up to
@@ -337,7 +353,8 @@ def run_binary(args, timeout):
     timeout or on exceeding the byte cap the process group is killed and the
     child waited on, and (-1, "") is returned; a leaked pid would eventually
     stop this service forking, and the restart that followed would reset the
-    in-memory allowances. Other commands discard stderr. Undecodable bytes from the child
+    in-memory allowances. The first MAX_ERROR_BYTES of stderr are added to the
+    errors list when one is given, and are discarded otherwise. Undecodable bytes from the child
     are replaced rather than raised, since third-party output (a video title,
     extractor metadata) arrives in an arbitrary encoding and a mangled byte
     must not crash the poll loop; any other failure is likewise swallowed
@@ -350,7 +367,11 @@ def run_binary(args, timeout):
         process = subprocess.Popen(
             list(args),
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT if args[0] == "ffmpeg" else subprocess.DEVNULL,
+            stderr=subprocess.STDOUT
+            if args[0] == "ffmpeg"
+            else subprocess.DEVNULL
+            if errors is None
+            else subprocess.PIPE,
             start_new_session=True,
         )
     except OSError:
@@ -358,19 +379,25 @@ def run_binary(args, timeout):
     try:
         deadline = time.monotonic() + timeout
         fd = process.stdout.fileno()
+        open_fds = [fd] if process.stderr is None else [fd, process.stderr.fileno()]
         chunks = []
+        complaint = b""
         total = 0
-        while True:
+        while open_fds:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 _kill_and_reap(process)
                 return -1, ""
-            ready, _, _ = select.select([fd], [], [], min(remaining, 1.0))
+            ready, _, _ = select.select(open_fds, [], [], min(remaining, 1.0))
             if not ready:
                 continue
-            chunk = os.read(fd, 65536)
+            chunk = os.read(ready[0], 65536)
             if not chunk:
-                break
+                open_fds.remove(ready[0])
+                continue
+            if ready[0] != fd:
+                complaint = (complaint + chunk)[:MAX_ERROR_BYTES]
+                continue
             total += len(chunk)
             if total > MAX_STDOUT_BYTES:
                 _kill_and_reap(process)
@@ -382,10 +409,37 @@ def run_binary(args, timeout):
             _kill_and_reap(process)
             return -1, ""
         process.stdout.close()
+        if process.stderr is not None:
+            process.stderr.close()
+            errors.append(complaint.decode("utf-8", errors="replace"))
     except Exception:
         _kill_and_reap(process)
         return -1, ""
     return process.returncode, b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def look_up(args):
+    """The JSON object a yt-dlp lookup prints, or None after logging why there is none.
+
+    Raises NoVideo when the answer is that the id has no available video.
+    """
+    errors = []
+    code, out = run_binary([*YT_DLP, *args], timeout=RESOLVE_TIMEOUT_SECONDS, errors=errors)
+    reason = "".join(errors).strip()
+    if code == 0 and out.strip():
+        try:
+            payload = json.loads(out)
+        except (ValueError, RecursionError):
+            payload = None
+        if isinstance(payload, dict):
+            return payload
+        reason = "unexpected output"
+    # Signed media URLs stay out of the log, and one failure is one line of it.
+    logged = ascii(re.sub(r"https?://\S+", "[url]", reason)[:300])
+    print(f"video lookup failed: exit {code}, {logged}", file=sys.stderr, flush=True)
+    if NO_VIDEO.search(reason) and not TRY_LATER.search(reason):
+        raise NoVideo(UNAVAILABLE)
+    return None
 
 
 SEARCH_RESULT_COUNT = 10
@@ -460,21 +514,9 @@ def search(query):
         text = validated_query(query)
     except ValueError as e:
         return f"invalid query: {e}"
-    code, out = run_binary(
-        [
-            *YT_DLP,
-            "--dump-single-json",
-            "--flat-playlist",
-            "--no-warnings",
-            f"ytsearch{SEARCH_RESULT_COUNT}:{text}",
-        ],
-        timeout=RESOLVE_TIMEOUT_SECONDS,
-    )
-    if code != 0 or not out.strip():
-        return "search unavailable"
-    try:
-        payload = json.loads(out)
-    except (ValueError, RecursionError):
+    query = f"ytsearch{SEARCH_RESULT_COUNT}:{text}"
+    payload = look_up(["--dump-single-json", "--flat-playlist", "--no-warnings", query])
+    if payload is None:
         return "search unavailable"
     lines = search_lines(payload)
     if not lines:
@@ -545,22 +587,10 @@ def _fetch_caption(url):
 
 
 def _transcript_payload(video_id):
-    """Metadata plus caption events for a video, or None when unavailable."""
-    code, out = run_binary(
-        [
-            *YT_DLP,
-            "--dump-single-json",
-            "--skip-download",
-            "--no-warnings",
-            f"https://www.youtube.com/watch?v={video_id}",
-        ],
-        timeout=RESOLVE_TIMEOUT_SECONDS,
-    )
-    if code != 0 or not out.strip():
-        return None
-    try:
-        payload = json.loads(out)
-    except (ValueError, RecursionError):
+    """Metadata plus caption events for a video, or None when the lookup failed."""
+    address = f"https://www.youtube.com/watch?v={video_id}"
+    payload = look_up(["--dump-single-json", "--skip-download", "--no-warnings", address])
+    if payload is None:
         return None
     track = _caption_track(payload)
     if track is None:
@@ -611,9 +641,12 @@ def transcript(video_id, start, end):
         vid = validated_video_id(video_id)
     except ValueError as e:
         return f"invalid video id: {e}"
-    payload = _transcript_payload(vid)
+    try:
+        payload = _transcript_payload(vid)
+    except NoVideo:
+        return UNAVAILABLE
     if payload is None:
-        return "video unavailable"
+        return SERVICE_FAILED
     lines = transcript_lines(payload, start, end)
     if not lines:
         return "no transcript available"
@@ -681,7 +714,9 @@ STILL_FORMAT_SELECTOR = "best[height<=720]/bv*[height<=720]/best/bv*"
 
 
 def resolve_binding(video_id):
-    """Resolve a video to its duration and media manifest; None when unavailable.
+    """Resolve a video to its duration and media manifest; None when the lookup failed.
+
+    Raises NoVideo when the id has no available video.
 
     yt-dlp returns a manifest URL without transferring media. The video id is
     validated first, since it is composed directly into the watch URL passed
@@ -693,25 +728,17 @@ def resolve_binding(video_id):
         vid = validated_video_id(video_id)
     except ValueError:
         return None
-    code, out = run_binary(
+    payload = look_up(
         [
-            *YT_DLP,
             "--dump-single-json",
             "--skip-download",
             "--no-warnings",
             "-f",
             STILL_FORMAT_SELECTOR,
             f"https://www.youtube.com/watch?v={vid}",
-        ],
-        timeout=RESOLVE_TIMEOUT_SECONDS,
+        ]
     )
-    if code != 0 or not out.strip():
-        return None
-    try:
-        payload = json.loads(out)
-    except (ValueError, RecursionError):
-        return None
-    if not isinstance(payload, dict):
+    if payload is None:
         return None
     manifest = payload.get("url")
     if not isinstance(manifest, str) or not manifest:
@@ -811,7 +838,10 @@ def capture_still(binding, seconds, now):
     needs_refresh = binding.manifest is None or now - binding.resolved_at > MANIFEST_TTL_SECONDS
     for attempt in range(2):
         if needs_refresh:
-            refreshed = resolve_binding(binding.video_id)
+            try:
+                refreshed = resolve_binding(binding.video_id)
+            except NoVideo:
+                refreshed = None
             if refreshed is None:
                 return None, binding
             binding = refreshed
@@ -881,7 +911,7 @@ UNKNOWN_COMMAND = "unknown command: {name}"
 class ServiceState:
     """The in-memory state one call carries into the next.
 
-    binding is the currently bound video, if any. The three histories are
+    binding is the currently bound video, if any. The histories are
     the rolling-window allowance counters check_rate_limit reads and writes.
     They live only in this process's memory and are lost on restart -- an
     operator action, not one the agent can reach.
@@ -889,6 +919,7 @@ class ServiceState:
 
     binding: "Binding | None" = None
     video_history: list = field(default_factory=list)
+    missing_history: list = field(default_factory=list)
     still_history: list = field(default_factory=list)
     text_history: list = field(default_factory=list)
     media_socket: str | None = None
@@ -969,13 +1000,22 @@ def handle_command(command, state, now=None, files=None):
         state.video_history = history
         if not allowed:
             return rate_limited_message("video", limit, history, now, BUDGET_WINDOW), state
-        if state.media_socket:
-            duration = json.loads(media_link.request(state.media_socket, "watch", vid))
-            binding = Binding(vid, _valid_duration(duration), None, now)
-        else:
-            binding = resolve_binding(vid)
+        try:
+            if state.media_socket:
+                duration = json.loads(media_link.request(state.media_socket, "watch", vid))
+                if duration == media_link.NO_VIDEO:
+                    raise NoVideo(UNAVAILABLE)
+                binding = Binding(vid, _valid_duration(duration), None, now)
+            else:
+                binding = resolve_binding(vid)
+        except NoVideo:
+            # The first few ids without a video in an hour leave the watch allowance as it was.
+            free = diode_calls.hourly_limit("VIDEO_MISSING_HOURLY_MAX")
+            if check_rate_limit(state.missing_history, now, free, BUDGET_WINDOW)[0]:
+                state.video_history.pop()
+            return UNAVAILABLE, state
         if binding is None:
-            return "video unavailable", state
+            return SERVICE_FAILED, state
         state.binding = binding
         return f"{vid} is bound; {duration_phrase(binding.duration)}", state
 
@@ -1023,7 +1063,7 @@ class CallDesk:
             text, self.state = handle_command(command, self.state, files=files)
         except (OSError, ValueError) as e:
             print(f"video call failed: {type(e).__name__}", file=sys.stderr, flush=True)
-            text = "video unavailable"
+            text = SERVICE_FAILED
         return diode_calls.answered(name, command, text, files)
 
 

@@ -5,6 +5,8 @@ import subprocess
 
 import pytest
 
+import diode_calls
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -220,13 +222,13 @@ def test_the_video_service_publishes_no_ports():
 
 def test_the_ceilings_are_operator_side():
     block = service_block("video")
-    for name in ("VIDEO_HOURLY_MAX", "VIDEO_STILL_HOURLY_MAX", "VIDEO_TEXT_HOURLY_MAX"):
+    for name in diode_calls.HOURLY_LIMITS.keys() - {"DIODE_HOURLY_MAX", "SPEECH_HOURLY_MAX"}:
         assert name in block
 
 
 def test_env_example_documents_the_ceilings():
     text = read(".env.example")
-    for name in ("VIDEO_HOURLY_MAX", "VIDEO_STILL_HOURLY_MAX", "VIDEO_TEXT_HOURLY_MAX"):
+    for name in diode_calls.HOURLY_LIMITS.keys() - {"DIODE_HOURLY_MAX", "SPEECH_HOURLY_MAX"}:
         assert name in text
 
 

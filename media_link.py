@@ -9,6 +9,8 @@ VIDEO_SOCKET = "/diode_video/media.sock"
 REQUEST_LIMIT = 4096
 RESPONSE_LIMIT = 16 * 1024 * 1024
 LENGTH = struct.Struct("!I")
+# The answer to a watch request in place of a duration.
+NO_VIDEO = "no video"
 
 
 def request(path, *args):

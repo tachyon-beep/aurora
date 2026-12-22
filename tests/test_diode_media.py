@@ -143,3 +143,19 @@ def test_worker_environment_is_allowlisted(monkeypatch):
     common = {"PATH", "HOME", "XDG_CACHE_HOME"}
     assert set(diode_start.worker_env("video")) == common | {"VIDEO_DIR"}
     assert set(diode_start.worker_env("camera")) == common | {"SENSE_FEEDS"}
+
+
+def test_the_worker_reports_an_id_without_a_video_and_keeps_failures_apart(monkeypatch):
+    def resolve(vid):
+        if vid == "nosuchvideo":
+            raise video.NoVideo("video unavailable")
+        return None
+
+    monkeypatch.setattr(video, "resolve_binding", resolve)
+    with worker(diode_media.VideoHandler()) as path:
+        state = video.ServiceState(media_socket=path)
+        assert video.handle_command("watch nosuchvideo", state)[0] == "video unavailable"
+        assert state.video_history == [] and state.binding is None
+        with pytest.raises(OSError, match="media unavailable"):
+            video.handle_command("watch aaaaaaaaaaa", state)
+        assert len(state.video_history) == 1

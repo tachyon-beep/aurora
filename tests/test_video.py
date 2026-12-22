@@ -409,7 +409,7 @@ def test_search_lines_skip_entries_with_no_id():
 
 
 def test_search_refuses_an_invalid_query_without_running_anything(monkeypatch):
-    def explode(args, timeout):
+    def explode(args, timeout, errors=None):
         raise AssertionError("no subprocess for an invalid query")
 
     monkeypatch.setattr(video, "run_binary", explode)
@@ -420,7 +420,7 @@ def test_search_refuses_an_invalid_query_without_running_anything(monkeypatch):
 def test_search_passes_the_query_as_one_argument(monkeypatch):
     seen = {}
 
-    def fake(args, timeout):
+    def fake(args, timeout, errors=None):
         seen["args"] = args
         return 0, _json.dumps({"entries": []})
 
@@ -431,13 +431,13 @@ def test_search_passes_the_query_as_one_argument(monkeypatch):
 
 
 def test_search_reports_a_failed_resolve_factually(monkeypatch):
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (-1, ""))
+    monkeypatch.setattr(video, "run_binary", lambda args, timeout, errors=None: (-1, ""))
     assert video.search("tide pools") == "search unavailable"
 
 
 def test_search_reports_no_results_factually(monkeypatch):
     monkeypatch.setattr(
-        video, "run_binary", lambda args, timeout: (0, _json.dumps({"entries": []}))
+        video, "run_binary", lambda args, timeout, errors=None: (0, _json.dumps({"entries": []}))
     )
     assert video.search("tide pools") == "no results"
 
@@ -446,7 +446,7 @@ def test_search_tolerates_deeply_nested_json(monkeypatch):
     # json.loads on pathologically nested input raises RecursionError, a
     # RuntimeError subclass that a bare "except ValueError" does not catch.
     nested = "[" * 100_000 + "]" * 100_000
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (0, nested))
+    monkeypatch.setattr(video, "run_binary", lambda args, timeout, errors=None: (0, nested))
     assert video.search("tide pools") == "search unavailable"
 
 
@@ -573,7 +573,7 @@ def test_fetch_caption_tolerates_a_truncated_response(monkeypatch):
 
 
 def test_transcript_refuses_an_invalid_id_without_running_anything(monkeypatch):
-    def explode(args, timeout):
+    def explode(args, timeout, errors=None):
         raise AssertionError("no subprocess for an invalid id")
 
     monkeypatch.setattr(video, "run_binary", explode)
@@ -583,7 +583,7 @@ def test_transcript_refuses_an_invalid_id_without_running_anything(monkeypatch):
 
 def test_transcript_reports_absence_factually(monkeypatch):
     monkeypatch.setattr(
-        video, "run_binary", lambda args, timeout: (0, _json.dumps({"duration": 10}))
+        video, "run_binary", lambda args, timeout, errors=None: (0, _json.dumps({"duration": 10}))
     )
     text = video.transcript("dQw4w9WgXcQ", None, None)
     assert text == "no transcript available"
@@ -591,7 +591,7 @@ def test_transcript_reports_absence_factually(monkeypatch):
 
 def test_transcript_payload_tolerates_deeply_nested_json(monkeypatch):
     nested = "[" * 100_000 + "]" * 100_000
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (0, nested))
+    monkeypatch.setattr(video, "run_binary", lambda args, timeout, errors=None: (0, nested))
     assert video._transcript_payload("dQw4w9WgXcQ") is None
 
 
@@ -616,7 +616,9 @@ def _binding(now=1000.0, manifest="https://r1.googlevideo.com/videoplayback"):
 
 def test_resolve_binding_returns_id_duration_and_manifest(monkeypatch):
     payload = {"duration": 600, "url": "https://r1.googlevideo.com/videoplayback"}
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (0, _json.dumps(payload)))
+    monkeypatch.setattr(
+        video, "run_binary", lambda args, timeout, errors=None: (0, _json.dumps(payload))
+    )
     binding = video.resolve_binding("dQw4w9WgXcQ")
     assert binding.video_id == "dQw4w9WgXcQ"
     assert binding.duration == 600
@@ -624,7 +626,7 @@ def test_resolve_binding_returns_id_duration_and_manifest(monkeypatch):
 
 
 def test_resolve_binding_returns_none_when_unavailable(monkeypatch):
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (-1, ""))
+    monkeypatch.setattr(video, "run_binary", lambda args, timeout, errors=None: (-1, ""))
     assert video.resolve_binding("dQw4w9WgXcQ") is None
 
 
@@ -676,7 +678,7 @@ def test_still_path_refuses_hostile_seconds_that_would_escape_stills_dir(volume,
 def test_capture_still_returns_none_for_hostile_seconds_without_running_anything(
     volume, monkeypatch, hostile_seconds
 ):
-    def explode(args, timeout):
+    def explode(args, timeout, errors=None):
         raise AssertionError("no subprocess for a malformed offset")
 
     monkeypatch.setattr(video, "run_binary", explode)
@@ -686,7 +688,7 @@ def test_capture_still_returns_none_for_hostile_seconds_without_running_anything
 
 
 def test_capture_still_refuses_a_manifest_that_fails_validation(volume, monkeypatch):
-    def explode(args, timeout):
+    def explode(args, timeout, errors=None):
         raise AssertionError("ffmpeg must not run on an invalid manifest")
 
     monkeypatch.setattr(video, "run_binary", explode)
@@ -698,7 +700,7 @@ def test_capture_still_refuses_a_manifest_that_fails_validation(volume, monkeypa
 def test_capture_still_passes_the_protocol_allow_list(volume, monkeypatch):
     seen = {}
 
-    def fake(args, timeout):
+    def fake(args, timeout, errors=None):
         seen["args"] = args
         open(args[-1], "wb").write(b"jpegbytes")
         return 0, ""
@@ -715,7 +717,7 @@ def test_capture_still_passes_the_protocol_allow_list(volume, monkeypatch):
 def test_capture_still_seeks_before_the_input(volume, monkeypatch):
     seen = {}
 
-    def fake(args, timeout):
+    def fake(args, timeout, errors=None):
         seen["args"] = args
         open(args[-1], "wb").write(b"jpegbytes")
         return 0, ""
@@ -747,7 +749,7 @@ def test_an_expired_manifest_is_re_resolved_without_charging(volume, monkeypatch
     monkeypatch.setattr(video, "classify_manifest", fake_classify)
     monkeypatch.setattr(video, "_reencode", lambda path: True)
 
-    def fake(args, timeout):
+    def fake(args, timeout, errors=None):
         open(args[-1], "wb").write(b"jpegbytes")
         return 0, ""
 
@@ -764,7 +766,7 @@ def test_an_expired_manifest_is_re_resolved_without_charging(volume, monkeypatch
 
 def test_capture_still_returns_none_when_ffmpeg_fails(volume, monkeypatch):
     monkeypatch.setattr(video, "classify_manifest", lambda url, **kw: (True, ""))
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (-1, ""))
+    monkeypatch.setattr(video, "run_binary", lambda args, timeout, errors=None: (-1, ""))
     path, binding = video.capture_still(_binding(), 120, now=1000.0)
     assert path is None
 
@@ -775,7 +777,7 @@ def test_capture_still_removes_a_partial_file_when_ffmpeg_fails(volume, monkeypa
     # a captured frame may be left on the volume.
     monkeypatch.setattr(video, "classify_manifest", lambda url, **kw: (True, ""))
 
-    def fake(args, timeout):
+    def fake(args, timeout, errors=None):
         open(args[-1], "wb").write(b"partial")
         return -1, ""
 
@@ -788,7 +790,7 @@ def test_capture_still_removes_a_partial_file_when_ffmpeg_fails(volume, monkeypa
 def test_capture_still_removes_the_file_when_reencode_fails(volume, monkeypatch):
     monkeypatch.setattr(video, "classify_manifest", lambda url, **kw: (True, ""))
 
-    def fake(args, timeout):
+    def fake(args, timeout, errors=None):
         open(args[-1], "wb").write(b"not a real jpeg")
         return 0, ""
 
@@ -804,7 +806,7 @@ def test_capture_still_end_to_end_produces_a_real_jpeg(volume, monkeypatch):
     # _reencode runs for real, exercising the whole capture path.
     monkeypatch.setattr(video, "classify_manifest", lambda url, **kw: (True, ""))
 
-    def fake(args, timeout):
+    def fake(args, timeout, errors=None):
         _Image.new("RGB", (50, 50), "purple").save(args[-1], "JPEG")
         return 0, ""
 
@@ -819,7 +821,7 @@ def test_capture_still_end_to_end_produces_a_real_jpeg(volume, monkeypatch):
 
 
 def test_resolve_binding_refuses_an_invalid_video_id_without_running_anything(monkeypatch):
-    def explode(args, timeout):
+    def explode(args, timeout, errors=None):
         raise AssertionError("no subprocess for an invalid id")
 
     monkeypatch.setattr(video, "run_binary", explode)
@@ -827,37 +829,47 @@ def test_resolve_binding_refuses_an_invalid_video_id_without_running_anything(mo
 
 
 def test_resolve_binding_returns_none_when_the_payload_is_not_an_object(monkeypatch):
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (0, _json.dumps([1, 2, 3])))
+    monkeypatch.setattr(
+        video, "run_binary", lambda args, timeout, errors=None: (0, _json.dumps([1, 2, 3]))
+    )
     assert video.resolve_binding("dQw4w9WgXcQ") is None
 
 
 def test_resolve_binding_tolerates_deeply_nested_json(monkeypatch):
     nested = "[" * 100_000 + "]" * 100_000
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (0, nested))
+    monkeypatch.setattr(video, "run_binary", lambda args, timeout, errors=None: (0, nested))
     assert video.resolve_binding("dQw4w9WgXcQ") is None
 
 
 def test_resolve_binding_returns_none_when_the_manifest_url_is_missing(monkeypatch):
     payload = {"duration": 600}
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (0, _json.dumps(payload)))
+    monkeypatch.setattr(
+        video, "run_binary", lambda args, timeout, errors=None: (0, _json.dumps(payload))
+    )
     assert video.resolve_binding("dQw4w9WgXcQ") is None
 
 
 def test_resolve_binding_returns_none_when_the_manifest_url_is_not_a_string(monkeypatch):
     payload = {"duration": 600, "url": 12345}
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (0, _json.dumps(payload)))
+    monkeypatch.setattr(
+        video, "run_binary", lambda args, timeout, errors=None: (0, _json.dumps(payload))
+    )
     assert video.resolve_binding("dQw4w9WgXcQ") is None
 
 
 def test_resolve_binding_returns_none_when_the_manifest_url_is_empty(monkeypatch):
     payload = {"duration": 600, "url": ""}
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (0, _json.dumps(payload)))
+    monkeypatch.setattr(
+        video, "run_binary", lambda args, timeout, errors=None: (0, _json.dumps(payload))
+    )
     assert video.resolve_binding("dQw4w9WgXcQ") is None
 
 
 def test_resolve_binding_tolerates_a_missing_duration(monkeypatch):
     payload = {"url": "https://r1.googlevideo.com/videoplayback"}
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (0, _json.dumps(payload)))
+    monkeypatch.setattr(
+        video, "run_binary", lambda args, timeout, errors=None: (0, _json.dumps(payload))
+    )
     binding = video.resolve_binding("dQw4w9WgXcQ")
     assert binding is not None
     assert binding.duration is None
@@ -865,7 +877,9 @@ def test_resolve_binding_tolerates_a_missing_duration(monkeypatch):
 
 def test_resolve_binding_tolerates_a_non_numeric_duration(monkeypatch):
     payload = {"duration": "not a number", "url": "https://r1.googlevideo.com/videoplayback"}
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (0, _json.dumps(payload)))
+    monkeypatch.setattr(
+        video, "run_binary", lambda args, timeout, errors=None: (0, _json.dumps(payload))
+    )
     binding = video.resolve_binding("dQw4w9WgXcQ")
     assert binding.duration is None
 
@@ -875,7 +889,9 @@ def test_resolve_binding_tolerates_an_oversized_duration(monkeypatch):
     # within Python's int-to-string digit limit (unlike the next test): the
     # rest of the payload is still usable, so only the field degrades.
     payload = {"duration": 10**500, "url": "https://r1.googlevideo.com/videoplayback"}
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (0, _json.dumps(payload)))
+    monkeypatch.setattr(
+        video, "run_binary", lambda args, timeout, errors=None: (0, _json.dumps(payload))
+    )
     binding = video.resolve_binding("dQw4w9WgXcQ")
     assert binding is not None
     assert binding.duration is None
@@ -887,24 +903,30 @@ def test_resolve_binding_returns_none_for_a_duration_past_the_parse_limit(monkey
     # than one field, and must still not crash resolution. The literal is
     # built by character repetition, since str(10**5000) itself would raise.
     text = '{"duration": ' + ("9" * 5000) + ', "url": "https://r1.googlevideo.com/videoplayback"}'
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (0, text))
+    monkeypatch.setattr(video, "run_binary", lambda args, timeout, errors=None: (0, text))
     assert video.resolve_binding("dQw4w9WgXcQ") is None
 
 
 def test_resolve_binding_tolerates_a_non_finite_duration(monkeypatch):
     payload = {"duration": float("nan"), "url": "https://r1.googlevideo.com/videoplayback"}
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (0, _json.dumps(payload)))
+    monkeypatch.setattr(
+        video, "run_binary", lambda args, timeout, errors=None: (0, _json.dumps(payload))
+    )
     binding = video.resolve_binding("dQw4w9WgXcQ")
     assert binding.duration is None
     payload["duration"] = float("inf")
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (0, _json.dumps(payload)))
+    monkeypatch.setattr(
+        video, "run_binary", lambda args, timeout, errors=None: (0, _json.dumps(payload))
+    )
     binding = video.resolve_binding("dQw4w9WgXcQ")
     assert binding.duration is None
 
 
 def test_resolve_binding_tolerates_a_negative_duration(monkeypatch):
     payload = {"duration": -5, "url": "https://r1.googlevideo.com/videoplayback"}
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (0, _json.dumps(payload)))
+    monkeypatch.setattr(
+        video, "run_binary", lambda args, timeout, errors=None: (0, _json.dumps(payload))
+    )
     binding = video.resolve_binding("dQw4w9WgXcQ")
     assert binding.duration is None
 
@@ -1092,11 +1114,11 @@ def test_transcript_accepts_a_window(volume, monkeypatch):
 
 
 def test_a_failed_resolve_still_charges(volume, monkeypatch):
-    # Charging is at dispatch: a well-formed id that proves unavailable spends.
+    # Charging is at dispatch: a lookup that fails here spends.
     monkeypatch.setattr(video, "resolve_binding", lambda vid: None)
     text, state = video.handle_command("watch dQw4w9WgXcQ", _state())
     assert len(state.video_history) == 1
-    assert "unavailable" in text
+    assert text == video.SERVICE_FAILED
 
 
 # help and state
@@ -1384,7 +1406,7 @@ def test_watch_reports_a_known_duration_in_seconds(volume, monkeypatch):
 def test_resolve_binding_uses_default_player_clients(monkeypatch):
     seen = {}
 
-    def fake_run(argv, timeout):
+    def fake_run(argv, timeout, errors=None):
         seen["argv"] = argv
         return 0, '{"url": "https://example.com/m", "duration": 60}'
 
@@ -1452,7 +1474,7 @@ def test_capture_still_works_outside_the_volume_and_publishes_one_file(volume, m
     monkeypatch.setattr(video, "classify_manifest", lambda url, **kw: (True, ""))
     seen = {}
 
-    def fake(args, timeout):
+    def fake(args, timeout, errors=None):
         seen["target"] = args[-1]
         _Image.new("RGB", (20, 20), "teal").save(args[-1], "JPEG")
         return 0, ""
@@ -1472,7 +1494,7 @@ def test_capture_still_never_opens_a_planted_name_in_the_volume(volume, monkeypa
     monkeypatch.setattr(video, "still_path", lambda vid, s: str(volume / "stills" / "fixed.jpg"))
     _os.mkfifo(str(volume / "stills" / "fixed.jpg"))
 
-    def fake(args, timeout):
+    def fake(args, timeout, errors=None):
         _Image.new("RGB", (20, 20), "teal").save(args[-1], "JPEG")
         return 0, ""
 
@@ -1490,7 +1512,7 @@ def test_capture_still_removes_its_private_directory_on_failure(volume, monkeypa
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     monkeypatch.setattr(video.tempfile, "tempdir", str(scratch))
-    monkeypatch.setattr(video, "run_binary", lambda args, timeout: (-1, ""))
+    monkeypatch.setattr(video, "run_binary", lambda args, timeout, errors=None: (-1, ""))
     path, _ = video.capture_still(_binding(), 120, now=1000.0)
     assert path is None
     assert list(scratch.iterdir()) == []
@@ -1531,7 +1553,7 @@ def test_capture_still_does_not_publish_through_a_directory_swapped_during_ffmpe
     target = _plant_agent_work(tmp_path, "midstill")
     monkeypatch.setattr(video, "classify_manifest", lambda url, **kw: (True, ""))
 
-    def fake(args, timeout):
+    def fake(args, timeout, errors=None):
         _os.rmdir(video.STILLS_DIR)
         _os.symlink(str(target), video.STILLS_DIR)
         _Image.new("RGB", (20, 20), "teal").save(args[-1], "JPEG")
@@ -1581,7 +1603,7 @@ def test_still_replaces_a_rejected_signed_url_once(volume, monkeypatch, second_f
         resolved.append(vid)
         return fresh
 
-    def decode(args, timeout):
+    def decode(args, timeout, errors=None):
         url = args[args.index("-i") + 1]
         if url == old.manifest or second_forbidden:
             return 8, "Server returned 403 Forbidden"
@@ -1601,3 +1623,89 @@ def test_still_replaces_a_rejected_signed_url_once(volume, monkeypatch, second_f
     assert resolved == [old.video_id]
     assert bool(path) == (not second_forbidden)
     assert binding.manifest == (None if second_forbidden else fresh.manifest)
+
+
+def _refuse(monkeypatch, message, code=1):
+    def fake(args, timeout, errors=None):
+        errors.append(message)
+        return code, "null\n"
+
+    monkeypatch.setattr(video, "run_binary", fake)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "ERROR: [youtube] aaaaaaaaaaa: This video is unavailable",
+        "ERROR: [youtube] aaaaaaaaaaa: Video unavailable. This video is private",
+        "ERROR: [youtube] aaaaaaaaaaa: Private video. Sign in if you have been granted access",
+    ],
+)
+def test_an_id_without_a_video_is_told_apart(monkeypatch, message):
+    _refuse(monkeypatch, message)
+    with pytest.raises(video.NoVideo):
+        video.resolve_binding("aaaaaaaaaaa")
+    assert video.transcript("aaaaaaaaaaa", None, None) == "video unavailable"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "ERROR: [youtube] aaaaaaaaaaa: Unable to download API page: name resolution",
+        "ERROR: [youtube] aaaaaaaaaaa: Sign in to confirm you're not a bot",
+        "ERROR: Video unavailable. This content isn't available, try again later.",
+        "ERROR: [youtube] aaaaaaaaaaa: Requested format is not available",
+        "",
+    ],
+)
+def test_a_failed_lookup_does_not_blame_the_video(monkeypatch, message):
+    _refuse(monkeypatch, message)
+    assert video.resolve_binding("aaaaaaaaaaa") is None
+    assert video.transcript("aaaaaaaaaaa", None, None) == video.SERVICE_FAILED
+
+
+def test_the_reason_is_one_log_line_without_addresses(monkeypatch, capfd):
+    _refuse(monkeypatch, "ERROR: refused\nhttps://media.example/x?sig=secret " + "x" * 5000)
+    assert video.resolve_binding("aaaaaaaaaaa") is None
+    log = capfd.readouterr().err
+    assert log.startswith("video lookup failed: exit 1, 'ERROR: refused") and log.count("\n") == 1
+    assert "secret" not in log and "[url]" in log and len(log) < 400
+
+
+def test_run_binary_keeps_a_bounded_complaint_apart_from_the_output():
+    script = (
+        "import sys; sys.stderr.write('first '); sys.stderr.flush();"
+        "sys.stderr.write('x' * 1000000); print('payload'); raise SystemExit(1)"
+    )
+    errors = []
+    code, out = video.run_binary([_sys.executable, "-c", script], timeout=20, errors=errors)
+    assert (code, out.strip()) == (1, "payload")
+    assert errors[0].startswith("first ") and len(errors[0]) == video.MAX_ERROR_BYTES
+
+
+def test_the_first_ids_without_a_video_are_not_counted(volume, monkeypatch):
+    monkeypatch.setenv("VIDEO_HOURLY_MAX", "1")
+    monkeypatch.setenv("VIDEO_MISSING_HOURLY_MAX", "2")
+    found = {"ccccccccccc": video.Binding("ccccccccccc", 60, "m", 0)}
+
+    def resolve(vid):
+        if vid not in found:
+            raise video.NoVideo("video unavailable")
+        return found[vid]
+
+    monkeypatch.setattr(video, "resolve_binding", resolve)
+    state = _state()
+    for vid in ("aaaaaaaaaaa", "bbbbbbbbbbb"):
+        text, state = video.handle_command(f"watch {vid}", state, now=100.0)
+        assert text == "video unavailable" and state.video_history == []
+    first_two = video.ServiceState(missing_history=list(state.missing_history))
+    assert video.handle_command("watch ccccccccccc", first_two, now=101.0)[0].startswith("cccc")
+    # The third counts, so the hour is spent.
+    assert video.handle_command("watch ddddddddddd", state, now=102.0)[0] == "video unavailable"
+    assert "at most 1" in video.handle_command("watch ccccccccccc", state, now=103.0)[0]
+
+
+def test_ids_without_a_video_need_an_unspent_watch(volume, monkeypatch):
+    monkeypatch.setenv("VIDEO_HOURLY_MAX", "0")
+    monkeypatch.setattr(video, "resolve_binding", lambda vid: pytest.fail("looked up"))
+    assert "at most 0" in video.handle_command("watch aaaaaaaaaaa", _state(), now=1.0)[0]

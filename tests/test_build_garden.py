@@ -782,3 +782,4 @@ def test_the_pages_state_the_hourly_limits_that_are_set(tmp_path, monkeypatch):
     assert "at most 7 answers that use the network" in diode and "4 of them" in diode
     assert "at most 3 answers together, video_still at most 10, and video_watch at most 1." in video
     assert "unused answers are not added to a later hour." in diode
+    assert "does not count the first 5 ids in an hour that have no available video." in video
