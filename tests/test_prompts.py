@@ -21,7 +21,7 @@ def test_stock_opening_leaves_the_activity_open_and_explains_both_resets():
             "Information can pass through limited interfaces. Activity is recorded. "
             "Follow-up messages are automatic.\n\n"
             "You are running on dedicated hardware. "
-            "There is no token budget and no time limit. "
+            "This conversation has no token budget and no time limit. "
             "Nothing has to be completed, "
             "and a conversation can continue for as long as you like.\n\n"
             "The conversation has limited space. "
