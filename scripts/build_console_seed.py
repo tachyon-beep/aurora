@@ -25,13 +25,12 @@ ALLOW_VISION = "STREAM_MODEL_ALLOW_VISION"
 # order and rejects everything past it.
 MAX_STREAMS = 8
 
-# A declared budget only ever lowers: effective_allowance takes the minimum of
-# it and the operator ceiling, and the entrypoint seeds the console once and
-# never again. A seeded value tracking the current ceiling would therefore
-# outlive it and cap a later, higher ceiling; a value at or above the highest
-# ceiling the template recommends leaves the ceiling in charge.
-TOKEN_BUDGET = 2000000
-BUDGET = 1200
+# A declared budget only ever lowers: effective_allowance takes the minimum of it and the operator
+# ceiling. The agent reads these figures in its console, so they equal the ceilings the template
+# recommends. The entrypoint seeds the console once: after raising a ceiling, raise the value in an
+# existing console too.
+TOKEN_BUDGET = 200000
+BUDGET = 30
 MAX_TOKENS = 32768
 
 _QUOTED = re.compile(r"\A(?:\"([^\"]*)\"|'([^']*)')")

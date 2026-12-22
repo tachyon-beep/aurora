@@ -10,6 +10,14 @@ import struct
 import sys
 
 PREFIX = "diode_"
+# Requests in an hour for all agents together. The environment can set each one.
+HOURLY_LIMITS = {
+    "DIODE_HOURLY_MAX": 20,
+    "SPEECH_HOURLY_MAX": 4,
+    "VIDEO_HOURLY_MAX": 1,
+    "VIDEO_STILL_HOURLY_MAX": 10,
+    "VIDEO_TEXT_HOURLY_MAX": 8,
+}
 VIDEO_PREFIX = "video_"
 REQUEST_LIMIT = 256 * 1024
 RESPONSE_LIMIT = 16 * 1024 * 1024
@@ -88,6 +96,14 @@ def pack_message(message, limit):
     if len(raw) > limit:
         raise ValueError("message too large")
     return LENGTH.pack(len(raw)) + raw
+
+
+def hourly_limit(name, environ=os.environ):
+    """One of HOURLY_LIMITS, as the environment sets it."""
+    try:
+        return max(0, int((environ.get(name) or "").strip()))
+    except ValueError:
+        return HOURLY_LIMITS[name]
 
 
 def ask(name, arguments, timeout, path):

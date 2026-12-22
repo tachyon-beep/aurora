@@ -23,9 +23,9 @@ MAX_STREAMS = 8
 ABSENT_MAX = 16
 MODEL_HISTORY_MAX = 8
 DEFAULT_STREAM_BUDGET = 10
-STREAM_LIMIT_MAX = 120
-STREAM_TOKEN_LIMIT_MAX = 2_000_000
-STREAM_TOKEN_GLOBAL_LIMIT_MAX = 20_000_000
+STREAM_LIMIT_MAX = 30
+STREAM_TOKEN_LIMIT_MAX = 200_000
+STREAM_TOKEN_GLOBAL_LIMIT_MAX = 400_000
 BUDGET_WINDOW = 3600
 PROMPT_BYTES_PER_TOKEN = 4
 MODEL_NAME_CAP = 200
@@ -552,6 +552,8 @@ whatever their names: a fixed number of tokens per clock hour, emptied at
 the top of each hour rather than rolling. its size, use, and remaining
 percentage are published in streams.json as shared_tokens. core.sock is
 outside the pool and carries no allowance of any kind.
+
+an allowance that is not used in its hour is not added to a later hour.
 
 a name that was served and is no longer declared keeps an entry in
 streams.json with the status absent and the time it stopped being served.

@@ -168,9 +168,6 @@ def classify_manifest(url, resolver=_default_resolver):
 
 
 BUDGET_WINDOW = 3600
-DEFAULT_VIDEO_LIMIT = 1
-DEFAULT_STILL_LIMIT = 20
-DEFAULT_TEXT_LIMIT = 20
 
 
 def check_rate_limit(history, now, limit, window):
@@ -205,17 +202,6 @@ def budget_status(history, now, window):
         "window_seconds": window,
         "oldest_expires_in_seconds": oldest,
     }
-
-
-def env_limit(name, default):
-    """An hourly limit from the environment. All agents share it."""
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return default
 
 
 def rate_limited_message(kind, limit, history, now, window):
@@ -936,7 +922,7 @@ def handle_command(command, state, now=None, files=None):
     argument = command.strip()[len(name) :].strip()
 
     if name == "search":
-        limit = env_limit("VIDEO_TEXT_HOURLY_MAX", DEFAULT_TEXT_LIMIT)
+        limit = diode_calls.hourly_limit("VIDEO_TEXT_HOURLY_MAX")
         try:
             query = validated_query(argument)
         except ValueError as e:
@@ -950,7 +936,7 @@ def handle_command(command, state, now=None, files=None):
         return search(query), state
 
     if name == "transcript":
-        limit = env_limit("VIDEO_TEXT_HOURLY_MAX", DEFAULT_TEXT_LIMIT)
+        limit = diode_calls.hourly_limit("VIDEO_TEXT_HOURLY_MAX")
         parts = argument.split()
         if not parts:
             return "usage: transcript <id> [start] [end]", state
@@ -978,7 +964,7 @@ def handle_command(command, state, now=None, files=None):
             return str(e), state
         if state.binding is not None and state.binding.video_id == vid:
             return f"{vid} is bound; {duration_phrase(state.binding.duration)}", state
-        limit = env_limit("VIDEO_HOURLY_MAX", DEFAULT_VIDEO_LIMIT)
+        limit = diode_calls.hourly_limit("VIDEO_HOURLY_MAX")
         allowed, history = check_rate_limit(state.video_history, now, limit, BUDGET_WINDOW)
         state.video_history = history
         if not allowed:
@@ -1000,7 +986,7 @@ def handle_command(command, state, now=None, files=None):
             seconds = validated_offset(argument, state.binding.duration)
         except ValueError as e:
             return str(e), state
-        limit = env_limit("VIDEO_STILL_HOURLY_MAX", DEFAULT_STILL_LIMIT)
+        limit = diode_calls.hourly_limit("VIDEO_STILL_HOURLY_MAX")
         allowed, history = check_rate_limit(state.still_history, now, limit, BUDGET_WINDOW)
         state.still_history = history
         if not allowed:

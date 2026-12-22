@@ -217,18 +217,18 @@ def test_budget_status_of_an_empty_history_reports_no_wait():
 
 def test_operator_ceiling_of_zero_permits_nothing(monkeypatch):
     monkeypatch.setenv("VIDEO_HOURLY_MAX", "0")
-    assert video.env_limit("VIDEO_HOURLY_MAX", 1) == 0
+    assert video.diode_calls.hourly_limit("VIDEO_HOURLY_MAX") == 0
 
 
 def test_the_video_ceiling_comes_from_the_environment(monkeypatch):
     monkeypatch.delenv("VIDEO_HOURLY_MAX", raising=False)
-    assert video.env_limit("VIDEO_HOURLY_MAX", 1) == 1
+    assert video.diode_calls.hourly_limit("VIDEO_HOURLY_MAX") == 1
     monkeypatch.setenv("VIDEO_HOURLY_MAX", "3")
-    assert video.env_limit("VIDEO_HOURLY_MAX", 1) == 3
+    assert video.diode_calls.hourly_limit("VIDEO_HOURLY_MAX") == 3
     monkeypatch.setenv("VIDEO_HOURLY_MAX", "not a number")
-    assert video.env_limit("VIDEO_HOURLY_MAX", 1) == 1
+    assert video.diode_calls.hourly_limit("VIDEO_HOURLY_MAX") == 1
     monkeypatch.setenv("VIDEO_HOURLY_MAX", "-5")
-    assert video.env_limit("VIDEO_HOURLY_MAX", 1) == 0
+    assert video.diode_calls.hourly_limit("VIDEO_HOURLY_MAX") == 0
 
 
 def test_rate_limited_message_names_the_kind_and_the_wait():
@@ -1256,7 +1256,7 @@ def test_ensure_dirs_tolerates_a_file_where_a_directory_belongs(volume):
 def test_search_is_refused_without_egress_once_the_text_allowance_is_spent(volume, monkeypatch):
     now = _time.time()
     state = _state()
-    state.text_history = [now] * video.DEFAULT_TEXT_LIMIT
+    state.text_history = [now] * video.diode_calls.HOURLY_LIMITS["VIDEO_TEXT_HOURLY_MAX"]
 
     def explode(*a, **kw):
         raise AssertionError("no egress once the text allowance is spent")
@@ -1264,13 +1264,13 @@ def test_search_is_refused_without_egress_once_the_text_allowance_is_spent(volum
     monkeypatch.setattr(video, "search", explode)
     text, state = video.handle_command("search tide pools", state, now=now)
     assert "rate limited" in text
-    assert len(state.text_history) == video.DEFAULT_TEXT_LIMIT
+    assert len(state.text_history) == video.diode_calls.HOURLY_LIMITS["VIDEO_TEXT_HOURLY_MAX"]
 
 
 def test_transcript_is_refused_without_egress_once_the_text_allowance_is_spent(volume, monkeypatch):
     now = _time.time()
     state = _state()
-    state.text_history = [now] * video.DEFAULT_TEXT_LIMIT
+    state.text_history = [now] * video.diode_calls.HOURLY_LIMITS["VIDEO_TEXT_HOURLY_MAX"]
 
     def explode(*a, **kw):
         raise AssertionError("no egress once the text allowance is spent")
@@ -1278,14 +1278,14 @@ def test_transcript_is_refused_without_egress_once_the_text_allowance_is_spent(v
     monkeypatch.setattr(video, "transcript", explode)
     text, state = video.handle_command("transcript dQw4w9WgXcQ", state, now=now)
     assert "rate limited" in text
-    assert len(state.text_history) == video.DEFAULT_TEXT_LIMIT
+    assert len(state.text_history) == video.diode_calls.HOURLY_LIMITS["VIDEO_TEXT_HOURLY_MAX"]
 
 
 def test_still_is_refused_without_egress_once_the_still_allowance_is_spent(volume, monkeypatch):
     now = _time.time()
     monkeypatch.setattr(video, "resolve_binding", lambda vid: _binding())
     _, state = video.handle_command("watch dQw4w9WgXcQ", _state(), now=now)
-    state.still_history = [now] * video.DEFAULT_STILL_LIMIT
+    state.still_history = [now] * video.diode_calls.HOURLY_LIMITS["VIDEO_STILL_HOURLY_MAX"]
 
     def explode(*a, **kw):
         raise AssertionError("no egress once the still allowance is spent")
@@ -1293,7 +1293,7 @@ def test_still_is_refused_without_egress_once_the_still_allowance_is_spent(volum
     monkeypatch.setattr(video, "capture_still", explode)
     text, state = video.handle_command("still 120", state, now=now)
     assert "rate limited" in text
-    assert len(state.still_history) == video.DEFAULT_STILL_LIMIT
+    assert len(state.still_history) == video.diode_calls.HOURLY_LIMITS["VIDEO_STILL_HOURLY_MAX"]
 
 
 # minor: transcript must reject trailing junk the same way watch/still do

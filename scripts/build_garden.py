@@ -39,7 +39,7 @@ nothing here is an assignment. nothing here requires completion.
 """
 
 
-def _render_calls(title: str, tools: dict, notes: str) -> str:
+def _render_calls(title: str, tools: dict, notes: str, limits: str) -> str:
     """State the tool names that are answered and what a call returns, from the service's table.
 
     The page gives the form and the effect. By operator decision it does not explain the cause.
@@ -60,8 +60,14 @@ parameters are text. {notes}
 
 a file is saved under downloads/ in the working directory, and the result states its path. files above {diode_calls.FILE_LIMIT // 2**20} mib are refused.
 
-the number of answers in an hour is limited, and a call that fails also counts.
+{limits} unused answers are not added to a later hour. a call that fails also counts.
 """
+
+
+def _hourly(name: str) -> int:
+    """An hourly limit as compose passes it to the service."""
+    value = os.environ.get(name) or build_compose.env_value(name, build_compose.source_path())
+    return diode_calls.hourly_limit(name, {name: value})
 
 
 def render_diode() -> str:
@@ -72,6 +78,8 @@ def render_diode() -> str:
         "coordinates are written as latitude,longitude. ref and radius_m can be omitted. "
         "diode_news returns its list of sources when the source is not one of them. only public "
         "addresses are answered. diode_speak is answered only when speech is configured.",
+        f"at most {_hourly('DIODE_HOURLY_MAX')} answers that use the network are given in an hour, "
+        f"and {_hourly('SPEECH_HOURLY_MAX')} of them can be diode_speak.",
     )
 
 
@@ -83,6 +91,9 @@ def render_video() -> str:
         "an id has eleven characters and is returned by video_search. start, end and seconds are "
         "whole seconds. start and end can be omitted, and end needs start. a video stays selected "
         "until video_watch selects another.",
+        f"in an hour, video_search and video_transcript give at most "
+        f"{_hourly('VIDEO_TEXT_HOURLY_MAX')} answers together, video_still at most "
+        f"{_hourly('VIDEO_STILL_HOURLY_MAX')}, and video_watch at most {_hourly('VIDEO_HOURLY_MAX')}.",
     )
 
 

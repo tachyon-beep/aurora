@@ -295,8 +295,9 @@ after `docker-compose.external-storage.yml`. It is for a llama-server that liste
   `vision_1` as GPT-6.3 Astra sockets on the OpenAI account that pays for the reviews.
 - The agent can use those three sockets at any time. `qwen-astra-console.json` declares them and is
   mounted read-only, so the agent cannot add others or raise their limits. Each is limited to
-  2,000,000 tokens and 120 requests an hour, so the total is at most 6,000,000 tokens an hour. Lower
-  `token_budget` in that file to spend less.
+  200,000 tokens and 30 requests an hour, and the three share 400,000 tokens an hour. Unused tokens
+  do not carry over. To allow more, raise the values in that file and the matching
+  `STREAM_*_HOURLY_MAX` settings.
 - Reviews run every hour instead of every 15 minutes.
 
 `COMPOSE_FILE` in a new episode omits the overlay, because `local_episode.py configure` writes the

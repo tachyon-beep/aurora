@@ -325,13 +325,13 @@ def test_evaluate_console_gate_off_still_caps_reported_junk_names():
 
 def test_stream_limit_max_reads_the_environment(monkeypatch):
     monkeypatch.delenv("STREAM_HOURLY_MAX", raising=False)
-    assert rs.stream_limit_max() == 120
+    assert rs.stream_limit_max() == 30
     monkeypatch.setenv("STREAM_HOURLY_MAX", "5")
     assert rs.stream_limit_max() == 5
     monkeypatch.setenv("STREAM_HOURLY_MAX", "-3")
     assert rs.stream_limit_max() == 0
     monkeypatch.setenv("STREAM_HOURLY_MAX", "many")
-    assert rs.stream_limit_max() == 120
+    assert rs.stream_limit_max() == 30
 
 
 def test_effective_allowance_clamps_to_the_ceiling(monkeypatch):
@@ -348,15 +348,15 @@ def test_effective_allowance_defaults_when_undeclared(monkeypatch):
 
 def test_stream_token_limit_max_reads_the_environment(monkeypatch):
     monkeypatch.delenv("STREAM_TOKEN_HOURLY_MAX", raising=False)
-    assert rs.stream_token_limit_max() == 2_000_000
+    assert rs.stream_token_limit_max() == 200_000
     monkeypatch.setenv("STREAM_TOKEN_HOURLY_MAX", "5000")
     assert rs.stream_token_limit_max() == 5000
     monkeypatch.setenv("STREAM_TOKEN_HOURLY_MAX", "-3")
     assert rs.stream_token_limit_max() == 0
     monkeypatch.setenv("STREAM_TOKEN_HOURLY_MAX", "many")
-    assert rs.stream_token_limit_max() == 2_000_000
+    assert rs.stream_token_limit_max() == 200_000
     monkeypatch.setenv("STREAM_TOKEN_HOURLY_MAX", "")
-    assert rs.stream_token_limit_max() == 2_000_000
+    assert rs.stream_token_limit_max() == 200_000
     monkeypatch.setenv("STREAM_TOKEN_HOURLY_MAX", "9000000")
     assert rs.stream_token_limit_max() == 9_000_000
 
@@ -369,7 +369,7 @@ def test_effective_token_allowance_clamps_to_the_ceiling(monkeypatch):
 
 def test_effective_token_allowance_defaults_to_the_ceiling(monkeypatch):
     monkeypatch.delenv("STREAM_TOKEN_HOURLY_MAX", raising=False)
-    assert rs.effective_token_allowance({}) == 2_000_000
+    assert rs.effective_token_allowance({}) == 200_000
     monkeypatch.setenv("STREAM_TOKEN_HOURLY_MAX", "500000")
     assert rs.effective_token_allowance({}) == 500_000
     assert rs.effective_token_allowance({"budget": 3}) == 500_000
@@ -1147,7 +1147,7 @@ def test_readme_states_what_a_request_in_flight_counts():
 
 
 def test_the_shared_pool_ceiling_defaults_to_twenty_million():
-    assert rs.global_token_limit_max() == 20_000_000
+    assert rs.global_token_limit_max() == 400_000
 
 
 def test_fresh_stream_names_cannot_outspend_the_shared_pool(monkeypatch):

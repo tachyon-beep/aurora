@@ -633,11 +633,11 @@ def test_a_fetch_spends_the_budget_speak_would_have_used(tmp_path, monkeypatch):
 
 def test_the_speech_ceiling_comes_from_the_environment(monkeypatch):
     monkeypatch.delenv("SPEECH_HOURLY_MAX", raising=False)
-    assert diode.speech_limit() == diode.SPEECH_LIMIT_MAX
+    assert diode.speech_limit() == diode.diode_calls.HOURLY_LIMITS["SPEECH_HOURLY_MAX"]
     monkeypatch.setenv("SPEECH_HOURLY_MAX", "3")
     assert diode.speech_limit() == 3
     monkeypatch.setenv("SPEECH_HOURLY_MAX", "not a number")
-    assert diode.speech_limit() == diode.SPEECH_LIMIT_MAX
+    assert diode.speech_limit() == diode.diode_calls.HOURLY_LIMITS["SPEECH_HOURLY_MAX"]
     monkeypatch.setenv("SPEECH_HOURLY_MAX", "-5")
     assert diode.speech_limit() == 0
 
@@ -787,11 +787,11 @@ def test_clone_request_refuses_oversized_archive(monkeypatch):
 
 def test_the_diode_ceiling_comes_from_the_environment(monkeypatch):
     monkeypatch.delenv("DIODE_HOURLY_MAX", raising=False)
-    assert diode.diode_limit_max() == diode.DIODE_LIMIT_MAX
+    assert diode.diode_limit_max() == diode.diode_calls.HOURLY_LIMITS["DIODE_HOURLY_MAX"]
     monkeypatch.setenv("DIODE_HOURLY_MAX", "3")
     assert diode.diode_limit_max() == 3
     monkeypatch.setenv("DIODE_HOURLY_MAX", "not a number")
-    assert diode.diode_limit_max() == diode.DIODE_LIMIT_MAX
+    assert diode.diode_limit_max() == diode.diode_calls.HOURLY_LIMITS["DIODE_HOURLY_MAX"]
     monkeypatch.setenv("DIODE_HOURLY_MAX", "-5")
     assert diode.diode_limit_max() == 0
 
@@ -811,7 +811,7 @@ def test_speak_keeps_the_smaller_of_its_two_ceilings(tmp_path, monkeypatch):
     _speech_env(monkeypatch)
     monkeypatch.setenv("DIODE_HOURLY_MAX", "50")
     monkeypatch.setattr(diode, "SPOKEN_DIR", str(tmp_path / "spoken"))
-    monkeypatch.setattr(diode, "SPEECH_LIMIT_MAX", 1)
+    monkeypatch.setenv("SPEECH_HOURLY_MAX", "1")
     monkeypatch.setattr(diode, "_speak_request", lambda text: (True, b"ID3audio"))
     text, history = diode.handle_command("speak hello", [])
     assert text.startswith("recorded as ")

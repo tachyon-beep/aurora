@@ -197,8 +197,8 @@ def test_the_shipped_template_permits_models_out_of_the_box() -> None:
 def test_the_shipped_template_states_both_stream_ceilings() -> None:
     lines = _read(".env.example").splitlines()
 
-    assert "STREAM_TOKEN_HOURLY_MAX=2000000" in lines
-    assert "STREAM_HOURLY_MAX=1200" in lines
+    assert "STREAM_TOKEN_HOURLY_MAX=200000" in lines
+    assert "STREAM_HOURLY_MAX=30" in lines
 
 
 def test_the_image_bakes_the_books_directory_into_a_read_only_surface() -> None:

@@ -770,3 +770,15 @@ def test_library_cache_stays_out_of_git_and_the_build_context() -> None:
     root = Path(__file__).resolve().parents[1]
     assert ".garden-cache/" in (root / ".gitignore").read_text(encoding="utf-8").splitlines()
     assert ".garden-cache" in (root / ".dockerignore").read_text(encoding="utf-8").splitlines()
+
+
+def test_the_pages_state_the_hourly_limits_that_are_set(tmp_path, monkeypatch):
+    env = tmp_path / "limits.env"
+    env.write_text("DIODE_HOURLY_MAX=7\nVIDEO_TEXT_HOURLY_MAX=3\n", encoding="utf-8")
+    monkeypatch.setattr(build_compose, "source_path", lambda *args, **kwargs: env)
+    for name in build_garden.diode_calls.HOURLY_LIMITS:
+        monkeypatch.delenv(name, raising=False)
+    diode, video = build_garden.render_diode(), build_garden.render_video()
+    assert "at most 7 answers that use the network" in diode and "4 of them" in diode
+    assert "at most 3 answers together, video_still at most 10, and video_watch at most 1." in video
+    assert "unused answers are not added to a later hour." in diode

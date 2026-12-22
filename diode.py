@@ -26,7 +26,6 @@ BLIND_TEXT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "blin
 FETCH_TIMEOUT = 15
 MAX_RESPONSE_BYTES = 2_000_000
 FETCH_WINDOW = 3600
-DIODE_LIMIT_MAX = 120
 
 
 UNKNOWN_COMMAND = "unknown command: {name}"
@@ -75,7 +74,6 @@ SPEECH_MODEL_DEFAULT = "eleven_multilingual_v2"
 SPEECH_TEXT_CAP = 300
 MAX_AUDIO_BYTES = 2_000_000
 SPOKEN_KEEP = 20
-SPEECH_LIMIT_MAX = 20
 VOICE_ID_PATTERN = re.compile(r"\A[A-Za-z0-9_-]{1,64}\Z")
 
 
@@ -208,17 +206,8 @@ def _read_agent_file(path, cap):
 
 
 def diode_limit_max():
-    """The hourly ceiling on network operations, from the environment.
-
-    All agents share it.
-    """
-    raw = os.environ.get("DIODE_HOURLY_MAX", "").strip()
-    if not raw:
-        return DIODE_LIMIT_MAX
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return DIODE_LIMIT_MAX
+    """Network operations in an hour, for all agents together."""
+    return diode_calls.hourly_limit("DIODE_HOURLY_MAX")
 
 
 def rate_limited_message(limit, history, now, window):
@@ -853,14 +842,8 @@ def speech_configured():
 
 
 def speech_limit():
-    """The hourly ceiling on speak, from the environment."""
-    raw = os.environ.get("SPEECH_HOURLY_MAX", "").strip()
-    if not raw:
-        return SPEECH_LIMIT_MAX
-    try:
-        return max(0, int(raw))
-    except ValueError:
-        return SPEECH_LIMIT_MAX
+    """Utterances in an hour, for all agents together."""
+    return diode_calls.hourly_limit("SPEECH_HOURLY_MAX")
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):

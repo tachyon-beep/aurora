@@ -177,7 +177,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      clamped by the operator-side `STREAM_HOURLY_MAX` and its hourly token quota by
      `STREAM_TOKEN_HOURLY_MAX`. Tokens are the spend limit; the request cap only bounds request
      *rate*. All declared streams further share one operator-side pool,
-     `STREAM_TOKEN_GLOBAL_HOURLY_MAX` (default 20,000,000 tokens per clock hour, emptied at the
+     `STREAM_TOKEN_GLOBAL_HOURLY_MAX` (default 400,000 tokens per clock hour, emptied at the
      top of each hour, published to the agent as `shared_tokens` in `streams.json` with a
      remaining percentage): per-name windows reset when the agent invents fresh stream names, the
      pool does not, so the namespace cannot multiply the allowances. The allow lists bind only
