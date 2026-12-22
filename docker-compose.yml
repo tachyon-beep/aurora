@@ -197,6 +197,10 @@ services:
       - "agent:127.0.0.1"
     dns:
       - 127.0.0.1
+    # The agent can edit watchdog.py. As PID 1 it could put itself under trace by
+    # containerd, and Docker could then neither inspect nor stop the container.
+    # With docker-init as PID 1, whatever the watchdog does ends with its process.
+    init: true
     read_only: true
     tmpfs:
       - /tmp

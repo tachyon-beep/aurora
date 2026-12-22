@@ -419,20 +419,18 @@ def terminate_process(proc):
 
 
 def reap_children(agent):
-    """Reap exited children so orphaned grandchildren do not become zombies.
+    """Reap exited children so that they do not stay zombies.
 
-    This watchdog is PID 1 (container init). A plain Python init does not reap
-    reparented orphans; they stay zombies and eventually exhaust the cgroup pid
-    limit. waitpid(-1, WNOHANG) reaps any exited child. If it reaps the managed
-    agent, translate the wait status into Popen.returncode so a later
-    agent.poll() still reports the exit (otherwise poll() would hit ECHILD and
-    wrongly treat the agent as still running).
+    The container's init is PID 1 and reaps orphans, whose parent exited. This
+    process reaps its own children. waitpid(-1, WNOHANG) reaps any exited
+    child. If it reaps the managed agent, translate the wait status into
+    Popen.returncode so a later agent.poll() still reports the exit (otherwise
+    poll() would hit ECHILD and wrongly treat the agent as still running).
 
     The agent is not the only child here. entrypoint.sh starts the scheduler at
     /usr/local/bin/pump.py in a background loop before exec'ing this file, so
-    that loop is also a child of PID 1, and processes the scheduler starts
-    reparent here when their own parent exits. Both arrive through this
-    waitpid, which is why the reaped pid is compared against the agent's rather
+    that loop is also a child of this process. It arrives through this waitpid
+    too, which is why the reaped pid is compared against the agent's rather
     than assumed to be it.
     """
     while True:

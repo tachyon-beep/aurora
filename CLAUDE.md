@@ -199,8 +199,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      Any further credential must be reachable through none of these, and must never be mounted,
      copied, or named into the agent image.
    - The **pump** (`pump.py`) is a scheduler and supervisor running in the agent container from
-     the read-only image, started by `entrypoint.sh` before it execs the watchdog, which stays
-     PID 1. It reads `/pump/entries.json` on the agent-writable `pump` volume, and also its own
+     the read-only image, started by `entrypoint.sh` before it execs the watchdog. PID 1 is
+     docker-init (`init: true`, operator ruling, 2026-12-22), never a file the agent can edit: a PID 1
+     that asks to be traced leaves a container that Docker cannot stop. It reads `/pump/entries.json` on the agent-writable `pump` volume, and also its own
      `/pump/state.json`, which it writes and whose records it uses to stop orphaned processes. It
      runs the processes it names, timed or kept alive, across incarnations. The guarantee closing
      this channel: the pump holds **no credential**, mounts **nothing** the agent does not already

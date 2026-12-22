@@ -97,6 +97,13 @@ def test_the_agent_has_no_network_interface():
     assert "networks:" not in agent
 
 
+def test_no_file_the_agent_can_edit_runs_as_the_first_process():
+    # A first process that asks to be traced leaves a container Docker cannot stop.
+    assert "\n    init: true\n" in _agent_block(_read("docker-compose.yml"))
+    for name in ("solo", "external-storage", "qwen-loopback"):
+        assert "init: false" not in _read(f"docker-compose.{name}.yml")
+
+
 def test_the_agent_resolves_its_own_hostname_without_dns():
     agent = _agent_block(_read("docker-compose.yml"))
     assert "hostname: agent" in agent
