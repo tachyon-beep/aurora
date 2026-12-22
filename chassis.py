@@ -919,7 +919,7 @@ def _sendable_arguments(text, arguments):
 
 
 def _call_tool(tools, name, arguments):
-    """Run one tool and return its result as text. Only done and reset end the process."""
+    """Run one tool and return its result as text. Only the two resets end the process."""
     if name not in tools.tools:
         return f"Error: Tool `{name}` is not registered."
     try:
@@ -933,7 +933,7 @@ def _call_tool(tools, name, arguments):
 
 
 def run_agent_loop(client, model, messages, tools, max_turns=None, checkpoint=None):
-    """Executes the agent loop: calls model, processes tool requests, repeats until done."""
+    """Executes the agent loop: calls model, processes tool requests, repeats until the process ends."""
 
     def save():
         """Save the conversation. On failure, say so in the newest result and continue."""

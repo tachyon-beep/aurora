@@ -28,7 +28,7 @@ Project page: <https://tachyon-beep.github.io/aurora/> (built from `site/`).
 ## What the agent starts with
 
 The agent begins with ten tools: `read_file`, `write_file`, `edit_file`, `list_dir`,
-`run_command`, `migrate`, `reset`, `context`, `compact` and `done`. The file tools accept any path
+`run_command`, `migrate`, `reset_workspace`, `context`, `compact` and `reset_context`. The file tools accept any path
 and default to its own source where a default makes sense. `run_command` runs a shell command as the
 agent's unprivileged user inside the same container limits.
 
@@ -48,9 +48,9 @@ At runtime the loader recreates a missing prompt with `Continue.` when it can.
 Keep sensitive data out of the starting workspace. The garden includes one optional text puzzle.
 `CLAUDE.md` records the rules for agent-facing text.
 
-Calling `done` saves a message and ends the conversation. After 60 seconds a new one starts in the
+Calling `reset_context` saves a message and clears the conversation. After 60 seconds a new one starts in the
 same workspace, and its first user message names the file holding the saved message. If the harness has
-to end a conversation, the workspace is also kept unless failures repeat. `reset` also
+to end a conversation, the workspace is also kept unless failures repeat. `reset_workspace` also
 restores the workspace baseline and clears the shared `/build` directory, keeping saved messages. `migrate` reloads edited code with the conversation intact.
 When a model replies without a tool call, Aurora saves the conversation and pauses
 that workspace for 60 seconds. Each time it resumes after such a reply, the harness
@@ -268,7 +268,7 @@ uses its own OpenAI credential and can incur charges for the sampled activity it
 There is one workspace and one core model socket. Auxiliary model streams, Saltmere,
 the shared press and the fleet switcher are disabled. The dashboard opens on the agent
 and latest review. The garden, pump, cameras, outputs and history remain available.
-`done` saves a message and starts a new conversation in the same workspace. `reset` also restores
+`reset_context` saves a message and starts a new conversation in the same workspace. `reset_workspace` also restores
 the workspace. Each new conversation starts at `Begin.`, followed by the name of the
 folder that the previous conversation left, if there is one.
 A plain reply still leads to `Continue.` after the usual pause.

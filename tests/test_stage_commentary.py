@@ -96,7 +96,7 @@ def test_long_whitespace_and_control_prefixes_do_not_scan_the_remainder():
         assert commentary._field(value) == ""
 
 
-@pytest.mark.parametrize("tool", ["done", "reset"])
+@pytest.mark.parametrize("tool", ["reset_context", "reset_workspace", "done", "reset"])
 def test_an_ending_call_is_the_loudest_beat(tool):
     turns = [_turn(1, NOW - 5, tools=("write_file",)), _turn(2, NOW - 1, tools=(tool,))]
     beat = commentary.detect_beat(turns, _stats(), EMPTY_DIODE, [], NOW)

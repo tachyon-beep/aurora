@@ -98,9 +98,9 @@ def test_genesis_surface_is_exactly_ten_tools_in_order():
         "list_dir",
         "run_command",
         "migrate",
-        "reset",
+        "reset_workspace",
         "context",
         "compact",
-        "done",
+        "reset_context",
     ]
     assert [s["function"]["name"] for s in agent.tools.schemas] == list(agent.tools.tools)

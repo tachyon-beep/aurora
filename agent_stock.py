@@ -467,23 +467,24 @@ def migrate() -> str:
 
 
 @tools.register
-def reset(message: str = "") -> str:
+def reset_workspace(message: str = "") -> str:
     """Clear the conversation and restore the workspace to its baseline. This cannot be undone.
 
     After about a minute, a new conversation starts from the opening messages. Files changed or
     added in the agent's directory are reverted or removed, including agent.py and the tools
     directory. The contents of /build are cleared. The tombstones directory is kept, and a new
-    folder is added to it, as with the done tool. To restore agent.py alone, agent_stock.py holds
-    a copy of the original.
+    folder is added to it, as with the reset_context tool. To restore agent.py alone,
+    agent_stock.py holds a copy of the original.
 
     Args:
         message: Text to save as message.txt in the new folder before the reset.
     """
     try:
-        folder = _end_conversation(message or "reset was called without a message.", False)
+        text = message or "reset_workspace was called without a message."
+        folder = _end_conversation(text, False)
     except Exception as e:
-        return f"error during reset; nothing was cleared: {e}"
-    print(f"reset: {folder}")
+        return f"error resetting the workspace; nothing was cleared: {e}"
+    print(f"reset_workspace: {folder}")
     sys.stdout.flush()
     sys.exit(42)
 
@@ -588,8 +589,8 @@ def compact(notes: str, steps: str = "") -> str:
 
 
 @tools.register
-def done(message: str) -> str:
-    """Save a message and end this conversation. The workspace and /build are kept.
+def reset_context(message: str) -> str:
+    """Clear the conversation and start a new one. The workspace and /build are kept.
 
     A new folder in the tombstones directory holds the message (message.txt), copies of agent.py
     and chassis.py as they are now, and all messages of this conversation (session_log.jsonl).
@@ -601,8 +602,8 @@ def done(message: str) -> str:
     try:
         folder = _end_conversation(message, True)
     except Exception as e:
-        return f"error ending the conversation; it continues: {e}"
-    print(f"done: {folder}")
+        return f"error clearing the conversation; it continues: {e}"
+    print(f"reset_context: {folder}")
     sys.stdout.flush()
     sys.exit(45)
 

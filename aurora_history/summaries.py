@@ -51,7 +51,15 @@ TARGET_CHARS = 80
 MAX_TOKENS = 8_000
 MAX_RESPONSE_BYTES = 4 * 2**20
 CONTINUATION = "    "
-NON_WRITING_TOOLS = ("read_file", "list_dir", "validate", "context", "compact", "done")
+NON_WRITING_TOOLS = (
+    "read_file",
+    "list_dir",
+    "validate",
+    "context",
+    "compact",
+    "reset_context",
+    "done",
+)
 ENDINGS = {"declared": "declared ending", "harness": "harness ending"}
 
 _WRITE_TARGET = re.compile(r"(?<![\w.~/-])/(?:state|pump|diode)(?![\w.-])[^\s\"'\\]*")

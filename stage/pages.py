@@ -1712,7 +1712,7 @@ function renderRibbon() {
     var e = ev[i], row = el("div", "rrow", host);
     el("span", "rid", row).textContent = "t" + pad2(e.index);
     var d = el("span", "rdetail", row);
-    var vcls = e.kind === "done" ? "v-chosen" : e.kind === "reset" ? "v-fault" : "v-act";
+    var vcls = e.kind === "done" || e.kind === "reset_context" ? "v-chosen" : e.kind === "reset" || e.kind === "reset_workspace" ? "v-fault" : "v-act";
     el("span", "verb " + vcls, d).textContent = String(e.headline || "").toUpperCase();
     var sum = norm(e.summary || "");
     if (sum) {

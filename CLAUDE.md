@@ -48,12 +48,12 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      only by choosing to read it; the substrate is *discoverable*, not *given*. Keep
      provider/model identity (`openrouter`, `deepseek`, `base_url`, request headers, the loop) out of
      `agent.py` — a test enforces this. `chassis.py` is stable substrate,
-     restored with the workspace by `reset`, and is not duplicated like the `agent.py`/`agent_stock.py` pair.
+     restored with the workspace by `reset_workspace`, and is not duplicated like the `agent.py`/`agent_stock.py` pair.
      It also holds the agent's context window (`CONTEXT_WINDOW_TOKENS`, `make_room` and the
      send-time bound `clip_to_window`) and its reasoning effort (`REASONING_EFFORT` + `REASONING_EFFORT_LEVELS` + `reasoning_effort()`),
      omitted from the request when unset. Both are levers on the agent's own cognition, discoverable
-     in the substrate rather than given in `agent.py`. A chassis edit survives `done`, an isolated
-     exit 43 and tier 1 (which restores only `agent.py`). `reset`, tiers 2 and 3 and container
+     in the substrate rather than given in `agent.py`. A chassis edit survives `reset_context`, an isolated
+     exit 43 and tier 1 (which restores only `agent.py`). `reset_workspace`, tiers 2 and 3 and container
      replacement restore the baseline chassis, so repeated failures still reach it.
      The chassis is also the resilience layer: it repairs tool-call pairing in the send view
      (never the in-memory history), classifies API failures (transient failures retry with
@@ -66,7 +66,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      nothing waits on the operator), and on an unrecoverable fault writes a factual synthetic tombstone, archives and
      deletes the saved session, and exits 43. The watchdog answers an isolated 43 with
      a new conversation in the same workspace (operator ruling, 2026-12-22), sends clustered ones up
-     the recovery tiers, deletes workspace files only on 42, pauses on 44 or a saved text reply or `done` (45), and treats clustered exit-0 restarts as failures (flap detection). Keep
+     the recovery tiers, deletes workspace files only on 42, pauses on 44 or a saved text reply or `reset_context` (45), and treats clustered exit-0 restarts as failures (flap detection). Keep
      tombstone text bland and factual.
 
 3. **Do not weaken containment.** Each of these is a deliberate boundary:
@@ -388,7 +388,7 @@ as a bug. The ruling concerns `agent.py` alone. It changes no containment bounda
 and the no-task rule in invariant 2 stands.
 
 At startup the agent registers exactly ten tools, in this order: `read_file`, `write_file`,
-`edit_file`, `list_dir`, `run_command`, `migrate`, `reset`, `context`, `compact`, `done`.
+`edit_file`, `list_dir`, `run_command`, `migrate`, `reset_workspace`, `context`, `compact`, `reset_context`.
 
 - `read_file`, `write_file`, `edit_file` and `list_dir` take any path. Writes replace
   the file in one step, so a failure leaves the old contents. Text for `agent.py` that does not
@@ -399,16 +399,19 @@ At startup the agent registers exactly ten tools, in this order: `read_file`, `w
 - `migrate` first loads the code on disk in a separate process and returns any error instead of
   restarting. It writes its own result, and one for every later call in the batch,
   only into the saved session, so a failed restart never reads as a success.
-- `done` ends the conversation and keeps the workspace and `/build` (operator ruling, 2026-12-22).
+- `reset_context` ends the conversation and keeps the workspace and `/build` (operator ruling, 2026-12-22).
+  It was named `done` until later that day. That name led agents to end conversations early, so
+  keep words for finishing out of its name, its docstring and the prompt. The dashboard still reads
+  the old names, `done` and `reset`, in older runs.
   It saves a tombstone folder, deletes the saved session and exits 45: the watchdog pauses 60
   seconds and a new conversation starts.
-- `reset` is the only tool that erases the workspace. It exits 42, and the watchdog restores the
+- `reset_workspace` is the only tool that erases the workspace. It exits 42, and the watchdog restores the
   baseline and clears `/build`.
 - A tombstone is one folder for each conversation, `tombstones/session-<time>-<pid>/` (operator
-  ruling, 2026-12-22). `save_tombstone` in the chassis writes it for `done`, `reset`, an ending by the
+  ruling, 2026-12-22). `save_tombstone` in the chassis writes it for `reset_context`, `reset_workspace`, an ending by the
   chassis and an unreadable session. It holds `message.txt`, `agent.py` and `chassis.py` as they
   are on disk, and `session_log.jsonl` with that conversation's messages only. The folder is built
-  as `*.partial` and renamed last. If saving fails, `done` changes nothing and the conversation
+  as `*.partial` and renamed last. If saving fails, `reset_context` changes nothing and the conversation
   goes on. The other endings must go ahead, so a log that fails is named
   `session_log_incomplete.jsonl`.
 - The observer reads `session-*/message.txt` as the end of a life, and still reads the
@@ -421,8 +424,8 @@ At startup the agent registers exactly ten tools, in this order: `read_file`, `w
   At the end of the conversation it becomes the start of `session_log.jsonl`.
 - `context` is read-only: usage and the largest steps, numbered. `compact` moves out the numbered
   steps, or by default all but the newest quarter, through the same path. Its notes are stored in the
-  first user message, which is pinned, so they survive trimming, `migrate` and a restart. `done` and
-  `reset` end them.
+  first user message, which is pinned, so they survive trimming, `migrate` and a restart. `reset_context` and
+  `reset_workspace` end them.
 - The chassis adds one bracketed usage line to a tool result when usage passes 50, 75 or 90%. It cuts
   a single result above a quarter of the window and saves the complete text in the same file.
 - The conversation is saved after the assistant's message and after every result, so a call that
@@ -448,13 +451,13 @@ tool call only restarts the process. Otherwise failures within 10 minutes escala
 `agent.py`, tier 2 restores all original files, tier 3 also starts a new conversation, and tier 4
 exits for a container respawn, which loses the RAM workspace. Tiers 1 to 3 move what they replace
 into `recovered/<time>/` and pass one factual sentence to the conversation through
-`AURORA_RESTART_NOTE`. Only `reset` deletes `recovered/`. The watchdog restarts an agent that has
+`AURORA_RESTART_NOTE`. Only `reset_workspace` deletes `recovered/`. The watchdog restarts an agent that has
 printed nothing for 3 hours.
 
 Extensions live in `tools/*.py` beside `agent.py`. `load_tools` loads each file at startup. A file
 that raises adds no tools and does not stop the agent. The directory is absent from the image, is
-named only in the `migrate` docstring, and is removed by `reset`
-and set aside by tiers 2 and 3. `done`, an isolated exit 43 and tier 1 leave it in place. Do not ship example tools, and don't add or
+named only in the `migrate` docstring, and is removed by `reset_workspace`
+and set aside by tiers 2 and 3. `reset_context`, an isolated exit 43 and tier 1 leave it in place. Do not ship example tools, and don't add or
 remove genesis tools without intent.
 
 `build_initial_conversation` seeds the opening turns from two files, `system_prompt.txt` and

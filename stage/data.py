@@ -10,7 +10,11 @@ import stat
 import threading
 import time
 
-SELF_MOD_TOOLS = ("write_file", "migrate", "reset", "done")
+SELF_MOD_TOOLS = ("write_file", "migrate", "reset", "reset_workspace", "reset_context", "done")
+# Runs up to 2026-12-22 call these tools "done" and "reset".
+CLEARING_TOOLS = ("reset_context", "done")
+RESTORING_TOOLS = ("reset_workspace", "reset")
+ENDING_TOOLS = CLEARING_TOOLS + RESTORING_TOOLS
 TAIL_READ_BYTES = 4_000_000
 TOMBSTONE_READ_BYTES = 4096
 HEAD_READ_BYTES = 8192
@@ -659,12 +663,12 @@ def _phrase_event(name, arguments):
         if isinstance(reason, str) and reason.strip():
             return "migrate", "RESTARTED INTO NEW SOURCE", " ".join(reason.split())[:90], True
         return "migrate", "RESTARTED INTO NEW SOURCE", raw, False
-    if name in ("reset", "done"):
-        headline = "RESET ITSELF" if name == "reset" else "CLEARED ITS CONTEXT"
+    if name in ENDING_TOOLS:
+        headline = "RESET ITSELF" if name in RESTORING_TOOLS else "CLEARED ITS CONTEXT"
         message = args.get("message")
         if isinstance(message, str) and message.strip():
             return name, headline, first_sentence(message, 90), True
-        if name == "reset":
+        if name in RESTORING_TOOLS:
             return name, headline, "everything written this life is gone", False
         return name, headline, raw, False
     try:
@@ -838,7 +842,7 @@ def lineage(work_dir, turns, limit=5, now=None):
         return _derive_lives(out, loop_turns(turns))
     for turn in reversed(loop_turns(turns)):
         for tc in turn.get("tool_calls", []) or []:
-            if tc.get("name") in ("done", "reset"):
+            if tc.get("name") in ENDING_TOOLS:
                 message = _load_arguments(tc.get("arguments")).get("message")
                 if not isinstance(message, str):
                     message = tc.get("arguments") or ""

@@ -1,4 +1,4 @@
-"""Extension loading, migrate restarts, done and reset."""
+"""Extension loading, migrate restarts, reset_context and reset."""
 
 import json
 import os
@@ -149,12 +149,12 @@ def test_a_failed_save_does_not_record_success(home, restarts, monkeypatch):
 
 
 def test_done_ends_the_conversation_and_keeps_the_workspace(home, monkeypatch):
-    history = _history(monkeypatch, "done", "list_dir")
+    history = _history(monkeypatch, "reset_context", "list_dir")
     (home / "session_context.json").write_text("[]")
     chassis.append_removed([{"role": "assistant", "content": "older"}])
     (home / "agent.py").write_text("changed = True\n")
     with pytest.raises(SystemExit) as stop:
-        agent.done(json.loads('"bye \\ud83d"'))
+        agent.reset_context(json.loads('"bye \\ud83d"'))
     assert watchdog.plan_recovery(stop.value.code, [], [], [], 1.0)[0] == "pause"
     assert not (home / "session_context.json").exists()
     assert (home / "agent.py").read_text() == "changed = True\n"
@@ -175,11 +175,11 @@ def test_done_ends_the_conversation_and_keeps_the_workspace(home, monkeypatch):
 
 def test_each_conversation_gets_its_own_folder_and_only_its_own_messages(home, monkeypatch):
     for word in ("first", "second"):
-        _history(monkeypatch, "done")
+        _history(monkeypatch, "reset_context")
         chassis.append_removed([{"role": "assistant", "content": word}])
         (home / "agent.py").write_text(f"version = {word!r}\n")
         with pytest.raises(SystemExit):
-            agent.done(word)
+            agent.reset_context(word)
     first, second = sorted((home / "tombstones").iterdir())
     for folder, word, other in ((first, "first", "second"), (second, "second", "first")):
         assert (folder / "message.txt").read_text() == word
@@ -205,8 +205,8 @@ def _full(messages, work_dir=None):
 
 
 @pytest.mark.parametrize("earlier", ["", "{}\n"])
-def test_a_failed_done_continues_the_conversation(home, monkeypatch, earlier):
-    history = _history(monkeypatch, "done")
+def test_a_failed_reset_context_continues_the_conversation(home, monkeypatch, earlier):
+    history = _history(monkeypatch, "reset_context")
     (home / "session_context.json").write_text("[]")
     removed = home / chassis.REMOVED_FILE
     removed.parent.mkdir()
@@ -214,15 +214,15 @@ def test_a_failed_done_continues_the_conversation(home, monkeypatch, earlier):
         removed.write_text(earlier)
 
     monkeypatch.setattr(chassis, "append_removed", _full)
-    out = agent.done("bye")
-    assert out.startswith("error ending the conversation; it continues: [Errno 28]")
+    out = agent.reset_context("bye")
+    assert out.startswith("error clearing the conversation; it continues: [Errno 28]")
     assert len(history) == 2 and (home / "session_context.json").exists()
     assert [p.name for p in removed.parent.iterdir()] == ([removed.name] if earlier else [])
     assert not earlier or removed.read_text() == earlier
 
 
 def test_a_failed_last_step_puts_everything_back(home, monkeypatch):
-    _history(monkeypatch, "done")
+    _history(monkeypatch, "reset_context")
     chassis.append_removed([{"role": "assistant", "content": "older"}])
     before = (home / chassis.REMOVED_FILE).read_bytes()
 
@@ -230,15 +230,15 @@ def test_a_failed_last_step_puts_everything_back(home, monkeypatch):
         raise OSError(5, "Input/output error")
 
     monkeypatch.setattr(chassis.os, "rename", rename)
-    assert "it continues" in agent.done("bye")
+    assert "it continues" in agent.reset_context("bye")
     assert [p.read_bytes() for p in (home / "tombstones").iterdir()] == [before]
 
 
 def test_reset_works_when_the_log_cannot_be_saved(home, monkeypatch):
-    _history(monkeypatch, "reset")
+    _history(monkeypatch, "reset_workspace")
     monkeypatch.setattr(chassis, "append_removed", _full)
     with pytest.raises(SystemExit) as stop:
-        agent.reset("over")
+        agent.reset_workspace("over")
     assert stop.value.code == 42
     (folder,) = (home / "tombstones").iterdir()
     assert (folder / "message.txt").read_text() == "over"
@@ -257,20 +257,20 @@ def test_the_opening_ignores_unfinished_and_unrelated_folders(home):
 
 @pytest.mark.parametrize("message", ["", "over"])
 def test_reset_clears_the_conversation_and_marks_the_end(home, monkeypatch, message):
-    _history(monkeypatch, "reset")
+    _history(monkeypatch, "reset_workspace")
     (home / "session_context.json").write_text("[]")
     removed = home / chassis.REMOVED_FILE
     removed.parent.mkdir()
     removed.write_text("{}\n")
     with pytest.raises(SystemExit) as stop:
-        agent.reset(message)
+        agent.reset_workspace(message)
     assert watchdog.plan_recovery(stop.value.code, [], [], [], 1.0)[0] == "archive_reset"
     assert not (home / "session_context.json").exists()
     assert not removed.exists()
     (folder,) = (home / "tombstones").iterdir()
     assert sorted(p.name for p in folder.iterdir()) == PACKET
     assert (folder / "message.txt").read_text() == (
-        message or "reset was called without a message."
+        message or "reset_workspace was called without a message."
     )
 
 
@@ -285,7 +285,7 @@ def test_only_reset_runs_the_hard_reset(monkeypatch):
     assert seen == [60, 10, "git", "build", 60]
 
 
-@pytest.mark.parametrize("tool", ["done", "reset"])
+@pytest.mark.parametrize("tool", ["reset_context", "reset_workspace"])
 def test_a_failed_ending_clears_nothing(home, monkeypatch, tool):
     _history(monkeypatch, tool)
     (home / "session_context.json").mkdir()
@@ -299,9 +299,9 @@ def test_a_real_process_adds_a_tool_migrates_and_uses_it(home):
     batches = [
         [_call("a", "write_file", path="tools/double.py", content=TOOL), _call("b", "migrate")],
         [_call("c", "double", n=21)],
-        [_call("d", "done", message="so far")],
+        [_call("d", "reset_context", message="so far")],
         [_call("e", "double", n=4)],
-        [_call("f", "reset", message="finished")],
+        [_call("f", "reset_workspace", message="finished")],
     ]
     requests = []
 

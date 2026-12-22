@@ -691,7 +691,9 @@ def _public_turn(turn):
         "tool_calls": tool_calls,
         "error": _public_error(turn.get("error")),
         "is_edit": any(name in ("write_file", "migrate") for name in names),
-        "is_end": any(name in ("done", "reset") for name in names),
+        "is_end": any(
+            name in ("reset_context", "reset_workspace", "done", "reset") for name in names
+        ),
     }
 
 

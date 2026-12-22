@@ -62,7 +62,9 @@ TOOL_TAGS = {
     "validate": "VA",
     "migrate": "MG",
     "done": "DN",
+    "reset_context": "RC",
     "reset": "RS",
+    "reset_workspace": "RW",
     "list_dir": "LD",
 }
 
@@ -72,7 +74,9 @@ TOOL_PHRASES = {
     "validate": "checking its own syntax",
     "migrate": "restarting into new source",
     "done": "ending this life",
+    "reset_context": "ending this life",
     "reset": "resetting its workspace",
+    "reset_workspace": "resetting its workspace",
     "list_dir": "looking around",
 }
 
@@ -189,7 +193,7 @@ def _detect_beat(turns, stats, diode, published, now, spoken=None):
 
     for turn in reversed(turns[-ENDING_WINDOW:]):
         for name in _tool_names(turn):
-            if name in ("done", "reset"):
+            if name in ("reset_context", "reset_workspace", "done", "reset"):
                 return _beat("ending", tool=name, epoch=_epoch_of(turn))
 
     lived = stats.get("turns_this_life")

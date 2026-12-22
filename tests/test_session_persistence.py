@@ -431,7 +431,7 @@ def test_reset_releases_checkpoint_before_starting_next_incarnation(tmp_path, mo
     session = tmp_path / "session_context.json"
     session.write_text("[]")
     with pytest.raises(SystemExit) as exc:
-        agent.reset("complete")
+        agent.reset_workspace("complete")
     assert exc.value.code == 42
     assert not session.exists()
 

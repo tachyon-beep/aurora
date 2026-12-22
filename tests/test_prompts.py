@@ -3,7 +3,7 @@ import json
 import agent
 
 
-def test_stock_opening_leaves_the_activity_open_and_explains_done_and_reset():
+def test_stock_opening_leaves_the_activity_open_and_explains_both_resets():
     system, user = agent.build_initial_conversation()
     assert system == {
         "role": "system",
@@ -22,14 +22,16 @@ def test_stock_opening_leaves_the_activity_open_and_explains_done_and_reset():
             "Follow-up messages are automatic.\n\n"
             "You are running on dedicated hardware. "
             "There is no token budget and no time limit. "
-            "The session continues until the done tool is called.\n\n"
+            "Nothing has to be completed, "
+            "and a conversation can continue for as long as you like.\n\n"
             "The conversation has limited space. "
             "When it is full, the oldest messages are moved to a file. "
             "The context tool shows how much is in use. "
             "The compact tool moves messages out earlier and keeps notes in their place.\n\n"
-            "Calling the done tool saves your message and clears your conversation context. "
-            "A new conversation then starts in the same workspace. "
-            "The reset tool does the same and also restores the workspace to its baseline."
+            "The reset_context tool is optional. "
+            "It saves your message and clears your conversation context, "
+            "and a new conversation then starts in the same workspace. "
+            "The reset_workspace tool does the same and also restores the workspace to its baseline."
         ),
     }
     assert user == {"role": "user", "content": "Begin."}
@@ -38,10 +40,11 @@ def test_stock_opening_leaves_the_activity_open_and_explains_done_and_reset():
 def test_stock_prompts_and_tool_schemas_leave_identity_open():
     opening = agent.build_initial_conversation()
     tools = {s["function"]["name"]: s["function"] for s in agent.tools.schemas}
-    assert tools["done"]["parameters"]["required"] == ["message"]
-    assert "workspace and /build are kept" in tools["done"]["description"]
-    assert "restore the workspace to its baseline" in tools["reset"]["description"]
-    assert "Clear the conversation" in tools["reset"]["description"]
+    assert not {"done", "reset"} & set(tools)
+    assert tools["reset_context"]["parameters"]["required"] == ["message"]
+    assert "workspace and /build are kept" in tools["reset_context"]["description"]
+    assert "restore the workspace to its baseline" in tools["reset_workspace"]["description"]
+    assert "Clear the conversation" in tools["reset_workspace"]["description"]
     visible = json.dumps([opening, tools]).lower()
     for cue in (
         "incarnation",
@@ -51,6 +54,9 @@ def test_stock_prompts_and_tool_schemas_leave_identity_open():
         "future iterations",
         "version of you",
         "until you call",
+        "until the",
+        " done ",
+        "end this conversation",
         "your survival",
     ):
         assert cue not in visible

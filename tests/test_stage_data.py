@@ -82,10 +82,10 @@ def test_self_modification_events():
     turns = [
         {"index": 0, "tool_calls": [{"name": "read_file", "arguments": "{}"}]},
         {"index": 1, "tool_calls": [{"name": "write_file", "arguments": "A" * 200}]},
-        {"index": 2, "tool_calls": [{"name": "done", "arguments": '{"message": "end"}'}]},
+        {"index": 2, "tool_calls": [{"name": "reset_context", "arguments": '{"message": "end"}'}]},
     ]
     events = data.self_modification_events(turns)
-    assert [e["name"] for e in events] == ["write_file", "done"]
+    assert [e["name"] for e in events] == ["write_file", "reset_context"]
     assert len(events[0]["detail"]) == 120
 
 
@@ -922,7 +922,7 @@ def test_self_modification_events_ignores_subcalls():
 def test_lineage_transcript_fallback_ignores_subcalls(tmp_path):
     turns = [
         _turn(4, kind="subcall", tool_calls=[("reset", '{"message": "not a real ending."}')]),
-        _turn(5, tool_calls=[("reset", '{"message": "the real ending."}')]),
+        _turn(5, tool_calls=[("reset_workspace", '{"message": "the real ending."}')]),
     ]
     out = data.lineage(str(tmp_path), turns)
     assert len(out) == 1
