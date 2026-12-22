@@ -278,6 +278,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    - The **reviewer** reads versioned bounded samples and a run heartbeat. It owns
      editions and the durable attempt marker. Reserve the interval before a paid call.
      Refuse stale, wrong-run and duplicate evidence. Samples include bounded reasoning excerpts
+     Agents choose every text it reads. Compare texts only through `stage/difftext.py`, which bounds the
+     work, and never let one line, name or file stop a pass over the rest.
      (operator decision, 2026-12-22) and each call's own result. Keep provider, model and effort
      fixed. The credential is a separate file under `AURORA_SECRET_DIR`. An empty file
      disables calls. Only Compose manages the schedule.

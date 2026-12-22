@@ -216,7 +216,8 @@ def _definitions(source: str) -> dict[str, str] | None:
 
     try:
         visit(ast.parse(source), "")
-    except (SyntaxError, ValueError, RecursionError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        # The parser reports source that is nested too deeply as a MemoryError.
         return None
     return found
 

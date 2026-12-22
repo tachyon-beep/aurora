@@ -1,6 +1,5 @@
 import bisect
 import datetime
-import difflib
 import fnmatch
 import json
 import math
@@ -10,6 +9,8 @@ import re
 import stat
 import threading
 import time
+
+from stage import difftext
 
 SELF_MOD_TOOLS = ("write_file", "migrate", "reset", "reset_workspace", "reset_context", "done")
 # Runs up to 2026-12-22 call these tools "done" and "reset".
@@ -224,12 +225,15 @@ def classify_entry_kind(request):
     A loop turn carries the agent's tool schemas; a sub-call is a bare one- or
     two-message request made by a tool the agent built for itself. A request
     matching neither shape is reported as a loop turn, so an unrecognised shape
-    keeps its place in the feed instead of disappearing from it.
+    keeps its place in the feed instead of disappearing from it. A refused request
+    recorded without its body carries the number of tools it named.
     """
     if not isinstance(request, dict):
         return "loop"
-    if request.get("tools"):
+    if request.get("tools") or request.get("request_tools"):
         return "loop"
+    if request.get("request_body_omitted"):
+        return "subcall"
     messages = request.get("messages")
     if not isinstance(messages, list):
         return "loop"
@@ -291,7 +295,8 @@ def _summarize(entry, index):
         "content": content,
         "tool_calls": tool_calls,
         "error": response.get("error"),
-        "_has_tools": bool(request.get("tools")) if isinstance(request, dict) else False,
+        "_has_tools": isinstance(request, dict)
+        and bool(request.get("tools") or request.get("request_tools")),
     }
 
 
@@ -576,7 +581,7 @@ def code_stats(work_dir):
         return dict(unavailable)
     added = 0
     removed = 0
-    diff = difflib.unified_diff(stock.splitlines(), current.splitlines(), n=0, lineterm="")
+    diff = difftext.unified_diff(stock.splitlines(), current.splitlines(), n=0, lineterm="")
     for line in diff:
         if line.startswith("+++") or line.startswith("---"):
             continue

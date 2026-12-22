@@ -8,7 +8,7 @@ RUN mkdir -p /index /samples /editions /run/observer /evidence/shared/diode /evi
     && chmod 0750 /run/observer
 COPY aurora_history/ ./aurora_history/
 COPY stage/ ./stage/
-COPY review/__init__.py review/cameras.py review/evidence.py review/export.py review/live.py review/reading.py review/records.py review/server.py review/samples.py review/protocol.py review/editions.py review/residents.py review/lives.py ./review/
+COPY review/__init__.py review/cameras.py review/evidence.py review/export.py review/health.py review/live.py review/reading.py review/records.py review/server.py review/samples.py review/protocol.py review/editions.py review/residents.py review/lives.py ./review/
 COPY review/*.js review/*.css review/*.html review/*.svg ./review/
 COPY camera_catalog.json ./
 USER 65532:65532

@@ -1336,3 +1336,79 @@ def test_segment_inventory_changes_still_make_a_new_segments_manifest(host):
     assert indexer.cycle()["changed"] is True
     second = _rows(host.store, "SELECT segments FROM revisions ORDER BY id DESC LIMIT 1")[0]
     assert second["segments"] != first["segments"]
+
+
+def _add_request(host, request, response=None, second=0):
+    entry = {"timestamp": f"2026-12-22T10:00:{second:02d}Z", "stream": "core", "request": request}
+    entry["response"] = response or {"error": {"message": "refused", "code": 400}}
+    with host.live.open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def _kinds(host):
+    with closing(host.store.connect()) as conn:
+        rows = conn.execute("SELECT kind, prompt, model FROM entries ORDER BY seq").fetchall()
+    return [tuple(row) for row in rows]
+
+
+def test_half_a_character_does_not_stop_the_index(host):
+    host.indexer().cycle()
+    before = len(_kinds(host))
+    _add_request(
+        host, {"model": "m", "messages": [{"role": "user", "content": "a \ud800 b \U0001f600"}]}
+    )
+    _add_request(host, {"model": "m", "messages": [{"role": "user", "content": "next"}]}, second=1)
+    state = host.indexer().cycle()
+    assert state["error"] is None and state["live_complete"]
+    assert _kinds(host)[before:] == [("subcall", "a ? b \U0001f600", "m"), ("subcall", "next", "m")]
+
+
+def test_a_line_that_cannot_be_indexed_is_kept_as_unreadable(host, monkeypatch):
+    host.indexer().cycle()
+    before = len(_kinds(host))
+    ingest = Indexer._ingest
+
+    def fail_once(self, conn, raw, *args):
+        ingest(self, conn, raw, *args)
+        if b"poison" in raw and len(args) == 3:
+            raise OverflowError
+
+    monkeypatch.setattr(Indexer, "_ingest", fail_once)
+    for second, text in enumerate(("one", "poison", "two")):
+        _add_request(
+            host, {"model": "m", "messages": [{"role": "user", "content": text}]}, second=second
+        )
+    state = host.indexer().cycle()
+    assert state["error"] is None and state["new_entries"] == 3
+    assert [kind for kind, *_ in _kinds(host)[before:]] == ["subcall", "unreadable", "subcall"]
+
+
+def test_a_note_name_that_is_not_text_is_not_listed(host):
+    folder = os.fsencode(host.tombstones)
+    known = host.source.list_tombstones()
+    with open(folder + b"/incarnation-\xff.txt", "wb") as f:
+        f.write(b"x")
+    assert host.source.list_tombstones() == known
+    assert host.indexer().cycle()["error"] is None
+
+
+def test_a_refused_request_without_its_body_does_not_restart_the_comparison(host):
+    host.indexer().cycle()
+    tools = [{"type": "function", "function": {"name": "look"}}]
+    messages = [{"role": "user", "content": f"line {n}"} for n in range(4)]
+    omitted = {"request_body_omitted": True, "request_bytes": 9, "request_messages": 4}
+    _add_request(host, {"model": "m", "messages": messages, "tools": tools})
+    _add_request(host, omitted | {"model": "m", "request_tools": 1}, second=1)
+    _add_request(host, {"model": "m", "messages": messages, "tools": tools}, second=2)
+    _add_request(host, omitted | {"model": "m", "request_tools": 0}, second=3)
+    # A new process reads the last request back from the store.
+    host.indexer().cycle()
+    _add_request(host, {"model": "m", "messages": messages, "tools": tools}, second=4)
+    host.indexer().cycle()
+    with closing(host.store.connect()) as conn:
+        rows = conn.execute(
+            "SELECT kind, input_counts FROM entries ORDER BY seq DESC LIMIT 4"
+        ).fetchall()
+    assert [row["kind"] for row in rows] == ["loop", "subcall", "loop", "loop"]
+    for row in (rows[0], rows[2]):
+        assert json.loads(row["input_counts"])["identical"]

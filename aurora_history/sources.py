@@ -102,12 +102,13 @@ def tombstone_file(folder: Path, label: str) -> Path:
 
 
 def is_plain_name(name: str, pattern: re.Pattern) -> bool:
-    """Whether a listed name can be used as one path component: it matches the pattern
-    and names no other directory."""
+    """Whether a listed name can be used as one path component: it matches the pattern,
+    names no other directory and is valid UTF-8, which the index requires."""
     return (
         isinstance(name, str)
         and pattern.fullmatch(name) is not None
         and not any(c in name for c in ("/", "\\", "\x00"))
+        and not any("\ud800" <= c <= "\udfff" for c in name)
         and name not in (".", "..")
     )
 
@@ -287,7 +288,7 @@ class DirectorySource:
         found = [
             TombstoneInfo(label=name, mtime=info.st_mtime, size=info.st_size)
             for name, info in _regular_files(self.tombstones, TOMBSTONE_PATTERN)
-            if name.endswith(".txt")
+            if name.endswith(".txt") and is_plain_name(name, TOMBSTONE_PATTERN)
         ]
         try:
             names = os.listdir(self.tombstones)

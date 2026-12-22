@@ -7,7 +7,6 @@ entry, call or field the revision does not hold is answered as not found, never 
 nearby record.
 """
 
-import difflib
 import json
 import re
 
@@ -31,6 +30,7 @@ from aurora_history.views_common import (
     outcome,
     raw_line,
 )
+from stage import difftext
 
 ARG_LINES, ARG_CHARS = 12, 1_200
 ARG_VALUE_CHARS = 60
@@ -328,7 +328,7 @@ def compare_view(ctx, conn, params: dict) -> dict:
     previous = _call(snap, call["prev_seq"], call["prev_pos"])
     before = _arguments(previous["arguments"]) or {}
     old = before.get(name) if isinstance(before.get(name), str) else ""
-    diff = difflib.unified_diff(
+    diff = difftext.unified_diff(
         old.splitlines(),
         args[name].splitlines(),
         fromfile="previous recorded write",

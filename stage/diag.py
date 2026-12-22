@@ -450,7 +450,9 @@ def _request_row(record, index, epoch):
         "timestamp": str(record.get("timestamp") or "")[:TIMESTAMP_CAP] or None,
         "epoch": epoch,
         "model": str(request.get("model") or "")[:MODEL_CAP] or None,
-        "messages": len(messages) if isinstance(messages, list) else 0,
+        "messages": len(messages)
+        if isinstance(messages, list)
+        else _token_count(request.get("request_messages")) or 0,
         "prompt_tokens": _token_count(usage.get("prompt_tokens")),
         "completion_tokens": _token_count(usage.get("completion_tokens")),
         "total_tokens": _token_count(usage.get("total_tokens")),

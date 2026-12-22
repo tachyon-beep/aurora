@@ -10,12 +10,12 @@ refused attempt, or a tool_call_id unique to both windows. A message the evidenc
 place is reported as ambiguous instead of being guessed new or carried.
 """
 
-import difflib
 import json
 from collections import Counter, defaultdict, deque
 from dataclasses import asdict, dataclass, fields
 
 from aurora_history.records import Record, message_text
+from stage.difftext import BoundedMatcher
 
 NEW = "new"
 CARRIED = "carried"
@@ -174,10 +174,8 @@ def observe(prev: Record | None, cur: Record) -> Observation:
                 status[i] = NEW
     elif not prev.has_reply:
         # A refused attempt: the loop appended nothing, so match the windows in order.
-        matcher = difflib.SequenceMatcher(
-            a=[prev_keys[j] for j in prev_rest],
-            b=[cur_keys[i] for i in cur_rest],
-            autojunk=False,
+        matcher = BoundedMatcher(
+            [prev_keys[j] for j in prev_rest], [cur_keys[i] for i in cur_rest], autojunk=False
         )
         prev_matched = [False] * len(prev_rest)
         cur_matched = [False] * len(cur_rest)

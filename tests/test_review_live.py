@@ -4,7 +4,7 @@ import time
 import pytest
 
 from aurora_history.fixtures import build_fixture
-from review import live
+from review import health, live
 from stage import data, diag, sensecam
 
 
@@ -174,3 +174,31 @@ def test_live_snapshot_ignores_a_symlinked_shared_diode(tmp_path):
     store = live.LiveRecords(root, tmp_path / "index", env=settings(1))
     store.refresh()
     assert store.fleet()["agents"][0]["stage"]["diode"]["published_total"] == 0
+
+
+def test_a_failed_pass_does_not_end_the_reader_and_a_stalled_one_is_unhealthy(
+    tmp_path, monkeypatch, capsys
+):
+    marker = health.marker(tmp_path, "test-run")
+    marker.parent.mkdir()
+    marker.touch()
+    monkeypatch.setattr(live, "POLL_SECONDS", 0.01)
+    store = live.LiveRecords(tmp_path / "mounts", tmp_path, env=settings(1))
+    passes = []
+
+    def refresh():
+        assert passes or not marker.exists()
+        passes.append(1)
+        if len(passes) == 1:
+            raise MemoryError
+        if len(passes) == 3:
+            store._stopped.set()
+
+    monkeypatch.setattr(store, "refresh", refresh)
+    store.prepare()
+    store._poller.join(timeout=10)
+    assert len(passes) == 3 and "Observation failed (MemoryError)" in capsys.readouterr().err
+    seen = marker.stat().st_mtime
+    assert not health.stalled(marker, seen + health.MAX_AGE - 1)
+    assert health.stalled(marker, seen + health.MAX_AGE + 1)
+    assert not health.stalled(tmp_path / "absent")

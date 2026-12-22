@@ -487,7 +487,7 @@ services:
           create_host_path: false
       - observer_socket:/run/observer
     healthcheck:
-      test: ["CMD", "python", "-B", "-c", "import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect('/run/observer/http.sock')"]
+      test: ["CMD", "python", "-B", "-m", "review.health"]
       interval: 15s
       start_period: 10s
       start_interval: 1s

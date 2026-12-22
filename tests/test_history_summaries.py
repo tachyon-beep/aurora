@@ -879,3 +879,7 @@ def test_load_settings_keeps_a_whole_run_inside_the_daily_budget(monkeypatch):
     tight = config.load_settings(True, daily_requests=5, max_chunks=8)
     assert tight.max_chunks + 3 <= tight.daily_requests
     assert config.load_settings(True, daily_requests=2).max_chunks == 1
+
+
+def test_source_nested_too_deeply_to_parse_has_no_functions():
+    assert summaries._definitions("x = " + "-" * 6100 + "1") is None

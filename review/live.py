@@ -3,6 +3,7 @@
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from aurora_history.sources import LIVE_NAME, DirectorySource
 from aurora_history.views_common import RevisionUnavailable, Snapshot, life_row
-from review import protocol, residents
+from review import health, protocol, residents
 from review.records import RecordResponse, Records
 from review.samples import sources_active
 from stage import codewatch, data, projection
@@ -27,6 +28,7 @@ SLOT_ERRORS = (
     LookupError,
     AttributeError,
     RecursionError,
+    MemoryError,
     OverflowError,
     RevisionUnavailable,
 )
@@ -118,18 +120,25 @@ class LiveRecords:
         self._start_lock = threading.Lock()
         self._poller = None
         self._stopped = threading.Event()
+        self._observed = health.marker(state_dir, self.run_id)
         self._current = (0, [a | {"stage": None, "error": "Indexing"} for a in self.roster], {})
 
     def prepare(self):
         """Start a single background reader. HTTP requests only read the resulting projection."""
         with self._start_lock:
             if self._poller is None:
+                self._observed.unlink(missing_ok=True)
                 self._poller = threading.Thread(target=self._index_loop, daemon=True)
                 self._poller.start()
 
     def _index_loop(self):
         while not self._stopped.is_set():
-            self.refresh()
+            try:
+                self.refresh()
+                self._observed.touch()
+            except Exception as exc:
+                # The evidence is written by agents. One bad pass must not end the reader.
+                print(f"Observation failed ({type(exc).__name__})", file=sys.stderr, flush=True)
             self._stopped.wait(POLL_SECONDS)
 
     def refresh(self):

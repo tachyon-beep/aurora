@@ -13,12 +13,11 @@ outside the lock, over a capped read, so agent-authored source of any shape
 can neither block a request nor hold other observers.
 """
 
-import difflib
 import os
 import threading
 import time
 
-from stage import data
+from stage import data, difftext
 
 MAX_SOURCE_BYTES = 262_144
 EXCERPT_LINES = 14
@@ -122,7 +121,7 @@ def _describe(previous, current, now):
     """
     added = removed = 0
     body = []
-    diff = difflib.unified_diff(previous, current, lineterm="", n=1)
+    diff = difftext.unified_diff(previous, current, lineterm="", n=1)
     for position, line in enumerate(diff):
         if position < 2:
             continue

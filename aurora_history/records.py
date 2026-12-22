@@ -83,6 +83,14 @@ def message_text(message: dict) -> str:
     return ""
 
 
+def unreadable(raw: bytes) -> Record:
+    """The record of a line that cannot be used, with its time when the line shows one."""
+    text = raw.decode("utf-8", errors="replace")
+    return _unreadable(
+        raw, hashlib.sha256(raw).hexdigest(), None, _timestamp_from_record_prefix(text)
+    )
+
+
 def _unreadable(raw: bytes, sha: str, timestamp: str | None, epoch: float | None) -> Record:
     return Record(
         sha=sha,
@@ -170,8 +178,12 @@ def parse_line(raw: bytes) -> Record:
     text = raw.decode("utf-8", errors="replace")
     try:
         entry = json.loads(text)
+        if "\\ud" in text or "\\uD" in text:
+            # An escape can name half of a character, which the index cannot store.
+            whole = json.dumps(entry, ensure_ascii=False).encode("utf-8", errors="replace")
+            entry = json.loads(whole)
     except (ValueError, RecursionError):
-        return _unreadable(raw, sha, None, _timestamp_from_record_prefix(text))
+        return unreadable(raw)
     if not isinstance(entry, dict):
         return _unreadable(raw, sha, None, None)
     timestamp = entry.get("timestamp") if isinstance(entry.get("timestamp"), str) else None

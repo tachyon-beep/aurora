@@ -518,7 +518,8 @@ def identical_to_attempt(snap: Snapshot, row, place, obs: dict | None) -> int | 
     if place is None or place["life_ix"] is None:
         return None
     prev = snap.conn.execute(
-        "SELECT seq FROM entries WHERE kind = 'loop' AND seq < ? ORDER BY seq DESC LIMIT 1",
+        "SELECT seq FROM entries WHERE kind = 'loop' AND msg_count > 0 AND seq < ?"
+        " ORDER BY seq DESC LIMIT 1",
         (row["seq"],),
     ).fetchone()
     before = snap.place(prev["seq"]) if prev is not None else None

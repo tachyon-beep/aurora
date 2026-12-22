@@ -19,7 +19,6 @@ or the tombstone manifest changed, with the lives and placement computed for it.
 """
 
 import datetime
-import difflib
 import gzip
 import hashlib
 import json
@@ -34,7 +33,7 @@ from pathlib import Path
 from aurora_history import sources
 from aurora_history.observe import AMBIGUOUS, NEW, observe
 from aurora_history.placement import EntryMeta, Tomb, place
-from aurora_history.records import Call, Record, entry_key, message_text, parse_line
+from aurora_history.records import Call, Record, entry_key, message_text, parse_line, unreadable
 from aurora_history.sources import (
     ARCHIVE_PATTERN,
     NOT_REGULAR,
@@ -46,6 +45,7 @@ from aurora_history.sources import (
     is_plain_name,
 )
 from aurora_history.store import Store
+from stage import difftext
 from stage.data import _ending_kind, names_own_source
 
 LIVE_PREFIX = "live:"
@@ -65,6 +65,16 @@ ARCHIVE_NOT_FOUND = "archive not found; entries retained"
 WAIT_FOR_ARCHIVE_SECONDS = 300
 CORRUPT_TEXT = "archive could not be decompressed"
 CORRUPT_ARCHIVE = (gzip.BadGzipFile, EOFError, zlib.error)
+# Faults that come from what a line holds, not from the disk or the database.
+UNINDEXABLE = (
+    ValueError,
+    TypeError,
+    LookupError,
+    AttributeError,
+    RecursionError,
+    MemoryError,
+    OverflowError,
+)
 _TOMBSTONE_STAMP = re.compile(r"^(?:incarnation|session)-(\d{8}_\d{6}_\d{6})-")
 
 
@@ -173,7 +183,7 @@ def _source_argument(args: dict) -> str | None:
 def _diff_size(old: str, new: str) -> tuple[int, int]:
     """Lines added and removed between two texts, as a unified diff counts them."""
     added = removed = 0
-    diff = difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0)
+    diff = difftext.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=0)
     for number, line in enumerate(diff):
         if number < 2:
             continue
@@ -559,7 +569,7 @@ class Indexer:
                         remapping = remapped < len(generation)
                         continue
                     remapping = False
-                    self._ingest(conn, raw, info.name, number, offset)
+                    self._ingest_line(conn, raw, info.name, number, offset)
             if remapped < len(generation):
                 conn.execute("UPDATE segments SET mismatch = 1 WHERE name = ?", (info.name,))
             heads = list(archived)
@@ -655,7 +665,7 @@ class Indexer:
                 for raw in chunk.data[: end - 1].split(b"\n"):
                     live_line += 1
                     if raw.strip():
-                        self._ingest(conn, raw, segment, live_line, offset)
+                        self._ingest_line(conn, raw, segment, live_line, offset)
                     offset += len(raw) + 1
                 live_offset = chunk.offset + end
                 self.store.set_meta(conn, "live_offset", live_offset)
@@ -687,7 +697,8 @@ class Indexer:
         """The previous loop entry in index order, reloaded from its line after a restart."""
         if not self._prev_loaded:
             row = conn.execute(
-                "SELECT seq FROM entries WHERE kind = 'loop' ORDER BY seq DESC LIMIT 1"
+                "SELECT seq FROM entries WHERE kind = 'loop' AND msg_count > 0"
+                " ORDER BY seq DESC LIMIT 1"
             ).fetchone()
             self._prev_loop = None
             if row is not None:
@@ -698,14 +709,29 @@ class Indexer:
             self._prev_loaded = True
         return self._prev_loop
 
-    def _ingest(self, conn, raw: bytes, segment: str, line: int, offset: int) -> None:
-        rec = parse_line(raw)
+    def _ingest_line(self, conn, raw: bytes, segment: str, line: int, offset: int) -> None:
+        """Index one line. A line that cannot be indexed is kept as unreadable, so that it
+        does not hold back the lines around it."""
+        before = self._new, self._prev_loop, self._prev_loaded
+        conn.execute("SAVEPOINT line")
+        try:
+            self._ingest(conn, raw, segment, line, offset)
+        except UNINDEXABLE:
+            conn.execute("ROLLBACK TO line")
+            self._new, self._prev_loop, self._prev_loaded = before
+            Indexer._ingest(self, conn, raw, segment, line, offset, unreadable(raw))
+        conn.execute("RELEASE line")
+
+    def _ingest(self, conn, raw, segment, line, offset, rec: Record | None = None) -> None:
+        rec = parse_line(raw) if rec is None else rec
         occ = (
             1 + conn.execute("SELECT COUNT(*) FROM entries WHERE sha = ?", (rec.sha,)).fetchone()[0]
         )
         observation = None
         prompt = None
-        if rec.kind == "loop":
+        # A refused request can be recorded without its messages. The next one is then
+        # compared with the last request whose messages are known.
+        if rec.kind == "loop" and rec.messages:
             observation = observe(self._previous_loop(conn), rec)
             self._prev_loop = rec
         elif rec.kind in ("subcall", "stream") and rec.messages:

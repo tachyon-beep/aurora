@@ -23,6 +23,7 @@ ERRORS = (
     LookupError,
     AttributeError,
     RecursionError,
+    MemoryError,
     OverflowError,
     NotFound,
     SourceFailed,

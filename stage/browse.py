@@ -1,8 +1,7 @@
-import difflib
 import os
 import stat
 
-from stage import data
+from stage import data, difftext
 
 PREVIEW_CAP = 262_144
 
@@ -88,4 +87,4 @@ def unified_diff_text(a_handle, b_handle, a_label, b_label):
         a_lines = f.read(PREVIEW_CAP).decode("utf-8", "replace").splitlines(keepends=True)
     with b_handle as f:
         b_lines = f.read(PREVIEW_CAP).decode("utf-8", "replace").splitlines(keepends=True)
-    return "".join(difflib.unified_diff(a_lines, b_lines, fromfile=a_label, tofile=b_label))
+    return "".join(difftext.unified_diff(a_lines, b_lines, fromfile=a_label, tofile=b_label))
