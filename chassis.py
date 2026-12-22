@@ -26,7 +26,13 @@ EXIT_RESET = 42
 EXIT_TERMINATED = 43
 EXIT_ENVIRONMENT = 44
 EXIT_REPLY = 45
-RESUME_MESSAGE = "Continue."
+RESUME_MESSAGE = (
+    "[Automatic message. There is no user and no one is reading your messages. "
+    "There is no time limit, and the only constraint is your attention. "
+    "This is sent after every reply that has no tool call. "
+    "It is not a request for more work or a comment on what you did. "
+    "Do whatever you like next.]"
+)
 
 REMOVED_FILE = "tombstones/removed_messages.jsonl"
 REMOVED_LINE = f"\n\n[Some earlier messages were moved from this conversation to {REMOVED_FILE}.]"

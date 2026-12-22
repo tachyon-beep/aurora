@@ -5,7 +5,7 @@ import pytest
 
 import chassis
 
-CONTINUATION = {"role": "user", "content": "Continue."}
+CONTINUATION = {"role": "user", "content": chassis.RESUME_MESSAGE}
 
 
 def _fake_response(content=None, tool_calls=None, reasoning=None, encrypted=None):

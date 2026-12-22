@@ -261,7 +261,7 @@ and latest review. The garden, pump, cameras, outputs and history remain availab
 `reset_context` saves a message and starts a new conversation in the same workspace. `reset_workspace` also restores
 the workspace. Each new conversation starts at `Begin.`, followed by the name of the
 folder that the previous conversation left, if there is one.
-A plain reply still leads to `Continue.` after the usual pause.
+A plain reply still leads to an automatic message after the usual pause.
 
 **Stop or switch** with `docker compose down`, then press Ctrl+C in the model terminal.
 [Capture first](dashboard.md#saving-a-run) to save the RAM workspace. Run

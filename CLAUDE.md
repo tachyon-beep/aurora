@@ -472,7 +472,11 @@ remove genesis tools without intent.
 experimenters to vary the system and user turns independently. Both are on the image allow-list
 alongside `chassis.py`. Resuming a checkpoint uses its saved opening turns. Only when
 the checkpoint ends in an assistant reply without tool calls does the harness append
-`Continue.` as a single user turn. This is an automatic cue from the harness.
+`RESUME_MESSAGE` from `chassis.py` as a single user turn. It says that it is automatic and asks for
+nothing. By operator ruling of 2026-12-22 it also says that no one is reading and that attention is
+the only constraint. Neither is strictly true: the operator reads the record, and services have
+quotas. This is the one exception to invariant 2. A bare `Continue.` led the agent to work for a
+user it could not satisfy.
 
 ## Development
 

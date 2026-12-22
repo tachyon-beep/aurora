@@ -129,7 +129,7 @@ def test_a_reply_that_cannot_be_saved_continues_in_memory(monkeypatch, tmp_path)
     with pytest.raises(SystemExit) as stop:
         chassis.main(module)
     assert stop.value.code == chassis.EXIT_REPLY
-    assert [m["content"] for m in sent[1]["messages"]] == ["u", "first", "Continue."]
+    assert [m["content"] for m in sent[1]["messages"]] == ["u", "first", chassis.RESUME_MESSAGE]
     assert module.conversation_history is held and held[-1]["content"] == "second"
 
 
