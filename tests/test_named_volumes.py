@@ -105,5 +105,7 @@ def test_external_storage_keeps_all_writes_on_run_disk(tmp_path, monkeypatch, ho
         run / "sense",
         run / "diode_camera",
         run / "diode_video",
+        run / "diode_call",
+        run / "video_call",
     }
     assert not run.exists()

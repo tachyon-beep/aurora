@@ -173,7 +173,10 @@ class Records:
         base = self.snapshot / f"agent-{n}"
         shared = self.snapshot / "shared"
         roots = {name: base / name for name in ("telemetry", "transcripts", "stage_state")}
-        roots.update({name: shared / name for name in ("diode", "sense", "video")})
+        roots.update({name: shared / name for name in ("diode", "press", "sense", "video")})
+        if not roots["press"].exists():
+            # Before 2026-12-22 the press was a folder of the diode volume.
+            roots["press"] = shared / "diode/press"
         if self.live:
             del roots["stage_state"], roots["video"]
         roots["work"] = base / "telemetry/work"
@@ -287,11 +290,11 @@ class Records:
             where.append("e.epoch>?")
             args.append(start)
         if params.get("infrastructure") == "1":
-            roots = ("/diode", "/sense", "/video", "/pump", "/state", "/build")
+            roots = ("/diode", "/press", "/sense", "/video", "/pump", "/state", "/build")
             where.append(
                 "EXISTS (SELECT 1 FROM calls c WHERE c.seq=e.seq AND ("
                 + " OR ".join("instr(c.arguments, ?) > 0" for _ in roots)
-                + "))"
+                + " OR c.name GLOB 'diode_*' OR c.name GLOB 'video_*'))"
             )
             args.extend(roots)
         if stream := params.get("stream"):

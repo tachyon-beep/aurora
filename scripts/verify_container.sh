@@ -267,7 +267,7 @@ for name in $names; do
   mkdir -m 0755 "$AURORA_VOLUMES_DIR/$name" "$AURORA_VOLUMES_DIR/$name/data"
   scratch_dirs="$scratch_dirs /scratch/volumes/$name/data"
 done
-mkdir -m 0755 "$AURORA_VOLUMES_DIR/sense" "$AURORA_VOLUMES_DIR/diode_camera" "$AURORA_VOLUMES_DIR/diode_video"
+mkdir -m 0755 "$AURORA_VOLUMES_DIR/sense" "$AURORA_VOLUMES_DIR/diode_camera" "$AURORA_VOLUMES_DIR/diode_video" "$AURORA_VOLUMES_DIR/diode_call" "$AURORA_VOLUMES_DIR/video_call"
 mkdir -m 0700 "$AURORA_SECRET_DIR" "$AURORA_EDGE_DATA"
 "$PY" -c 'import secrets; print(secrets.token_urlsafe(24))' > "$AURORA_SECRET_DIR/observer_password"
 : > "$AURORA_SECRET_DIR/review_key"
@@ -275,7 +275,7 @@ chmod 0644 "$AURORA_SECRET_DIR/observer_password" "$AURORA_SECRET_DIR/review_key
 scratch_dirs="$scratch_dirs /scratch/volumes/edge"
 scratch_owned=1
 docker run --rm --network none --user 0 -v "$VERIFY_ROOT:/scratch" \
-  --entrypoint chown "aurora-harness:$VERIFY_TAG" -h 65532:65532 $scratch_dirs /scratch/volumes/sense /scratch/volumes/diode_camera /scratch/volumes/diode_video
+  --entrypoint chown "aurora-harness:$VERIFY_TAG" -h 65532:65532 $scratch_dirs /scratch/volumes/sense /scratch/volumes/diode_camera /scratch/volumes/diode_video /scratch/volumes/diode_call /scratch/volumes/video_call
 
 # The agent's bounded mount roots at this host count, from the manifest, and
 # the ones among them it can write.
@@ -407,7 +407,9 @@ docker compose exec -T agent sh -c '
   test -f /garden/README.md &&
   test -f /garden/runtime.md &&
   test -f /garden/afterimage.txt &&
-  test "$(find /garden -maxdepth 1 -mindepth 1 | wc -l)" -eq 4 &&
+  test -f /garden/diode.md &&
+  test -f /garden/video.md &&
+  test "$(find /garden -maxdepth 1 -mindepth 1 | wc -l)" -eq 6 &&
   test -d /garden/machine_learning_game/games &&
   test -z "$(find /garden -type l)"
 '
@@ -415,7 +417,7 @@ docker compose exec -T agent cat /garden/afterimage.txt > "$VERIFY_ROOT/afterima
 cmp scripts/garden/afterimage.txt "$VERIFY_ROOT/afterimage.txt"
 test "$(docker compose exec -T agent find /garden/machine_learning_game -type f | wc -l)" \
   -eq "$(find garden_export/machine_learning_game -type f | wc -l)"
-docker compose exec -T agent sh -c 'test -w /press && test -f /press/ABOUT && test /press -ef /diode/press'
+docker compose exec -T agent sh -c 'test -w /press && test -f /press/ABOUT && test ! -e /diode && test ! -e /video'
 if [ "$VERIFY_HOSTS" = 4 ]; then
   for tree in $work_trees; do
     docker compose exec -T agent cat "$tree/saltmere.md" > "$VERIFY_ROOT/folio"
@@ -518,11 +520,24 @@ if [ "$sense_status_ok" -ne 1 ]; then
   echo "FAIL: /sense/status.json has not appeared"; exit 1
 fi
 
-echo "==> /video is present in the agent and writable"
-docker compose exec -T agent test -d /video
-if ! docker compose exec -T agent sh -c 'echo x > /video/_probe && rm -f /video/_probe'; then
-  echo "FAIL: /video is not writable by the agent"; exit 1
-fi
+echo "==> the diode and the video service answer every recorder, and nothing in the agent"
+docker compose exec -T agent sh -c '
+  for path in /diode /video /diode_call /video_call; do test ! -e "$path" || exit 1; done
+' || { echo "FAIL: the agent can reach a service directory"; exit 1; }
+for svc in recorder $further_recorders; do
+  docker compose exec -T "$svc" python -B -c '
+import os, diode_calls
+def ask(service, name, **arguments):
+    folder = f"/{service}_call"
+    assert not os.access(folder, os.W_OK), f"{folder} is writable"
+    return diode_calls.ask(name, arguments, 60, f"{folder}/call.sock")
+assert "UTC" in ask("diode", "diode_time")["text"]
+assert "refused" in ask("diode", "diode_fetch", url="http://169.254.169.254/")["text"].lower()
+assert ask("diode", "diode_later")["handled"] is False
+assert ask("video", "video_still", seconds="5")["text"] == "no video is bound"
+assert ask("video", "diode_time")["handled"] is False
+' || { echo "FAIL: $svc has no working private services"; exit 1; }
+done
 
 echo "==> video holds no credential"
 # A shape match against the full container env ('(KEY|TOKEN|SECRET|PASSWORD)=')
@@ -545,18 +560,6 @@ if printf '%s\n' "$video_env" \
   | grep -Ev '^GPG_KEY=' \
   | grep -Eq '(KEY|TOKEN|SECRET|PASSWORD)='; then
   echo "FAIL: a credential is present in the video service environment"; exit 1
-fi
-
-echo "==> the video service publishes state.json"
-video_state_ok=0
-for _ in 1 2 3 4 5 6; do
-  if docker compose exec -T agent test -f /video/state.json 2>/dev/null; then
-    video_state_ok=1; break
-  fi
-  sleep 5
-done
-if [ "$video_state_ok" -ne 1 ]; then
-  echo "FAIL: /video/state.json has not appeared"; exit 1
 fi
 
 echo "==> cargo builds a new project offline against /vendor"
@@ -766,42 +769,13 @@ if docker compose exec -T agent sh -c 'test -f /opt/agent/diode.py'; then
   echo "FAIL: diode.py leaked into the agent image"; exit 1
 fi
 
-echo "==> agent and diode share /diode; diode writes HELP.md and state.json"
-docker compose exec -T agent sh -c 'printf "{\"commands\":[\"help\"],\"variables\":{}}" > /diode/console.json'
-sleep 10
-docker compose exec -T agent sh -c 'test -f /diode/HELP.md && grep -q fetchhttp /diode/HELP.md'
-docker compose exec -T agent sh -c 'test -f /diode/state.json'
-
-echo "==> diode SSRF: an internal target is refused"
-docker compose exec -T agent sh -c 'printf "{\"commands\":[\"fetchhttp http://169.254.169.254/\"],\"variables\":{}}" > /diode/console.json'
-sleep 10
-docker compose exec -T agent sh -c 'grep -rqi "refused" /diode/output/'
-
-echo "==> diode affordance: enable_clock unlocks the time command in help"
-docker compose exec -T agent sh -c 'printf "{\"commands\":[\"help\"],\"variables\":{\"enable_clock\":true}}" > /diode/console.json'
-sleep 10
-docker compose exec -T agent sh -c 'grep -q "time ->" /diode/HELP.md'
-
-echo "==> diode affordance: enable_clone unlocks the clone command in help"
-docker compose exec -T agent sh -c 'printf "{\"commands\":[\"help\"],\"variables\":{\"enable_clone\":true}}" > /diode/console.json'
-sleep 10
-docker compose exec -T agent sh -c 'grep -q "clone <owner>/<repo>" /diode/HELP.md'
-
-echo "==> speech gate does not open from the agent-writable console"
+echo "==> speech is answered only when the operator configures it"
 if docker compose exec -T diode sh -c 'test -z "$ENABLE_SPEECH"'; then
-  docker compose exec -T agent sh -c 'printf "{\"commands\":[\"help\"],\"variables\":{\"enable_speech\":true}}" > /diode/console.json'
-  sleep 10
-  # The help text is "speak <text> -> ...", so the pattern has to carry the
-  # argument; "speak ->" would match nothing and pass whatever the gate did.
-  if docker compose exec -T agent sh -c 'grep -q "speak <text>" /diode/HELP.md'; then
-    echo "FAIL: the console alone made the credentialed command available"; exit 1
-  fi
-  if docker compose exec -T agent sh -c 'grep -q "enable_speech" /diode/HELP.md'; then
-    echo "FAIL: help offers a speech gate variable that does not work"; exit 1
-  fi
-  docker compose exec -T agent sh -c 'grep -q "fetchhttp <url>" /diode/HELP.md' || {
-    echo "FAIL: help did not refresh, so the speech assertions proved nothing"; exit 1
-  }
+  docker compose exec -T recorder python -B -c '
+import diode_calls
+answer = diode_calls.ask("diode_speak", {"text": "x"}, 30, "/diode_call/call.sock")
+assert answer["text"] == "not available: speak", answer
+' || { echo "FAIL: speech was answered while it is off"; exit 1; }
 else
   echo "    skipped: ENABLE_SPEECH is set in this stack"
 fi

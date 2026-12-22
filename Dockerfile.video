@@ -14,7 +14,6 @@ COPY --chown=videouser:videouser media_link.py diode_calls.py video.py /opt/vide
 # and the agent run as uid 65532 and write to it, and cap_drop:[ALL] +
 # no-new-privileges means neither can write a root-owned mount.
 RUN mkdir -p /diode_video /video_call && chown videouser:videouser /diode_video /video_call
-RUN mkdir -p /video && chown videouser:videouser /video
 
 USER videouser
 WORKDIR /opt/video

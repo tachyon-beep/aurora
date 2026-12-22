@@ -160,6 +160,16 @@ def _mounts(mounts: list[tuple[str, str, bool]], named: bool) -> str:
     )
 
 
+def _call_sockets(named: bool) -> str:
+    """The two directories where the diode and the video service answer every recorder."""
+    folders = ("diode_call", "video_call")
+    if named:
+        return "".join(f"      - {name}:/{name}:ro\n" for name in folders)
+    return "".join(
+        _bind(f"{volume_images.SOURCE_ROOT}/{name}", f"/{name}", True) for name in folders
+    )
+
+
 def _host1_mounts(role: str, count: int) -> list[tuple[str, str, bool]]:
     """Host 1's mounts, for one base service, of the kinds the base file lacks.
 
@@ -221,6 +231,8 @@ def _recorder(n: int, count: int, named: bool) -> str:
       HOST_STREAM_API_KEY: ${{HOST{n}_STREAM_API_KEY:-}}
       STREAM_UPSTREAM_URL: {fallback(n, "STREAM_UPSTREAM_URL")}
       TRANSCRIPT_DIR: /transcripts
+      DIODE_CALL_SOCKET: /diode_call/call.sock
+      VIDEO_CALL_SOCKET: /video_call/call.sock
       AGENT_CONSOLE_FILE: /llm/console{n}/console.json
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -228,7 +240,7 @@ def _recorder(n: int, count: int, named: bool) -> str:
       - 1.1.1.1
       - 8.8.8.8
     volumes:
-{_mounts(volume_images.mounts_for("recorder", n, count), named)}    networks: [egress]
+{_mounts(volume_images.mounts_for("recorder", n, count), named)}{_call_sockets(named)}    networks: [egress]
     read_only: true
     tmpfs:
       - /tmp

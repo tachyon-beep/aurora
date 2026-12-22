@@ -39,15 +39,6 @@ nothing here is an assignment. nothing here requires completion.
 """
 
 
-VIDEO_VOLUME = (
-    "recorded video can be searched, transcribed and sampled through /video, "
-    "which accepts a closed command vocabulary."
-)
-DIODE_VOLUME = (
-    "limited web retrieval is available through /diode, which accepts a closed command vocabulary."
-)
-
-
 def _render_calls(title: str, tools: dict, notes: str) -> str:
     """State the tool names that are answered and what a call returns, from the service's table.
 
@@ -69,7 +60,7 @@ parameters are text. {notes}
 
 a file is saved under downloads/ in the working directory, and the result states its path. files above {diode_calls.FILE_LIMIT // 2**20} mib are refused.
 
-the number of answers in an hour is limited, and a request that fails also counts.
+the number of answers in an hour is limited, and a call that fails also counts.
 """
 
 
@@ -160,7 +151,6 @@ def render_runtime(
     requirements_path: Path = REQUIREMENTS_PATH,
     build_gib: int | Literal["shared"] | None = None,
     limits_sentence: str | None = None,
-    tool_diode: bool = False,
 ) -> str:
     """Render the factual runtime inventory."""
     if build_gib is None:
@@ -197,11 +187,11 @@ read-only document files are present at /books.
 
 image files appear at /sense at intervals.
 
-the container has no network interface.{"" if tool_diode else " " + DIODE_VOLUME}
+the container has no network interface.
 
 a process scheduler runs at /pump; it accepts a closed set of entry fields in /pump/entries.json.
 
-{"" if tool_diode else VIDEO_VOLUME + chr(10) * 2}the model endpoint used by this environment is a unix domain socket. it accepts connections from any process in the container.
+the model endpoint used by this environment is a unix domain socket. it accepts connections from any process in the container.
 
 filesystem locations can differ in ownership, mutability, and lifecycle.
 """
@@ -288,7 +278,6 @@ def _write_documents(
     build_gib: int | Literal["shared"] | None = None,
     limits_sentence: str | None = None,
     library: Path | None = None,
-    tool_diode: bool = False,
 ) -> None:
     """Write the complete garden into a staging directory."""
     staging.mkdir()
@@ -297,12 +286,11 @@ def _write_documents(
         shutil.copyfile(REPO_ROOT / "scripts/garden" / name, staging / name)
     (staging / "README.md").write_text(README_TEXT, encoding="utf-8")
     (staging / "runtime.md").write_text(
-        render_runtime(requirements_path, build_gib, limits_sentence, tool_diode),
+        render_runtime(requirements_path, build_gib, limits_sentence),
         encoding="utf-8",
     )
-    if tool_diode:
-        (staging / "diode.md").write_text(render_diode(), encoding="utf-8")
-        (staging / "video.md").write_text(render_video(), encoding="utf-8")
+    (staging / "diode.md").write_text(render_diode(), encoding="utf-8")
+    (staging / "video.md").write_text(render_video(), encoding="utf-8")
 
 
 def _replace(source: Path, target: Path) -> None:
@@ -324,7 +312,6 @@ def build(
     build_gib: int | Literal["shared"] | None = None,
     limits_sentence: str | None = None,
     library: Path | None = None,
-    tool_diode: bool = False,
 ) -> None:
     """Build and publish a complete garden while preserving any prior garden.
 
@@ -341,9 +328,7 @@ def build(
     ) as temporary:
         build_root = Path(temporary)
         staging = build_root / "staging"
-        _write_documents(
-            staging, Path(requirements_path), build_gib, limits_sentence, library, tool_diode
-        )
+        _write_documents(staging, Path(requirements_path), build_gib, limits_sentence, library)
 
         try:
             if dest.exists():

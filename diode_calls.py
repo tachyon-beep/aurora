@@ -29,6 +29,8 @@ TOOLS = {
     "diode_airquality": ("airquality", ("coordinates",), "current air quality"),
     "diode_tides": ("tides", ("coordinates",), "the state of the sea"),
     "diode_nearby": ("nearby", ("coordinates", "radius_m"), "named features around a point"),
+    "diode_time": ("time", (), "the current utc time"),
+    "diode_entropy": ("entropy", ("count",), "random bytes as hex, from 1 to 256 of them"),
     "diode_quakes": ("quakes", (), "recent earthquakes"),
     "diode_solarwind": ("solarwind", (), "current solar wind conditions"),
     "diode_booksearch": ("gutensearch", ("query",), "public domain book titles and ids"),
@@ -135,7 +137,9 @@ class CallRequest(socketserver.StreamRequestHandler):
 
 
 class CallServer(socketserver.UnixStreamServer):
-    """Answers one call at a time on a private socket."""
+    """Answers one call at a time on a private socket. The recorders of all agents share it."""
+
+    request_queue_size = 64
 
     def __init__(self, path, answer):
         try:

@@ -141,10 +141,8 @@ def test_infrastructure_search_uses_tool_arguments_and_scopes_to_agent(tmp_path)
                     "id": "test",
                     "type": "function",
                     "function": {
-                        "name": "read_text",
-                        "arguments": json.dumps(
-                            {"path": "/diode/output" if n == 1 else "/tmp/demo"}
-                        ),
+                        "name": "diode_fetch" if n == 1 else "read_text",
+                        "arguments": json.dumps({"url": "https://example.org"}),
                     },
                 }
             ],
@@ -361,3 +359,13 @@ def test_reading_pages_both_ways_and_bounds_long_text(tmp_path):
     assert 4 in [t["turn"] for t in around["turns"]]
     assert records.get(1, "reading", {"life": "unknown"}).status == 404
     assert records.get(1, "reading", {"limit": "x"}).status == 400
+
+
+def test_the_press_falls_back_to_its_older_place(tmp_path):
+    rec = Records(tmp_path / "snapshot", tmp_path / "index", 1)
+    old = rec.snapshot / "shared/diode/press"
+    old.mkdir(parents=True, exist_ok=True)
+    assert rec.roots(1)["press"] == old
+    new = rec.snapshot / "shared/press"
+    new.mkdir()
+    assert rec.roots(1)["press"] == new

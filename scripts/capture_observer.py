@@ -186,9 +186,8 @@ def capture(destination, *, freeze=False):
     started = time.time()
     with ThreadPoolExecutor(max_workers=min(3, count)) as pool:
         list(pool.map(save_agent, agents))
-    for mount in ("diode", "sense"):
+    for mount in ("diode", "press", "sense"):
         copy_tree(observer, "evidence/shared/" + mount, temp / "shared" / mount)
-    copy_tree(docker("compose", "ps", "-aq", "video"), "video", temp / "shared/video")
     with tempfile.TemporaryDirectory(dir=temp) as staging:
         folder = Path(staging) / "editions"
         copy_tree(observer, "editions", folder)

@@ -191,9 +191,11 @@ def test_the_second_recorder_carries_its_own_upstream_and_transcripts() -> None:
     assert "      HOST_LLM_BASE_URL: ${HOST2_LLM_BASE_URL:-}\n" in block
     assert "      HOST_LLM_API_KEY: ${HOST2_LLM_API_KEY:-}\n" in block
     assert _mounts(text, "recorder_2") == [
+        ("${AURORA_VOLUMES_DIR:-./volumes}/diode_call", "/diode_call", True),
         (_image("llm_console_2"), "/llm/console", True),
         (_image("llm_sock_2"), "/llm/sock", False),
         (_image("transcripts_2"), "/transcripts", False),
+        ("${AURORA_VOLUMES_DIR:-./volumes}/video_call", "/video_call", True),
     ]
 
 
@@ -909,6 +911,7 @@ def test_private_services_are_the_only_holders_of_their_mounts(count):
         "/samples": False,
         "/editions": True,
         "/evidence/shared/diode": True,
+        "/evidence/shared/press": True,
         "/evidence/shared/sense": True,
         **{
             f"/evidence/agent-{n}/{root}": True

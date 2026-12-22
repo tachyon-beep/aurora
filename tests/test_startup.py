@@ -133,7 +133,7 @@ def test_the_image_precreates_the_pump_mountpoint() -> None:
     # volume; a mkdir-only mountpoint arrives root-owned and the agent, which
     # runs as uid 65532, cannot write to it.
     dockerfile = _read("Dockerfile")
-    mkdir_line = next(line for line in dockerfile.splitlines() if "mkdir -p /diode" in line)
+    mkdir_line = next(line for line in dockerfile.splitlines() if "mkdir -p /state" in line)
     chown_line = next(line for line in dockerfile.splitlines() if "chown appuser:appuser /" in line)
 
     assert "/pump" in mkdir_line
@@ -458,7 +458,7 @@ def _manifest_agent_targets() -> set[str]:
 
 def _dockerfile_mountpoint_text() -> str:
     text = _read("Dockerfile")
-    start = text.index("RUN mkdir -p /diode")
+    start = text.index("RUN mkdir -p /state")
     return text[start : text.index("USER appuser", start)]
 
 

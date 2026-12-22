@@ -6,10 +6,11 @@ import pytest
 import diode
 import pump
 import recorder_streams
-import video
 
-MODULES = [recorder_streams, diode, pump, video]
-SHARED_HELPERS = ["_read_agent_file", "_reject_float"]
+SHARED_HELPERS = {
+    "_read_agent_file": [recorder_streams, diode, pump],
+    "_reject_float": [recorder_streams, pump],
+}
 
 
 def _helper_dump(module, name):
@@ -22,5 +23,5 @@ def _helper_dump(module, name):
 
 @pytest.mark.parametrize("name", SHARED_HELPERS)
 def test_shared_helper_is_identical_across_modules(name):
-    dumps = {module.__name__: _helper_dump(module, name) for module in MODULES}
+    dumps = {module.__name__: _helper_dump(module, name) for module in SHARED_HELPERS[name]}
     assert len(set(dumps.values())) == 1, sorted(dumps)

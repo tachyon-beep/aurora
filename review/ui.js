@@ -744,7 +744,7 @@ async function files(view, s, signal) {
   const label = add(filters, "label", "Directory");
   const select = add(label, "select");
   for (const r of roots)
-    option(select, r, !solo() && ["diode", "sense", "video"].includes(r) ? r + " (shared)" : r);
+    option(select, r, !solo() && ["diode", "press", "sense", "video"].includes(r) ? r + " (shared)" : r);
   select.value = root;
   select.onchange = () => {
     location.hash = href(s.agent, "files", { root: select.value });
@@ -836,7 +836,7 @@ async function files(view, s, signal) {
 }
 async function mediaView(view, s, signal) {
   const box = panel(view, "Agent " + s.agent + " · infrastructure activity");
-  meta(box, "Recorded tool calls whose arguments reference an infrastructure path.");
+  meta(box, "Diode and video requests, and tool calls whose arguments name an infrastructure path.");
   const data = await get(
     endpoint(s.agent, "activity", { infrastructure: "1", before: s.q.before, limit: 40 }),
     signal,
@@ -979,7 +979,7 @@ async function cameraView(view, source, signal) {
   }
 }
 async function pressEditions(agent, signal) {
-  const folder = { root: "diode", path: "press" };
+  const folder = { root: "press", path: "" };
   const { entries } = await get(endpoint(agent, "browse", folder), signal);
   const latest = entries
     .filter((e) => !e.is_dir && /\.(txt|md|png|jpe?g|gif|webp)$/i.test(e.name))
@@ -987,11 +987,11 @@ async function pressEditions(agent, signal) {
     .slice(0, 6);
   return Promise.all(
     latest.map(async (entry) => {
-      const path = "press/" + entry.name;
+      const path = entry.name;
       const item = { ...entry, path, href: href(agent, "files", { ...folder, file: path }) };
       if (!/\.(txt|md)$/i.test(entry.name)) return { ...item, image: true };
       try {
-        const file = await get(endpoint(agent, "file", { root: "diode", path }), signal);
+        const file = await get(endpoint(agent, "file", { root: "press", path }), signal);
         if (!file.binary) {
           const text = file.content || "";
           item.preview = text.slice(0, 800) + (text.length > 800 || file.truncated ? "…" : "");
@@ -1005,7 +1005,7 @@ async function pressEditions(agent, signal) {
 }
 function sharedPress(view, agent, editions, full = false) {
   const box = panel(view, "Shared press");
-  const folder = href(agent, "files", { root: "diode", path: "press" });
+  const folder = href(agent, "files", { root: "press" });
   box.classList.add("press");
   if (!editions?.length) box.classList.add("quiet");
   link(box, full ? "Browse files →" : "All publications →", full ? folder : "#press", "panel-link");
@@ -1018,7 +1018,7 @@ function sharedPress(view, agent, editions, full = false) {
     const sheet = add(grid, "article");
     link(add(sheet, "h3"), item.name, item.href);
     meta(sheet, stamp(item.mtime) + " · " + bytes(item.size));
-    if (item.image) mediaElement(link(sheet, "", item.href), agent, "diode", item.path);
+    if (item.image) mediaElement(link(sheet, "", item.href), agent, "press", item.path);
     else add(sheet, "p", item.preview ?? "Preview unavailable.");
   }
 }
@@ -1041,17 +1041,19 @@ async function sharedMedia(view, s, signal, stage) {
   }
   const d = stage?.diode || {};
   const p = panel(view, solo() ? "Diode" : "Shared diode");
-  if (!solo())
-    meta(p, "The agents use one command console. Its output log does not identify the requester.");
+  meta(p, "Each request is a tool call in the record of the agent that made it.");
   const nav = add(p, "div", "", "tools");
-  for (const path of ["output", "published", "spoken", "blog"])
+  for (const a of fleet.agents)
+    link(nav, solo() ? "Requests" : "Agent " + a.agent + " requests", href(a.agent, "media"), "btn");
+  for (const path of ["published", "spoken", "blog"])
     link(
       nav,
       path.charAt(0).toUpperCase() + path.slice(1),
       href(s.agent, "files", { root: "diode", path }),
       "btn",
     );
-  const body = table(p, ["Command", "Argument", "Time"]);
+  // Older runs saved results as files that did not identify the requester.
+  const body = d.outputs?.length && table(p, ["Command", "Argument", "Time"]);
   for (const o of d.outputs || []) {
     const c = cells(body, ["", o.argument || "—", stamp(o.epoch)]);
     c[1].className = "wrap";
@@ -1061,7 +1063,6 @@ async function sharedMedia(view, s, signal, stage) {
       href(s.agent, "files", { root: "diode", path: "output", file: "output/" + o.name }),
     );
   }
-  if (!d.outputs?.length) empty(p, "No commands in the stage snapshot.");
   if (d.published?.length) {
     const b = panel(view, solo() ? "Publications" : "Shared publications");
     for (const o of d.published) {

@@ -58,11 +58,11 @@ def test_shared_press_displays_recent_text_and_images_as_data(tmp_path):
     window.fetch = async (url) => {
       if (url === "/api/fleet") return Response.json({mode: "live",
         agents: [{agent: 1, model: "fixture", stage: {stats: {}}}]});
-      if (url.includes("/browse?root=diode&path=press")) return Response.json({entries: [
+      if (url.includes("/browse?root=press")) return Response.json({entries: [
         {name: "ink.md", mtime: 1, size: 32}, {name: "tide.png", mtime: 2, size: 1234},
         {name: "omit.html", mtime: 4}, {name: "folder.md", is_dir: true, mtime: 9}
       ]});
-      if (url.includes("/file?root=diode&path=press%2Fink.md"))
+      if (url.includes("/file?root=press&path=ink.md"))
         return Response.json({content: "<em>High water</em>"});
       return Response.json({roots: [], feeds: [], posts: [], page: 1});
     };
@@ -70,7 +70,7 @@ def test_shared_press_displays_recent_text_and_images_as_data(tmp_path):
     dom = render(tmp_path, "#fleet", script)
     press = dom.split('<div class="press-grid">', 1)[1].split("</section>", 1)[0]
     assert press.index("tide.png") < press.index("ink.md")
-    assert "/media?root=diode&amp;path=press%2Ftide.png" in press
+    assert "/media?root=press&amp;path=tide.png" in press
     assert "&lt;em&gt;High water&lt;/em&gt;" in press
     assert "omit.html" not in press and "folder.md" not in press
 

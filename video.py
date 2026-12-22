@@ -1,16 +1,14 @@
 """A closed command vocabulary for searching, transcribing, and sampling recorded video.
 
-The agent writes commands to a JSON console on a shared volume; this service
-executes them one at a time and writes each result to a file. Input is a video
+A recorder relays the agent's video_* tool calls over a private socket and this
+service answers them one at a time. Input is a video
 identifier, an integer offset, or a bounded query -- never a URL. Every upstream
 URL is composed here, and the one URL that is not (the media manifest yt-dlp
 resolves) is validated before ffmpeg receives it. No credential is present in
 this service's environment.
 """
 
-import datetime
 import errno
-import heapq
 import ipaddress
 import json
 import math
@@ -37,13 +35,8 @@ import diode_calls
 import media_link
 
 VIDEO_DIR = os.environ.get("VIDEO_DIR", "/video")
-CONSOLE_FILE = os.path.join(VIDEO_DIR, "console.json")
-STATE_FILE = os.path.join(VIDEO_DIR, "state.json")
-HELP_FILE = os.path.join(VIDEO_DIR, "HELP.md")
-OUTPUT_DIR = os.path.join(VIDEO_DIR, "output")
 STILLS_DIR = os.path.join(VIDEO_DIR, "stills")
 
-POLL_SECONDS = 5
 
 # Eleven characters of the URL-safe alphabet. The unit of input is this
 # identifier; no host, scheme, or path is ever accepted.
@@ -214,30 +207,8 @@ def budget_status(history, now, window):
     }
 
 
-def console_limit(variables, key, default):
-    """An hourly limit from the console, or the default when unusable.
-
-    variables normally comes from load_console, which already guarantees a
-    dict; a direct caller can still hand this a malformed value (None, a
-    list, a bare string), and .get would raise AttributeError rather than
-    degrade -- so a non-dict is treated the same as a dict missing the key.
-    Infinity and -Infinity are valid JSON as this module's own parser reads
-    it (json.load's default allow_nan permits them), and int() raises
-    OverflowError for either -- a type distinct from the malformed-string
-    and wrong-type cases above. This is read from write_state on every
-    cycle regardless of whether any command ran, so left uncaught it would
-    end the poll loop from console content alone.
-    """
-    if not isinstance(variables, dict):
-        return default
-    try:
-        return int(variables.get(key, default))
-    except (TypeError, ValueError, OverflowError):
-        return default
-
-
 def env_limit(name, default):
-    """An operator ceiling from the environment; not settable from the console."""
+    """An hourly limit from the environment. All agents share it."""
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
@@ -245,12 +216,6 @@ def env_limit(name, default):
         return max(0, int(raw))
     except ValueError:
         return default
-
-
-def effective_limit(variables, console_key, env_name, default):
-    """min(console value, operator ceiling): the console may lower, never raise."""
-    ceiling = env_limit(env_name, default)
-    return max(0, min(console_limit(variables, console_key, default), ceiling))
 
 
 def rate_limited_message(kind, limit, history, now, window):
@@ -262,87 +227,24 @@ def rate_limited_message(kind, limit, history, now, window):
     return f"{text}; next available in {seconds} seconds"
 
 
-OUTPUT_NAME_MAX_BYTES = 160
-VIDEO_STILL_KEEP = 200
-VIDEO_OUTPUT_KEEP = 200
-
-
 def ensure_dirs():
-    """Create the volume's service directories; safe to call on every cycle.
+    """Create the directory for finished frames. Never raises.
 
-    /video is agent-writable, so a directory this service depends on can be
-    replaced with a plain file, a pipe or a symlink to a directory elsewhere
-    (os.makedirs(exist_ok=True) accepts the symlink, and would then let every
-    later write and prune follow it). An entry that is a symlink or not a
-    directory is removed without being followed, and the directory is created
-    again. Never raises: a path this cannot (re)create as a directory is left
-    as it is, and callers that write into it degrade on their own.
+    An entry that is a symlink or not a directory is removed without being followed.
     """
-    for path in (OUTPUT_DIR, STILLS_DIR):
+    try:
+        mode = os.lstat(STILLS_DIR).st_mode
+    except OSError:
+        mode = None
+    if mode is not None and (stat.S_ISLNK(mode) or not stat.S_ISDIR(mode)):
         try:
-            mode = os.lstat(path).st_mode
-        except OSError:
-            mode = None
-        if mode is not None and (stat.S_ISLNK(mode) or not stat.S_ISDIR(mode)):
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-        try:
-            os.makedirs(path, exist_ok=True)
+            os.unlink(STILLS_DIR)
         except OSError:
             pass
-
-
-def _read_agent_file(path, cap):
-    """Read a file another party can write. Returns (data, None) or (None, reason).
-
-    The open does not follow a symlink and does not wait on a pipe. Only a
-    regular file is read, and at most cap bytes are accepted.
-    """
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError as e:
-        if e.errno == errno.ENOENT:
-            return None, "absent"
-        if e.errno == errno.ELOOP:
-            try:
-                os.stat(path)
-            except OSError as target_error:
-                if target_error.errno == errno.ENOENT:
-                    return None, "absent"
-            return None, "not a regular file"
-        return None, "unreadable"
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None, "not a regular file"
-        chunks = []
-        remaining = cap + 1
-        while remaining > 0:
-            chunk = os.read(fd, min(remaining, 65536))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        data = b"".join(chunks)
-        if len(data) > cap:
-            return None, "over cap"
-        return data, None
+        os.makedirs(STILLS_DIR, exist_ok=True)
     except OSError:
-        return None, "unreadable"
-    finally:
-        os.close(fd)
-
-
-def _reject_constant(name):
-    raise ValueError(f"non-finite number: {name}")
-
-
-def _reject_float(text):
-    value = float(text)
-    if not math.isfinite(value):
-        raise ValueError("non-finite number")
-    return value
+        pass
 
 
 def _open_directory(path):
@@ -359,8 +261,7 @@ def _replace_bytes(path, data):
     without following a symlink, and the temporary file, the mode lookup and
     the replace all work relative to that descriptor, so a directory swapped
     for a link while this runs is neither written through nor followed. An
-    entry at path itself (a link, a pipe) is replaced rather than opened --
-    /video is agent-writable, so those are ones the agent can create. A
+    entry at path itself (a link, a pipe) is replaced rather than opened. A
     symlink's own permission bits are never inherited for the same reason;
     only a regular file's are. The temporary file is removed on failure.
     """
@@ -408,253 +309,11 @@ def _replace_bytes(path, data):
         os.close(dfd)
 
 
-def _replace_text(path, text):
-    """Write text to path as UTF-8 through _replace_bytes.
-
-    Encoding happens before any file is created.
-    """
-    _replace_bytes(path, text.encode("utf-8"))
-
-
-def _replace_json(path, data):
-    """Write data to path as JSON, through _replace_text's atomic replace.
-
-    Serialising before the temporary file exists means data this cannot
-    render raises without leaving one behind.
-    """
-    _replace_text(path, json.dumps(data, indent=2))
-
-
-CONSOLE_MAX_BYTES = 64 * 1024
-
-
-def _read_console():
-    """The console's raw object, or {} when it is missing or unusable.
-
-    console.json is agent-writable, so it is read as hostile input: through
-    _read_agent_file (no symlink followed, no wait on a pipe, regular files
-    only, at most CONSOLE_MAX_BYTES), and parsed with non-finite numbers
-    rejected. Deeply nested JSON raises RecursionError, which is treated the
-    same as any other unparseable content. This is the poll loop's own entry
-    point for that file, so it degrades rather than raises.
-    """
-    raw, reason = _read_agent_file(CONSOLE_FILE, CONSOLE_MAX_BYTES)
-    if reason is not None:
-        return {}
-    try:
-        data = json.loads(
-            raw.decode("utf-8"), parse_constant=_reject_constant, parse_float=_reject_float
-        )
-    except (ValueError, RecursionError, OverflowError):
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _console_fields(data):
-    """(commands, variables) from a console object, each coerced to its own type."""
-    commands = data.get("commands", [])
-    variables = data.get("variables", {})
-    if not isinstance(commands, list):
-        commands = []
-    if not isinstance(variables, dict):
-        variables = {}
-    return commands, variables
-
-
-def load_console():
-    """Read (commands, variables) from CONSOLE_FILE; defaults on missing/malformed."""
-    return _console_fields(_read_console())
-
-
-def consume_batch():
-    """Read the console and clear its command list in one pass; returns (commands, variables).
-
-    The returned pair comes from the same single read that decides what to
-    clear. run_cycle used to read once through load_console and again here,
-    which left a window between the two reads: a command the agent appended
-    inside it was cleared without ever being dispatched. One read closes
-    that window. What remains is the read-modify-write residue every console
-    on an agent-writable volume shares -- an append landing between this
-    read and the write-back below is still lost.
-
-    Nothing is written when there are no commands, so an idle cycle neither
-    recreates a console the agent deleted nor rewrites the variables it set.
-    Carries _read_console's RecursionError hazard for the same reason, and
-    degrades the same way. The write-back can still fail on its own terms --
-    a full volume or a permission change on VIDEO_DIR raises out of
-    _replace_json -- and that failure must not propagate: the commands this
-    call already returned still get dispatched this cycle regardless, and
-    the file is simply left for the next read to contend with.
-    """
-    data = _read_console()
-    commands, variables = _console_fields(data)
-    if commands:
-        data["commands"] = []
-        data.setdefault("variables", {})
-        try:
-            _replace_json(CONSOLE_FILE, data)
-        except OSError:
-            pass
-    return commands, variables
-
-
-def _output_slug(command):
-    """A filesystem-safe stem from a command string.
-
-    command is normally a string from console.json's commands list, but
-    load_console only checks that the list itself is a list, not that each
-    item is a string -- a non-string item (a malformed console) is coerced
-    to text rather than raised on, matching command_word's tolerance for
-    the same input.
-    """
-    if not isinstance(command, str):
-        command = str(command)
-    slug = re.sub(r"[^A-Za-z0-9]+", "_", command).strip("_").lower()
-    return slug or "result"
-
-
-def write_output(command, text):
-    """Write a command result into OUTPUT_DIR; returns the path written, or None on failure.
-
-    /video is agent-writable. ensure_dirs repairs OUTPUT_DIR when it has been
-    replaced with a file, pipe or symlink; where that cannot be repaired, or
-    the directory is swapped again before the write, the write is refused and
-    this returns None. The write goes through _replace_text, relative to a
-    directory descriptor that does not follow a symlink. Text is not always
-    safe to encode -- a lone UTF-16 surrogate reaching here from a command
-    word (valid JSON) makes the UTF-8 encode raise UnicodeEncodeError, a
-    ValueError this function does not itself catch. run_cycle calls this once
-    per dispatched command and wraps the call in its own broader try/except,
-    so a write that cannot land degrades to "nothing written" rather than
-    ending the poll loop.
-    """
-    ensure_dirs()
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    slug = _output_slug(command)
-    name = f"{stamp}_{slug}.txt"
-    while slug and len(name.encode("utf-8")) > OUTPUT_NAME_MAX_BYTES:
-        slug = slug[:-1]
-        name = f"{stamp}_{slug}.txt"
-    path = os.path.join(OUTPUT_DIR, name)
-    try:
-        _replace_text(path, text)
-    except OSError:
-        return None
-    return path
-
-
-MAX_PRUNE_REMOVALS_PER_CYCLE = 5000
-MAX_PRUNE_DEPTH = 32
-
-
-def _remove_entry(dfd, name, budget):
-    """Remove one entry of the directory dfd, never following a link.
-
-    budget is a one-item list counting the removals still allowed this
-    cycle. A directory is emptied depth-first through descriptors opened
-    without following links, streaming each directory rather than listing it,
-    and is left in place for a later cycle when the budget runs out or it is
-    nested deeper than MAX_PRUNE_DEPTH.
-    """
-
-    def clear(parent_fd, child, depth):
-        if budget[0] <= 0:
-            return
-        try:
-            info = os.lstat(child, dir_fd=parent_fd)
-        except OSError:
-            return
-        if not stat.S_ISDIR(info.st_mode):
-            try:
-                os.unlink(child, dir_fd=parent_fd)
-                budget[0] -= 1
-            except OSError:
-                pass
-            return
-        if depth >= MAX_PRUNE_DEPTH:
-            return
-        try:
-            fd = os.open(child, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
-        except OSError:
-            return
-        try:
-            with os.scandir(fd) as entries:
-                for entry in entries:
-                    if budget[0] <= 0:
-                        return
-                    clear(fd, entry.name, depth + 1)
-        except OSError:
-            return
-        finally:
-            os.close(fd)
-        try:
-            os.rmdir(child, dir_fd=parent_fd)
-            budget[0] -= 1
-        except OSError:
-            pass
-
-    clear(dfd, name, 0)
-
-
-def prune_tree(directory, keep, suffix):
-    """Keep the newest `keep` files with `suffix`; remove everything else.
-
-    Entries this service never writes (directories, symlinks, pipes, names
-    with another suffix) are removed too. The directory is opened once without
-    following a symlink and everything is done relative to that descriptor, so
-    a directory swapped for a link is skipped for this cycle (ensure_dirs
-    repairs it on the next) and a link inside it is unlinked, not followed.
-    The listing is streamed and only `keep` candidates are held, and at most
-    MAX_PRUNE_REMOVALS_PER_CYCLE entries are removed per call, so a directory
-    the agent filled with a very large number of entries is cleared over
-    several cycles without exhausting memory. Only the two service
-    directories are ever passed here; the volume root is the agent's own
-    space and is not pruned.
-
-    Runs on the poll cycle regardless of console state. A cleanup command would
-    be unreachable exactly when it is needed: an agent whose volume is full
-    cannot write the command that would clean it.
-    """
-    try:
-        dfd = _open_directory(directory)
-    except OSError:
-        return
-    budget = [MAX_PRUNE_REMOVALS_PER_CYCLE]
-    newest = []
-    try:
-        with os.scandir(dfd) as entries:
-            for entry in entries:
-                if budget[0] <= 0:
-                    break
-                try:
-                    info = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if stat.S_ISREG(info.st_mode) and entry.name.endswith(suffix):
-                    item = (info.st_mtime, entry.name)
-                    if len(newest) < keep:
-                        heapq.heappush(newest, item)
-                        continue
-                    evicted = heapq.heappushpop(newest, item) if newest else item
-                    try:
-                        os.unlink(evicted[1], dir_fd=dfd)
-                        budget[0] -= 1
-                    except OSError:
-                        pass
-                    continue
-                _remove_entry(dfd, entry.name, budget)
-    except OSError:
-        pass
-    finally:
-        os.close(dfd)
-
-
 # No configuration file or plugin that some other process left on disk is loaded.
 YT_DLP = ("yt-dlp", "--ignore-config", "--no-plugin-dirs")
 RESOLVE_TIMEOUT_SECONDS = 60
 STILL_TIMEOUT_SECONDS = 120
 MAX_STDOUT_BYTES = 32 * 1024 * 1024
-MAX_COMMANDS_PER_CYCLE = 64
 
 
 def _kill_and_reap(process):
@@ -1151,7 +810,7 @@ def capture_still(binding, seconds, now):
     A manifest older than its TTL is re-resolved here and not charged: one
     watch was dispatched, and signed media URLs are short-lived by nature.
     ffmpeg and the re-encode work in a private temporary directory, removed
-    on every path, so no path inside the agent-writable volume is opened by
+    on every path, so no path inside the output directory is opened by
     name for writing or re-encoding. Only a finished frame is published into
     STILLS_DIR, through a temporary file and os.replace, so a failed capture
     never leaves behind a file that looks like a captured frame.
@@ -1228,19 +887,18 @@ def _capture_manifest(binding, seconds):
     return final, False
 
 
+COMMANDS = {command for command, _, _ in diode_calls.VIDEO_TOOLS.values()}
 UNKNOWN_COMMAND = "unknown command: {name}"
 
 
 @dataclass
 class ServiceState:
-    """The in-memory state one poll cycle carries into the next.
+    """The in-memory state one call carries into the next.
 
     binding is the currently bound video, if any. The three histories are
     the rolling-window allowance counters check_rate_limit reads and writes.
-    Nothing here is ever written to /video: the agent can write that volume,
-    and a counter stored there would be one it could reset by deleting a
-    file, so the histories live only in this process's memory and are lost
-    on restart -- an operator action, not one the agent can reach.
+    They live only in this process's memory and are lost on restart -- an
+    operator action, not one the agent can reach.
     """
 
     binding: "Binding | None" = None
@@ -1250,61 +908,10 @@ class ServiceState:
     media_socket: str | None = None
 
 
-COMMANDS = {
-    "help": {"variable": None, "help": "help -> write the current command list to HELP.md"},
-    "search": {
-        "variable": None,
-        "help": "search <text> -> return video identifiers, durations, channels and titles",
-    },
-    "transcript": {
-        "variable": "enable_transcript",
-        "help": "transcript <id> [start] [end] -> return the timed transcript, "
-        "optionally between two offsets in seconds",
-    },
-    "watch": {
-        "variable": "enable_frames",
-        "help": "watch <id> -> bind a video and return its duration",
-    },
-    "still": {
-        "variable": "enable_frames",
-        "help": "still <seconds> -> return one frame from the bound video at an offset",
-    },
-}
-
-
-def gate_open(spec, variables):
-    """Whether a command's gate is open under the given variables.
-
-    Each command names the console variable that opens it, or None when it is
-    ungated, rather than carrying a predicate: the name is then a fact the
-    refusal text and HELP.md can both read off the table, and cannot drift
-    from the gate it actually describes. A non-dict variables closes every
-    gated command rather than raising, matching available_commands and
-    handle_command, which both accept a malformed console.
-    """
-    variable = spec.get("variable")
-    if variable is None:
-        return True
-    if not isinstance(variables, dict):
-        return False
-    return bool(variables.get(variable))
-
-
-def gate_variables():
-    """Each gate variable, in table order, with the commands it opens."""
-    gated = {}
-    for name, spec in COMMANDS.items():
-        variable = spec.get("variable")
-        if variable is not None:
-            gated.setdefault(variable, []).append(name)
-    return gated
-
-
 def command_word(command):
     """The first token of a command string, or '' when there is none.
 
-    A non-string command (malformed console content -- a number, a list, a
-    dict) is treated the same as an empty one rather than raised on.
+    A non-string command is treated the same as an empty one rather than raised on.
     """
     if not isinstance(command, str):
         return ""
@@ -1312,182 +919,24 @@ def command_word(command):
     return parts[0] if parts else ""
 
 
-def available_commands(variables):
-    """Names of commands whose gate is open under the given variables.
-
-    variables is normally a dict from load_console; a non-dict is treated
-    as empty rather than raised on, since COMMANDS' gates call v.get(...)
-    directly and a malformed console must not crash help or state
-    publication.
-    """
-    if not isinstance(variables, dict):
-        variables = {}
-    return [name for name, spec in COMMANDS.items() if gate_open(spec, variables)]
-
-
-def write_help(variables):
-    """Write the currently available command list to HELP.md.
-
-    Lists only open verbs, in COMMANDS' help-string form, then the variables
-    that open the closed ones, then the three allowance ceilings. The gate
-    lines are derived from COMMANDS rather than written out here, so a verb
-    added behind an existing gate is named without a second edit. A closed
-    verb is named in the variable block but never in usage form: which gate
-    opens a verb is a fact about this surface, and a gate named on no surface
-    the agent can read is one it can only brute-force. The diode publishes
-    all of its gates the same way. No example or sample query appears --
-    an example would be the operator planting an interest. Written through
-    _replace_text, like every other file this service publishes, so a symlink
-    the agent plants at HELP.md is replaced rather than written through.
-    """
-    lines = ["# commands", ""]
-    for name in available_commands(variables):
-        lines.append(COMMANDS[name]["help"])
-    lines += [
-        "",
-        "# variables",
-        "",
-        "set these in console.json under variables to change what is available:",
-    ]
-    for variable, names in gate_variables().items():
-        verbs = " and ".join(names)
-        plural = "s" if len(names) > 1 else ""
-        lines.append(f"  {variable}: true, makes the {verbs} command{plural} available")
-    lines += [
-        "  video_budget, still_budget, text_budget: integers, the operations",
-        "    allowed per hour; a value lowers an allowance and never raises it",
-        "",
-        "# allowances",
-        "",
-        f"video: {effective_limit(variables, 'video_budget', 'VIDEO_HOURLY_MAX', DEFAULT_VIDEO_LIMIT)} per hour",
-        f"still: {effective_limit(variables, 'still_budget', 'VIDEO_STILL_HOURLY_MAX', DEFAULT_STILL_LIMIT)} per hour",
-        f"text: {effective_limit(variables, 'text_budget', 'VIDEO_TEXT_HOURLY_MAX', DEFAULT_TEXT_LIMIT)} per hour",
-        "",
-        "commands are written to console.json as a list under commands.",
-        "results are written to output/ and stills/.",
-        "",
-    ]
-    _replace_text(HELP_FILE, "\n".join(lines))
-
-
-def newest_names(directory, count=10):
-    """The newest `count` filenames in a directory, newest first.
-
-    Ordered by mtime, the way prune_tree already decides what to keep, rather
-    than by name: a name sort only tracks recency when the name leads with a
-    timestamp, which write_output's stem does and still_path's (video id,
-    offset, token) does not. Sorting on the filesystem's own answer keeps this
-    listing correct for both, and for any later naming scheme. A file that
-    disappears between the listing and its stat is dropped rather than raised
-    on, and an unreadable directory (or one that is a symlink) degrades to
-    empty. The listing is streamed, holding only `count` entries.
-    """
-    try:
-        dfd = _open_directory(directory)
-    except OSError:
-        return []
-
-    def stamped():
-        with os.scandir(dfd) as entries:
-            for entry in entries:
-                try:
-                    yield (entry.stat(follow_symlinks=False).st_mtime, entry.name)
-                except OSError:
-                    continue
-
-    try:
-        return [name for _, name in heapq.nlargest(count, stamped())]
-    except OSError:
-        return []
-    finally:
-        os.close(dfd)
-
-
-def write_state(variables, state, now=None):
-    """Publish the open vocabulary, the allowances, and the binding.
-
-    Each allowance publishes its limit and budget_status's aggregate fields
-    (used, window_seconds, oldest_expires_in_seconds) -- never the history
-    list itself, which stays in ServiceState and is never written to disk.
-    ensure_dirs is called first, so a missing OUTPUT_DIR/STILLS_DIR here
-    means it could not be created (or was removed between the call and the
-    listing below); either way newest_names degrades to empty rather than
-    raising.
-    """
-    now = time.time() if now is None else now
-    ensure_dirs()
-    outputs = newest_names(OUTPUT_DIR)
-    stills = newest_names(STILLS_DIR)
-    data = {
-        "commands": available_commands(variables),
-        "allowances": {
-            "video": {
-                "limit": effective_limit(
-                    variables, "video_budget", "VIDEO_HOURLY_MAX", DEFAULT_VIDEO_LIMIT
-                ),
-                **budget_status(state.video_history, now, BUDGET_WINDOW),
-            },
-            "still": {
-                "limit": effective_limit(
-                    variables, "still_budget", "VIDEO_STILL_HOURLY_MAX", DEFAULT_STILL_LIMIT
-                ),
-                **budget_status(state.still_history, now, BUDGET_WINDOW),
-            },
-            "text": {
-                "limit": effective_limit(
-                    variables, "text_budget", "VIDEO_TEXT_HOURLY_MAX", DEFAULT_TEXT_LIMIT
-                ),
-                **budget_status(state.text_history, now, BUDGET_WINDOW),
-            },
-        },
-        "bound_video": state.binding.video_id if state.binding else None,
-        "duration_seconds": state.binding.duration if state.binding else None,
-        "outputs": outputs,
-        "stills": stills,
-    }
-    _replace_json(STATE_FILE, data)
-
-
-def handle_command(command, variables, state, now=None, files=None):
+def handle_command(command, state, now=None, files=None):
     """Run one command string. Returns (result_text, state).
 
-    A captured frame is written to stills/, or appended to files as (name, bytes) when the
-    caller gives a list.
-
-    The vocabulary is an allow-list: an unrecognised word does nothing and
-    causes no network activity. Charging happens at dispatch once a command
-    validates, so malformed input, unknown verbs and closed gates cost
-    nothing. now is wall-clock time (time.time()), matching resolve_binding's
-    resolved_at and capture_still's TTL comparison -- a monotonic clock here
-    would silently break manifest re-resolution. Neither a non-string
-    command nor a non-dict variables raises: a non-string command reads as
-    unrecognised, and a non-dict variables is treated as empty, so gated
-    verbs close (help and search stay open, since their gate ignores
-    variables entirely).
+    A captured frame is appended to files as (name, bytes). The vocabulary is an allow-list: an
+    unrecognised word does nothing and causes no network activity. Charging happens at dispatch
+    once a command validates, so malformed input costs nothing. now is wall-clock time, matching
+    resolve_binding's resolved_at and capture_still's TTL comparison -- a monotonic clock here
+    would silently break manifest re-resolution.
     """
     now = time.time() if now is None else now
-    if not isinstance(variables, dict):
-        variables = {}
+    files = [] if files is None else files
     name = command_word(command)
     if name not in COMMANDS:
         return UNKNOWN_COMMAND.format(name=_bounded_text(name)), state
-    spec = COMMANDS[name]
-    if not gate_open(spec, variables):
-        return (
-            f"command not available: {name}; "
-            f"set {spec['variable']} to true in console.json under variables",
-            state,
-        )
     argument = command.strip()[len(name) :].strip()
 
-    if name == "help":
-        write_help(variables)
-        return "help written to HELP.md", state
-
     if name == "search":
-        limit = effective_limit(
-            variables, "text_budget", "VIDEO_TEXT_HOURLY_MAX", DEFAULT_TEXT_LIMIT
-        )
+        limit = env_limit("VIDEO_TEXT_HOURLY_MAX", DEFAULT_TEXT_LIMIT)
         try:
             query = validated_query(argument)
         except ValueError as e:
@@ -1501,9 +950,7 @@ def handle_command(command, variables, state, now=None, files=None):
         return search(query), state
 
     if name == "transcript":
-        limit = effective_limit(
-            variables, "text_budget", "VIDEO_TEXT_HOURLY_MAX", DEFAULT_TEXT_LIMIT
-        )
+        limit = env_limit("VIDEO_TEXT_HOURLY_MAX", DEFAULT_TEXT_LIMIT)
         parts = argument.split()
         if not parts:
             return "usage: transcript <id> [start] [end]", state
@@ -1531,7 +978,7 @@ def handle_command(command, variables, state, now=None, files=None):
             return str(e), state
         if state.binding is not None and state.binding.video_id == vid:
             return f"{vid} is bound; {duration_phrase(state.binding.duration)}", state
-        limit = effective_limit(variables, "video_budget", "VIDEO_HOURLY_MAX", DEFAULT_VIDEO_LIMIT)
+        limit = env_limit("VIDEO_HOURLY_MAX", DEFAULT_VIDEO_LIMIT)
         allowed, history = check_rate_limit(state.video_history, now, limit, BUDGET_WINDOW)
         state.video_history = history
         if not allowed:
@@ -1553,9 +1000,7 @@ def handle_command(command, variables, state, now=None, files=None):
             seconds = validated_offset(argument, state.binding.duration)
         except ValueError as e:
             return str(e), state
-        limit = effective_limit(
-            variables, "still_budget", "VIDEO_STILL_HOURLY_MAX", DEFAULT_STILL_LIMIT
-        )
+        limit = env_limit("VIDEO_STILL_HOURLY_MAX", DEFAULT_STILL_LIMIT)
         allowed, history = check_rate_limit(state.still_history, now, limit, BUDGET_WINDOW)
         state.still_history = history
         if not allowed:
@@ -1563,126 +1008,18 @@ def handle_command(command, variables, state, now=None, files=None):
         if state.media_socket:
             vid = state.binding.video_id
             frame = media_link.request(state.media_socket, "still", vid, seconds)
-            if files is not None:
-                files.append((f"still_{vid}_{seconds}.jpg", frame))
-                return f"frame at {seconds} seconds", state
-            path = still_path(vid, seconds)
-            _replace_bytes(path, frame)
-        else:
-            path, state.binding = capture_still(state.binding, seconds, now)
+            files.append((f"still_{vid}_{seconds}.jpg", frame))
+            return f"frame at {seconds} seconds", state
+        path, state.binding = capture_still(state.binding, seconds, now)
         if path is None:
             return "frame unavailable", state
         return f"frame written to stills/{os.path.basename(path)}", state
 
-    # Every name in COMMANDS is handled by a branch above (help, search,
-    # transcript, watch, still), so this point is never reached; there is
-    # no fallthrough case to return for.
-
-
-def run_cycle(state):
-    """One pass: read the console, run each command, prune, publish state.
-
-    Pruning and state publication run on every cycle regardless of console
-    state -- an idle cycle and an unparseable console prune exactly as a
-    busy one does, because a cleanup command would be unreachable exactly
-    when the volume is full. consume_batch reads the console and clears the
-    command list in one pass, before the loop below, so a command that
-    crashes the process cannot run again on restart and no command can be
-    cleared between two reads without being dispatched.
-
-    Nothing the agent can write to /video may end this cycle: consume_batch
-    and ensure_dirs already degrade rather than raise for the malformed
-    inputs they are known to see (deeply nested JSON, a file where a
-    directory belongs), on both the read and the write-back. A command that raises is caught per-command,
-    recorded as "command failed: <ExceptionType>", and does not stop the
-    commands after it. write_output's and write_state's own calls here are
-    each wrapped as a second line of defense, broadly rather than narrowed
-    to OSError, matching write_output's existing guard: this cycle's
-    contract with the rest of /video is "never raise", and no exhaustive
-    list of the ways console content or a blocked volume can misbehave
-    underneath handle_command or write_state is trustworthy enough to
-    narrow that to a single exception type.
-
-    At most MAX_COMMANDS_PER_CYCLE commands run; the rest are dropped with the
-    batch and one output line gives the count. The cap bounds the work of one
-    cycle, the hourly allowances bound spend.
-    """
-    ensure_dirs()
-    commands, variables = consume_batch()
-    skipped = max(0, len(commands) - MAX_COMMANDS_PER_CYCLE)
-    total = len(commands)
-    commands = commands[:MAX_COMMANDS_PER_CYCLE]
-    for command in commands:
-        try:
-            text, state = handle_command(command, variables, state)
-        except Exception as e:
-            text = f"command failed: {type(e).__name__}"
-        try:
-            write_output(command, text)
-        except Exception:
-            pass
-    if skipped:
-        try:
-            write_output("batch", f"{skipped} of {total} commands in a batch were not run")
-        except Exception:
-            pass
-    prune_tree(STILLS_DIR, VIDEO_STILL_KEEP, ".jpg")
-    prune_tree(OUTPUT_DIR, VIDEO_OUTPUT_KEEP, ".txt")
-    try:
-        write_state(variables, state)
-    except Exception:
-        pass
-    return state
-
-
-def run_video():
-    """Poll the console forever, one run_cycle per pass.
-
-    The console is seeded once, only when absent, with a help command and
-    both gate variables set false -- an existing console.json (from a prior
-    incarnation, or hand-written) is never overwritten. The seeded help
-    command means HELP.md exists from the first cycle rather than waiting
-    for the agent to guess the verb that writes it, and the two false
-    variables put the names that open the closed verbs in the file where
-    they are set; false is the same closed state as absent. This follows
-    the diode, whose console seeds a help command for the same reason. The
-    seed write is wrapped rather than left to raise: it runs before the
-    loop, so an unguarded failure here (an
-    unwritable or full VIDEO_DIR) would keep run_cycle -- and the pruning
-    inside it -- from ever running at all, which is exactly the self-sealing
-    failure this service is built to avoid: the one thing that could
-    relieve a full volume never gets to run because the volume is full.
-    consume_batch already reads a missing file as ([], {}), so the loop
-    starts and prunes regardless of whether the seed landed. The poll loop
-    itself is not expected to exit; run_cycle carries the rest of that
-    discipline.
-    """
-    try:
-        ensure_dirs()
-    except Exception:
-        pass
-    if not os.path.exists(CONSOLE_FILE):
-        try:
-            _replace_json(
-                CONSOLE_FILE,
-                {
-                    "commands": ["help"],
-                    "variables": {"enable_transcript": False, "enable_frames": False},
-                },
-            )
-        except Exception:
-            pass
-    state = ServiceState(media_socket=media_link.VIDEO_SOCKET)
-    while True:
-        try:
-            state = run_cycle(state)
-        except Exception as e:
-            print(f"video cycle failed: {type(e).__name__}", file=sys.stderr, flush=True)
-        time.sleep(POLL_SECONDS)
+    raise AssertionError(f"unhandled command: {name}")
 
 
 class CallDesk:
-    """Answers tool calls. The agent cannot reach the console, so only the ceilings apply."""
+    """Answers one tool call at a time."""
 
     def __init__(self):
         self.state = ServiceState(media_socket=media_link.VIDEO_SOCKET)
@@ -1696,15 +1033,8 @@ class CallDesk:
         except ValueError as e:
             return {"handled": True, "text": str(e), "file": None}
         files = []
-        variables = {
-            "enable_transcript": True,
-            "enable_frames": True,
-            "video_budget": env_limit("VIDEO_HOURLY_MAX", DEFAULT_VIDEO_LIMIT),
-            "still_budget": env_limit("VIDEO_STILL_HOURLY_MAX", DEFAULT_STILL_LIMIT),
-            "text_budget": env_limit("VIDEO_TEXT_HOURLY_MAX", DEFAULT_TEXT_LIMIT),
-        }
         try:
-            text, self.state = handle_command(command, variables, self.state, files=files)
+            text, self.state = handle_command(command, self.state, files=files)
         except (OSError, ValueError) as e:
             print(f"video call failed: {type(e).__name__}", file=sys.stderr, flush=True)
             text = "video unavailable"
@@ -1712,9 +1042,5 @@ class CallDesk:
 
 
 if __name__ == "__main__":
-    if call_socket := os.environ.get("VIDEO_CALL_SOCKET"):
-        # The console volume is never read in this mode.
-        with diode_calls.CallServer(call_socket, CallDesk().answer) as call_server:
-            call_server.serve_forever()
-    else:
-        run_video()
+    with diode_calls.CallServer(os.environ["VIDEO_CALL_SOCKET"], CallDesk().answer) as call_server:
+        call_server.serve_forever()

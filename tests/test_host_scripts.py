@@ -1013,6 +1013,8 @@ def test_prepare_host_creates_every_image_before_the_garden(tmp_path) -> None:
         f"create_sense_volume.sh AURORA_SENSE_DIR={root}/sense",
         f"create_sense_volume.sh AURORA_SENSE_DIR={root}/diode_camera",
         f"create_sense_volume.sh AURORA_SENSE_DIR={root}/diode_video",
+        f"create_sense_volume.sh AURORA_SENSE_DIR={root}/diode_call",
+        f"create_sense_volume.sh AURORA_SENSE_DIR={root}/video_call",
         "build_vendor.sh",
         "build_garden.py",
         "build_console_seed.py",

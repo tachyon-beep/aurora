@@ -1,6 +1,6 @@
 FROM python:3.13-slim
 WORKDIR /opt/observer
-RUN mkdir -p /index /samples /editions /run/observer /evidence/shared/diode /evidence/shared/sense \
+RUN mkdir -p /index /samples /editions /run/observer /evidence/shared/diode /evidence/shared/press /evidence/shared/sense \
     && for n in $(seq 1 20); do \
          mkdir -p "/evidence/agent-$n/transcripts" "/evidence/agent-$n/telemetry"; \
        done \

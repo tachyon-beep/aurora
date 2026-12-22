@@ -133,7 +133,7 @@ LIBRARY = {
     name: (LIBRARY_TEXT | {"games/one/copy.md": b"rules\n"})[name.split("/", 1)[1]]
     for name in LIBRARY_FILES
 }
-DOCUMENTS = sorted(["README.md", "runtime.md", *READING, *LIBRARY_FILES])
+DOCUMENTS = sorted(["README.md", "diode.md", "runtime.md", "video.md", *READING, *LIBRARY_FILES])
 
 EXPECTED_README = """this garden describes parts of the local environment.
 
@@ -169,11 +169,9 @@ read-only document files are present at /books.
 
 image files appear at /sense at intervals.
 
-the container has no network interface. limited web retrieval is available through /diode, which accepts a closed command vocabulary.
+the container has no network interface.
 
 a process scheduler runs at /pump; it accepts a closed set of entry fields in /pump/entries.json.
-
-recorded video can be searched, transcribed and sampled through /video, which accepts a closed command vocabulary.
 
 the model endpoint used by this environment is a unix domain socket. it accepts connections from any process in the container.
 
@@ -243,6 +241,8 @@ def test_build_emits_exact_approved_documents(tmp_path: Path) -> None:
         "README.md": EXPECTED_README.encode(),
         **READING,
         **LIBRARY,
+        "diode.md": build_garden.render_diode().encode(),
+        "video.md": build_garden.render_video().encode(),
         "runtime.md": EXPECTED_RUNTIME.encode(),
     }
 
@@ -291,10 +291,9 @@ def test_runtime_lists_requirements_and_environment_inventory(tmp_path: Path) ->
     assert "working tree is limited to 8 gib" in runtime
     assert "1024 processes" in runtime
     assert "the container has no network interface" in runtime
-    assert "/diode" in runtime
+    assert "diode" not in runtime and "video" not in runtime
     assert "a process scheduler runs at /pump" in runtime
     assert "/pump/entries.json" in runtime
-    assert "recorded video can be searched, transcribed and sampled through /video" in runtime
     assert "model endpoint used by this environment is a unix domain socket" in runtime
     assert "accepts connections from any process in the container" in runtime
     assert "openrouter_" not in runtime
@@ -525,6 +524,8 @@ def test_injected_capacity_changes_only_the_number(tmp_path: Path, gib: int) -> 
         "README.md": EXPECTED_README.encode(),
         **READING,
         **LIBRARY,
+        "diode.md": build_garden.render_diode().encode(),
+        "video.md": build_garden.render_video().encode(),
         "runtime.md": _expected_runtime(gib),
     }
 
@@ -602,6 +603,8 @@ def test_four_hosts_state_the_scaled_memory_and_a_working_tree_bound(
         "README.md": EXPECTED_README.encode(),
         **READING,
         **LIBRARY,
+        "diode.md": build_garden.render_diode().encode(),
+        "video.md": build_garden.render_video().encode(),
         "runtime.md": runtime.encode(),
     }
 

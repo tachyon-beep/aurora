@@ -1,14 +1,15 @@
 # A diode answered through tool calls
 
 Approved by the operator on 2026-12-22 for solo runs, as an option. Extended the same day to the
-video service, which has its own socket, names (`video_*`) and garden page (`video.md`). Where this
-document says the diode, the same holds for the video service.
+video service, which has its own socket, names (`video_*`) and garden page (`video.md`), and then
+made the only way to use either service at every host count. Where this document says the diode, the
+same holds for the video service.
 
 ## Aim
 
-Today the agent writes commands to `console.json` on a volume it shares with the diode, and reads
-results from the same volume. The diode therefore opens, names and replaces files in a directory
-that untrusted code controls. A symlink left there once let the agent run code in the diode.
+The agent used to write commands to `console.json` on a volume it shared with the diode, and read
+results from the same volume. The diode therefore opened, named and replaced files in a directory
+that untrusted code controlled. A symlink left there once let the agent run code in the diode.
 
 In this design nothing is shared. The agent registers a tool with a known name, such as
 `diode_fetch`, and calls it. The recorder already relays every model reply, so it sees the call,
@@ -36,7 +37,12 @@ session, its context estimate and its tombstone log then hold what the model act
   message with a text, and at most one file as base64.
 - The transcript records the text of each answer, and the size and digest of a file.
 - The agent does not mount `/diode`. Published text stays on that volume for the observer.
-- In this mode the diode does not read `console.json`. Deferred commands are not offered.
+- The console, `HELP.md`, `state.json`, the output folders and the deferred queue are removed. `echo`
+  and `later` have no replacement, because they would deliver without a model turn.
+- Every recorder mounts the same two private sockets read-only. Each service answers one call at a
+  time, so one count binds all agents. The diode keeps its count on its own volume, and a request
+  that fails still counts.
+- The press moved from `/diode/press` to its own volume at `/press`, which the diode does not mount.
 
 The contract limits the route and not the content. A web address can still carry data out, as it can
 today. Every request now has a model turn and its reasoning beside it in the transcript.
@@ -56,5 +62,6 @@ with the reply. Hidden commands stay unlisted and their count is not published.
 
 - `/pump` and `/sense` keep their volumes. The pump has no network, and the agent can only read
   `/sense`. The observer still reads the workspace mirror.
-- Scripts and pump entries cannot fetch. Each request needs a model turn.
+- Scripts and pump entries have no direct path. Each request needs a model reply that calls the tool,
+  which a process can also obtain through `core.sock`. The limits apply to it.
 - Streamed replies and the other model sockets are not intercepted.

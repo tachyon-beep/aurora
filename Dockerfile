@@ -41,8 +41,7 @@ COPY seeds/saltmere/ /usr/local/share/aurora/saltmere/
 COPY seeds/press.md /usr/local/share/aurora/press.md
 ARG AURORA_SOLO=0
 RUN if [ "$AURORA_SOLO" = 1 ]; then \
-        rm -r /usr/local/share/aurora/saltmere /usr/local/share/aurora/press.md /usr/local/share/aurora/llm_console_seed.json; \
-    else ln -s /diode/press /press; fi
+        rm -r /usr/local/share/aurora/saltmere /usr/local/share/aurora/press.md /usr/local/share/aurora/llm_console_seed.json; fi
 
 # Pre-create the mountpoints that volumes bind onto, owned by uid 65532. The
 # ownership an agent sees on a bound volume comes from the bound data/
@@ -54,8 +53,8 @@ RUN if [ "$AURORA_SOLO" = 1 ]; then \
 # it; changing AURORA_HOSTS therefore needs a rebuild, as the stream allow-lists
 # already do.
 ARG AURORA_HOSTS=1
-RUN mkdir -p /diode /state /telemetry /llm/sock /llm/console /build /vendor /corpus /sense /pump /video \
-    && chown appuser:appuser /diode /state /telemetry /llm /llm/sock /llm/console /build /pump /video /sense \
+RUN mkdir -p /state /telemetry /llm/sock /llm/console /build /vendor /corpus /sense /press /pump \
+    && chown appuser:appuser /state /telemetry /llm /llm/sock /llm/console /build /press /pump /sense \
     && n=2 \
     && while [ "$n" -le "$AURORA_HOSTS" ]; do \
          mkdir -p "/llm/sock$n" "/llm/console$n" "/telemetry$n" || exit 1; \
@@ -63,7 +62,7 @@ RUN mkdir -p /diode /state /telemetry /llm/sock /llm/console /build /vendor /cor
          n=$((n + 1)); \
        done
 
-RUN if [ "$AURORA_SOLO" = 1 ]; then test "$AURORA_HOSTS" = 1 && rmdir /llm/console; fi
+RUN if [ "$AURORA_SOLO" = 1 ]; then test "$AURORA_HOSTS" = 1 && rmdir /llm/console /press; fi
 
 USER appuser
 WORKDIR /opt/agent

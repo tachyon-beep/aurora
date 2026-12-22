@@ -44,6 +44,8 @@ services:
       # normal operation.
       STREAM_UPSTREAM_URL: ${STREAM_UPSTREAM_URL:-}
       TRANSCRIPT_DIR: /transcripts
+      DIODE_CALL_SOCKET: /diode_call/call.sock
+      VIDEO_CALL_SOCKET: /video_call/call.sock
     extra_hosts:
       - "host.docker.internal:host-gateway"
     # The recorder opens a fresh connection per forwarded request, so it
@@ -75,6 +77,19 @@ services:
       - type: bind
         source: ${AURORA_VOLUMES_DIR:-./volumes}/llm_console/data
         target: /llm/console
+        read_only: true
+        bind:
+          create_host_path: false
+      # Read-only: the recorder connects to these sockets and cannot replace them.
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/diode_call
+        target: /diode_call
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/video_call
+        target: /video_call
         read_only: true
         bind:
           create_host_path: false
@@ -126,8 +141,8 @@ services:
         bind:
           create_host_path: false
       - type: bind
-        source: ${AURORA_VOLUMES_DIR:-./volumes}/diode/data
-        target: /diode
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/press/data
+        target: /press
         bind:
           create_host_path: false
       - type: bind
@@ -172,13 +187,6 @@ services:
         read_only: true
         bind:
           create_host_path: false
-      # Recorded-video search, transcripts, and frames written by the video
-      # service. Mounted into the agent and that service alone.
-      - type: bind
-        source: ${AURORA_VOLUMES_DIR:-./volumes}/video/data
-        target: /video
-        bind:
-          create_host_path: false
     # No network interface at all: one loopback device and an empty routing
     # table. hostname/extra_hosts/dns keep the loopback development surface
     # usable - without them the container's own name does not resolve and
@@ -216,22 +224,18 @@ services:
     environment:
       SENSE_FEEDS: '${SENSE_FEEDS:-[]}'
       DIODE_DIR: /diode
+      DIODE_CALL_SOCKET: /diode_call/call.sock
       # Speech credential. Lives only here: the agent has no network interface,
-      # so it can cause spend through the shared /diode volume's closed command
-      # vocabulary but can never read the key. Empty disables the speak command.
+      # so it can cause spend through the tool calls its recorder relays
+      # but can never read the key. Empty disables speech.
       ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-}
       ELEVENLABS_VOICE_ID: ${ELEVENLABS_VOICE_ID:-}
       ELEVENLABS_MODEL: ${ELEVENLABS_MODEL:-}
-      # Both controls on credentialed spend live here rather than in the
-      # console file, which the agent can write: ENABLE_SPEECH decides whether
-      # the command can exist at all, and SPEECH_HOURLY_MAX caps its hourly
-      # allowance however large a fetch_budget the agent sets.
+      # Both controls on credentialed spend: ENABLE_SPEECH decides whether
+      # speech is answered at all, and SPEECH_HOURLY_MAX caps it by the hour.
       ENABLE_SPEECH: ${ENABLE_SPEECH:-}
       SPEECH_HOURLY_MAX: ${SPEECH_HOURLY_MAX:-}
-      # Ceiling on the shared hourly network-operation budget however large a
-      # fetch_budget the agent sets: the effective limit at every charging
-      # site is min(fetch_budget, DIODE_HOURLY_MAX). Empty keeps the default
-      # of 120.
+      # Network operations in an hour for all agents. Empty keeps the default.
       DIODE_HOURLY_MAX: ${DIODE_HOURLY_MAX:-}
       # Ceiling on a clone command's response size; empty keeps the default.
       CLONE_MAX_BYTES: ${CLONE_MAX_BYTES:-}
@@ -251,9 +255,14 @@ services:
         target: /diode_video
         bind:
           create_host_path: false
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/diode_call
+        target: /diode_call
+        bind:
+          create_host_path: false
     networks: [diode_egress]
     healthcheck:
-      test: ["CMD-SHELL", "test -S /diode_video/media.sock && test -S /diode_camera/media.sock"]
+      test: ["CMD-SHELL", "test -S /diode_call/call.sock && test -S /diode_video/media.sock && test -S /diode_camera/media.sock"]
       interval: 3s
       timeout: 2s
       retries: 10
@@ -334,7 +343,7 @@ services:
     # init a stop would wait out the kill grace period mid-capture.
     init: true
     environment:
-      VIDEO_DIR: /video
+      VIDEO_CALL_SOCKET: /video_call/call.sock
       # Hourly ceilings on the three allowances, however large a budget the
       # agent writes to the console: the effective limit is
       # min(console value, ceiling). Empty keeps the defaults of 1, 20 and 20.
@@ -347,8 +356,8 @@ services:
       XDG_CACHE_HOME: /tmp
     volumes:
       - type: bind
-        source: ${AURORA_VOLUMES_DIR:-./volumes}/video/data
-        target: /video
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/video_call
+        target: /video_call
         bind:
           create_host_path: false
       - type: bind
@@ -394,6 +403,12 @@ services:
       - type: bind
         source: ${AURORA_VOLUMES_DIR:-./volumes}/diode/data
         target: /evidence/shared/diode
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${AURORA_VOLUMES_DIR:-./volumes}/press/data
+        target: /evidence/shared/press
         read_only: true
         bind:
           create_host_path: false

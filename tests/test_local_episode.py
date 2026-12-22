@@ -224,9 +224,11 @@ def test_local_compose_isolates_the_model_and_keeps_astra(original):
     assert not any(v["target"] == "/run/llama" for v in agent["volumes"])
     socket = next(v for v in recorder["volumes"] if v["target"] == "/run/llama")
     assert socket["read_only"] and not socket["bind"].get("create_host_path")
+    private = {v["target"]: v for v in recorder["volumes"] if v["target"].endswith("_call")}
+    assert set(private) == {"/diode_call", "/video_call"}
+    assert all(v["read_only"] for v in private.values())
     assert {v["target"] for v in agent["volumes"]} == {
         "/state",
-        "/diode",
         "/pump",
         "/build",
         "/llm/sock",
@@ -234,7 +236,6 @@ def test_local_compose_isolates_the_model_and_keeps_astra(original):
         "/books",
         "/corpus",
         "/vendor",
-        "/video",
         "/sense",
     }
 

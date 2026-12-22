@@ -12,6 +12,8 @@ services:
     dns: !reset []
     environment: !override
       TRANSCRIPT_DIR: /transcripts
+      DIODE_CALL_SOCKET: /diode_call/call.sock
+      VIDEO_CALL_SOCKET: /video_call/call.sock
       AURORA_LOCAL_MODEL: ${LLM_MODEL:?Choose a local model}
       AURORA_LOCAL_WINDOW: ${CONTEXT_WINDOW_TOKENS:?Choose a context profile}
     volumes: !override
@@ -21,6 +23,14 @@ services:
       - <<: *bind
         source: ${AURORA_VOLUMES_DIR:?}/llm_sock/data
         target: /llm/sock
+      - <<: *bind
+        source: ${AURORA_VOLUMES_DIR:?}/diode_call
+        target: /diode_call
+        read_only: true
+      - <<: *bind
+        source: ${AURORA_VOLUMES_DIR:?}/video_call
+        target: /video_call
+        read_only: true
       - <<: *bind
         source: ${AURORA_VOLUMES_DIR:?}/model
         target: /run/llama
@@ -55,9 +65,6 @@ services:
         target: /llm/sock
         read_only: true
       - <<: *bind
-        source: ${AURORA_VOLUMES_DIR:?}/diode/data
-        target: /diode
-      - <<: *bind
         source: ${AURORA_VOLUMES_DIR:?}/state/data
         target: /state
       - <<: *bind
@@ -73,9 +80,6 @@ services:
         source: ${AURORA_VOLUMES_DIR:?}/sense
         target: /sense
         read_only: true
-      - <<: *bind
-        source: ${AURORA_VOLUMES_DIR:?}/video/data
-        target: /video
 
   observer:
     environment:

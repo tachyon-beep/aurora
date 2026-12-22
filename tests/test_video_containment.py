@@ -24,12 +24,6 @@ def test_video_dockerfile_copies_only_the_service():
         assert forbidden not in text
 
 
-def test_video_dockerfile_precreates_the_mountpoint():
-    text = read("Dockerfile.video")
-    assert "mkdir -p /video" in text
-    assert "chown videouser:videouser /video" in text
-
-
 def test_video_dockerfile_runs_as_a_non_root_user():
     text = read("Dockerfile.video")
     assert "USER videouser" in text
@@ -52,11 +46,6 @@ def test_video_py_is_not_on_the_agent_image():
     assert copy_lines
     for line in copy_lines:
         assert "video.py" not in line
-
-
-def test_the_agent_image_precreates_the_video_mountpoint():
-    text = read("Dockerfile")
-    assert "/video" in text
 
 
 def _discover_service_names(text):
@@ -123,20 +112,8 @@ def test_service_block_splitting_is_sound():
     assert "review_key" not in SERVICE_NAMES and "observer_password" not in SERVICE_NAMES
 
 
-# the mount fact
-#
-# The single property the whole stills-containment argument rests on: the
-# observer, gateway and reviewer cannot see the video volume. Checked two ways —
-# a JSON-based check against compose's own parser (authoritative wherever
-# `docker compose` is available: it normalises both mount syntaxes and any
-# container path to the same structure) and a text-based fallback so the
-# base bind is still checked in a bare environment. The parsed checks identify
-# both the base bind source and the named video volume at any target path.
-
-# The tail every spelling of the video image's bind source ends in: the
-# placeholder `${AURORA_VOLUMES_DIR:-./volumes}/video/data` in the file, and
-# the absolute path compose resolves it to.
-VIDEO_SOURCE_TAIL = "/video/data"
+# The agent reaches the diode and the video service only through a recorder. Compose's own parser
+# gives the sources, so a mount at another path is found too.
 
 
 @pytest.fixture(scope="module", params=["bind", "volume"], ids=["base", "named-volumes"])
@@ -168,103 +145,34 @@ def compose_config(video_mount_type):
     return json.loads(result.stdout)
 
 
-def _video_mounts(service_config):
-    """Find either video storage source, including mounts at alternate targets."""
-    return [
-        mount
-        for mount in service_config.get("volumes", [])
-        if (mount["type"] == "bind" and mount["source"].endswith(VIDEO_SOURCE_TAIL))
-        or (mount["type"] == "volume" and mount.get("source") == "video")
-    ]
-
-
-@pytest.mark.parametrize("name", ["observer", "reviewer", "gateway"])
-def test_private_services_do_not_mount_the_video_volume_source(compose_config, name):
-    assert not _video_mounts(compose_config["services"][name])
-
-
-def test_only_the_agent_and_the_video_service_mount_the_video_volume_source(compose_config):
+@pytest.mark.parametrize("owner", ["diode", "video"])
+def test_only_the_recorder_reaches_a_services_calls(compose_config, owner):
     holders = {
-        name for name, service in compose_config["services"].items() if _video_mounts(service)
+        name: bool(mount.get("read_only"))
+        for name, service in compose_config["services"].items()
+        for mount in service.get("volumes", [])
+        if os.path.basename(mount["source"]) == f"{owner}_call"
     }
-    assert holders == {"agent", "video"}
+    assert holders == {owner: False, "recorder": True}
 
 
-@pytest.mark.parametrize("service", ["agent", "video"])
-def test_video_mount_is_read_write_by_source(compose_config, video_mount_type, service):
-    mounts = _video_mounts(compose_config["services"][service])
-    assert len(mounts) == 1
-    assert mounts[0]["type"] == video_mount_type
-    assert mounts[0]["target"] == "/video"
-    assert not mounts[0].get("read_only")
+def test_the_agent_mounts_nothing_of_either_service(compose_config):
+    for mount in compose_config["services"]["agent"]["volumes"]:
+        for text in (mount["source"].removeprefix(ROOT), mount["target"]):
+            assert not re.search(r"diode|video", text), mount
 
 
-_VIDEO_SOURCE = r"\S*" + re.escape(VIDEO_SOURCE_TAIL)
+def test_the_agent_image_holds_no_mountpoint_for_either_service():
+    assert not re.search(r"/diode|/video", read("Dockerfile") + read("entrypoint.sh"))
 
 
-def _mounts_video_text(block):
-    """Best-effort textual check for whether a service block mounts the
-    video image, in either compose mount syntax, at any container path.
-
-    Short form: `- <source>:<target>[:mode]` with the source ending in the
-    video image's data/ directory. Long form: a list item carrying
-    `source: <...>/video/data` on its own line. This is a fallback for
-    environments without `docker compose`; the JSON-based checks above are
-    authoritative wherever compose is available, since they use compose's
-    own parser rather than a regex approximation.
-    """
-    short_form = re.search(rf"(?:^|\n)[ \t]*-[ \t]*{_VIDEO_SOURCE}:", block)
-    long_form = re.search(rf"\bsource:[ \t]*{_VIDEO_SOURCE}[ \t]*(?:\n|$)", block)
-    return bool(short_form or long_form)
-
-
-def _video_is_read_only_text(block):
-    """Best-effort textual read-only check across both mount syntaxes.
-
-    Returns True/False when the mount is found; None when the video image
-    is not mounted at all in this block (callers that need "mounted AND
-    read-write" should assert the mount separately).
-    """
-    short = re.search(rf"(?:^|\n)[ \t]*-[ \t]*{_VIDEO_SOURCE}:([^\n]*)", block)
-    if short:
-        return short.group(1).rstrip().endswith(":ro")
-    long_match = re.search(rf"\bsource:[ \t]*{_VIDEO_SOURCE}[ \t]*(?:\n|$)", block)
-    if long_match:
-        tail = block[long_match.end() :]
-        next_item = re.search(r"\n[ \t]*-[ \t]", tail)
-        window = tail[: next_item.start()] if next_item else tail
-        return "read_only: true" in window
-    return None
-
-
-@pytest.mark.parametrize("name", ["observer", "reviewer", "gateway"])
-def test_private_services_do_not_mount_the_video_volume_text_fallback(name):
-    assert not _mounts_video_text(service_block(name))
-
-
-def test_only_the_agent_and_the_video_service_mount_the_video_volume_text_fallback():
-    holders = {name for name in SERVICE_NAMES if _mounts_video_text(service_block(name))}
-    assert holders == {"agent", "video"}
-
-
-def test_the_agent_mounts_the_video_volume_read_write_text_fallback():
-    block = service_block("agent")
-    assert _mounts_video_text(block)
-    assert _video_is_read_only_text(block) is False
-
-
-def test_the_video_volume_is_a_bound_image_that_must_exist():
-    # A bind of the video image's data/ directory that refuses to start the
-    # service when the image is not mounted.
-    for name in ("agent", "video"):
-        assert re.search(
-            r"\n      - type: bind\n"
-            r"        source: \$\{AURORA_VOLUMES_DIR:-\./volumes\}/video/data\n"
-            r"        target: /video\n"
-            r"        bind:\n"
-            r"          create_host_path: false\n",
-            service_block(name),
-        ), name
+def test_the_verifiers_check_the_private_calls():
+    block = _verify_script_video_block()
+    assert "for path in /diode /video /diode_call /video_call" in block
+    assert "for svc in recorder $further_recorders" in block
+    assert "169.254.169.254" in block and "os.W_OK" in block
+    assert "scripts/verify_private.py" in read("scripts/verify_container.sh")
+    assert "assert holders == {owner: True, **recorders}" in read("scripts/verify_private.py")
 
 
 # self-tests for the mount-source helpers: prove they catch both compose
@@ -274,48 +182,6 @@ def test_the_video_volume_is_a_bound_image_that_must_exist():
 # mount `docker compose config` itself emits). Run against synthetic text,
 # not the real file, so they hold regardless of `docker compose`
 # availability and regardless of what docker-compose.yml says today.
-
-
-def test_helper_catches_the_short_form_evasion_at_a_relocated_path():
-    fake_block = "\n    volumes:\n      - ${AURORA_VOLUMES_DIR:-./volumes}/video/data:/srv/video\n"
-    assert _mounts_video_text(fake_block)
-
-
-def test_helper_catches_the_long_form_evasion():
-    fake_block = (
-        "\n    volumes:\n"
-        "      - type: bind\n"
-        "        source: ${AURORA_VOLUMES_DIR:-./volumes}/video/data\n"
-        "        target: /srv/video\n"
-        "        read_only: true\n"
-        "        bind:\n"
-        "          create_host_path: false\n"
-    )
-    assert _mounts_video_text(fake_block)
-    assert _video_is_read_only_text(fake_block) is True
-
-
-def test_helper_does_not_false_positive_on_an_unrelated_volume():
-    fake_block = (
-        "\n    volumes:\n"
-        "      - type: bind\n"
-        "        source: ${AURORA_VOLUMES_DIR:-./volumes}/transcripts/data\n"
-        "        target: /transcripts\n"
-    )
-    assert not _mounts_video_text(fake_block)
-
-
-def test_helper_does_not_false_positive_on_a_similarly_named_volume():
-    # `video_backup` must not be mistaken for `video`: the image name has to
-    # sit between two path separators.
-    fake_block = (
-        "\n    volumes:\n"
-        "      - ${AURORA_VOLUMES_DIR:-./volumes}/video_backup/data:/anything\n"
-        "      - type: bind\n"
-        "        source: ${AURORA_VOLUMES_DIR:-./volumes}/old_video/data\n"
-        "        target: /x\n"
-    )
-    assert not _mounts_video_text(fake_block)
 
 
 # the service
@@ -375,12 +241,6 @@ def test_env_example_does_not_document_a_dead_variable():
 # live-stack verification
 
 
-def test_verify_script_checks_the_video_surface():
-    text = read("scripts/verify_container.sh")
-    assert "/video is present in the agent and writable" in text
-    assert "video holds no credential" in text
-
-
 def _verify_script_video_block(text=None):
     """The slice of verify_container.sh between the first video check's
     header and the next (unrelated) check that follows the video block.
@@ -395,16 +255,9 @@ def _verify_script_video_block(text=None):
     """
     if text is None:
         text = read("scripts/verify_container.sh")
-    start = text.index('echo "==> /video is present in the agent and writable"')
+    start = text.index('echo "==> the diode and the video service answer every recorder')
     end = text.index('echo "==> cargo builds a new project offline against /vendor"')
     return text[start:end]
-
-
-def test_verify_script_video_writable_check_has_a_load_bearing_probe():
-    block = _verify_script_video_block()
-    assert "docker compose exec -T agent test -d /video" in block
-    assert "echo x > /video/_probe && rm -f /video/_probe" in block
-    assert 'echo "FAIL: /video is not writable by the agent"; exit 1' in block
 
 
 def test_verify_script_video_credential_check_is_a_shape_match_not_a_label():
@@ -429,14 +282,6 @@ def test_verify_script_video_credential_check_is_a_shape_match_not_a_label():
     assert 'echo "FAIL: a credential is present in the video service environment"; exit 1' in block
 
 
-def test_private_verifier_inspects_live_video_mount_holders_by_source():
-    assert "scripts/verify_private.py" in read("scripts/verify_container.sh")
-    check = read("scripts/verify_private.py")
-    assert '["docker", "inspect", *ids]' in check
-    assert 'm["Source"] == video_source' in check
-    assert 'video_holders == {"agent", "video"}' in check
-
-
 def test_verify_script_checks_both_media_services_are_offline():
     script = read("scripts/verify_container.sh")
     assert "for pair in sense:camera video:video" in script
@@ -445,19 +290,7 @@ def test_verify_script_checks_both_media_services_are_offline():
     assert 'agent test ! -e "$socket_dir"' in script
 
 
-def test_verify_script_video_state_json_poll_has_an_explicit_failure_path():
-    block = _verify_script_video_block()
-    assert "docker compose exec -T agent test -f /video/state.json" in block
-    assert 'if [ "$video_state_ok" -ne 1 ]; then' in block
-    assert 'echo "FAIL: /video/state.json has not appeared"; exit 1' in block
-
-
 # the garden sentence
-
-
-def test_the_garden_names_the_video_surface():
-    text = read("scripts/build_garden.py")
-    assert "recorded video can be searched, transcribed and sampled through /video" in text
 
 
 def test_the_garden_sentence_names_no_platform():
@@ -483,12 +316,11 @@ def test_no_image_file_names_the_platform():
 
 def test_the_generated_agent_surfaces_name_no_platform():
     # Stronger than the source-line filter above: assert on what the agent
-    # actually reads. HELP.md is generated from the COMMANDS help strings and
-    # state.json from the same vocabulary, so a platform name introduced into
-    # either would reach the agent regardless of which source line carried it.
+    # actually reads, which is the page built from the service's table of tools.
     import video
+    from scripts import build_garden
 
-    rendered = " ".join(spec["help"] for spec in video.COMMANDS.values())
+    rendered = build_garden.render_video() + " ".join(video.COMMANDS)
     assert "youtube" not in rendered.lower()
     assert "googlevideo" not in rendered.lower()
     assert "ytimg" not in rendered.lower()

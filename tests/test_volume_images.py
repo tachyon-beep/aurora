@@ -31,7 +31,7 @@ LITERAL_VARIABLES = (
     "AURORA_STATE_SIZE",
     "AURORA_DIODE_SIZE",
     "AURORA_PUMP_SIZE",
-    "AURORA_VIDEO_SIZE",
+    "AURORA_PRESS_SIZE",
     "AURORA_BUILD_SIZE",
     "AURORA_TELEMETRY_SIZE",
     "AURORA_TRANSCRIPTS_SIZE",
@@ -167,8 +167,8 @@ def test_names_are_listed_kind_by_kind_with_host_suffixes() -> None:
     assert volume_images.names(2) == [
         "state",
         "diode",
+        "press",
         "pump",
-        "video",
         "build",
         "telemetry",
         "telemetry_2",
@@ -192,9 +192,9 @@ def test_the_table_holds_the_bounded_volume_figures() -> None:
 
     assert table == {
         "state": ("4G", "AURORA_STATE_SIZE", "shared", True),
-        "diode": ("4G", "AURORA_DIODE_SIZE", "shared", True),
+        "diode": ("4G", "AURORA_DIODE_SIZE", "shared", False),
         "pump": ("1G", "AURORA_PUMP_SIZE", "shared", True),
-        "video": ("4G", "AURORA_VIDEO_SIZE", "shared", True),
+        "press": ("1G", "AURORA_PRESS_SIZE", "shared", True),
         "build": ("10G", "AURORA_BUILD_SIZE", "shared", True),
         "telemetry": ("12G", "AURORA_TELEMETRY_SIZE", "per_host", True),
         "transcripts": ("32G", "AURORA_TRANSCRIPTS_SIZE", "per_host", False),
@@ -252,9 +252,8 @@ def test_host_one_mounts_match_the_base_services() -> None:
 
     assert volume_images.mounts_for("agent", 1, 1) == [
         (source("state"), "/state", False),
-        (source("diode"), "/diode", False),
+        (source("press"), "/press", False),
         (source("pump"), "/pump", False),
-        (source("video"), "/video", False),
         (source("build"), "/build", False),
         (source("telemetry"), "/telemetry", False),
         (source("llm_console"), "/llm/console", False),
@@ -266,9 +265,10 @@ def test_host_one_mounts_match_the_base_services() -> None:
         (source("llm_sock"), "/llm/sock", False),
     ]
     assert volume_images.mounts_for("diode", 1, 1) == [(source("diode"), "/diode", False)]
-    assert volume_images.mounts_for("video", 1, 1) == [(source("video"), "/video", False)]
+    assert volume_images.mounts_for("video", 1, 1) == []
     assert volume_images.mounts_for("observer", 1, 1) == [
         (source("diode"), "/evidence/shared/diode", True),
+        (source("press"), "/evidence/shared/press", True),
         (source("telemetry"), "/evidence/agent-1/telemetry", True),
         (source("transcripts"), "/evidence/agent-1/transcripts", True),
         (source("observer_index"), "/index", False),

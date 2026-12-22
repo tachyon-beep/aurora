@@ -277,15 +277,14 @@ function roster(view, rows) {
     }),
     { prompt: 0, cached: 0 },
   );
+  // Only older runs count shared diode results. Tool calls belong to each agent's record.
+  const shared = rows.find((r) => r.agent.stage?.diode)?.agent.stage.diode.operations_total;
   for (const [value, label] of [
     [number(stages.length) + " / " + rows.length, "reporting"],
     [total("requests_window"), "requests · 10 min"],
     [total("tokens_window"), "tokens · 10 min"],
     [cacheRate(totals), "cached input · indexed core"],
-    [
-      number(rows.find((r) => r.agent.stage?.diode)?.agent.stage.diode.operations_total),
-      "shared diode operations",
-    ],
+    ...(shared ? [[number(shared), "shared diode operations"]] : []),
   ]) {
     const stat = add(stats, "span");
     add(stat, "strong", value);

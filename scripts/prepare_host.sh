@@ -105,7 +105,7 @@ done <"$WORK/list"
 [ -n "$BUILD_IMG" ] || fatal "the volume list names no build image"
 
 ROOT=$("$PYTHON" "$VOLUMES" root) || fatal "the volume root could not be resolved"
-for dir in sense diode_camera diode_video; do
+for dir in sense diode_camera diode_video diode_call video_call; do
     volume_helper "$dir" env AURORA_SENSE_DIR="$ROOT/$dir" sh "$REPO_DIR/scripts/create_sense_volume.sh"
 done
 

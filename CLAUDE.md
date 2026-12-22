@@ -16,7 +16,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    writes to a volume the agent mounts — states only what is true of the running topology, leaves
    nothing broken or half-finished for the agent to fix, and assigns no task. The rule binds what
    each service itself writes there (its `README.md`, `HELP.md`, `state.json`, `models.json` and the
-   like), while third-party content a service relays (`/diode/output`, `/video/output`) falls
+   like), while third-party content a service relays (the results of `diode_*` and `video_*` calls) falls
    under invariant 3, where ingested text is bounded but never laundered. Strangeness comes
    from true facts, never from decoration. Voice is allowed only on the following
    operator-licensed surfaces, each held to the same rule: it may be voiced, but it must not state
@@ -28,7 +28,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    - `/garden/afterimage.txt`, the operator-approved poem. Its layout carries two indirect
      clues, one for an unlisted diode command and one for a film. Keep the readings out of
      the prompts, garden inventory and service documentation.
-   - `blind_eternities.txt`, the first-person text the hidden `blind` diode command returns.
+   - `blind_eternities.txt`, the first-person text a call to the hidden `diode_blind` returns.
      It is never listed. Only the poem may hint at it.
    - The approved card game documents and the four fictional Saltmere documents. Keep
      the reading material separate from instructions to the agent.
@@ -103,12 +103,12 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      named at the recorder's own path it would tell every further host to write host 1's console.
      Any host can connect to any host's `core.sock` and rewrite any `/llm/consoleN`, because all
      hosts share one container. What hosts gain is access to *each other* — shared `/state`,
-     `/diode`, `/pump`, `/video`, `/build`, one PID namespace, and each other's working trees —
+     `/press`, `/pump`, `/build`, one PID namespace, and each other's working trees —
      which is inside the boundary rather than across it. `/build` stays **one shared development
      environment** at every host count (operator ruling, 2026-09-11): deconflicting it is the
      hosts' own responsibility, and scoping `BUILD_DIR` per host would leave nothing clearing
      `/build` itself, falsifying `runtime.md`'s sentence that its contents are cleared when the
-     workspace is reset. `DIODE_HOURLY_MAX`, `SPEECH_HOURLY_MAX` and `PUMP_MAX_ENTRIES` bind the hosts
+     workspace is reset. `DIODE_HOURLY_MAX`, `SPEECH_HOURLY_MAX`, the `VIDEO_*_HOURLY_MAX` limits and `PUMP_MAX_ENTRIES` bind the hosts
      together rather than each one, because one diode and one pump serve the whole container. The
      stream quotas go the other way: they are per-recorder process, so N recorders sharing one
      `OPENROUTER_API_KEY` hold N separate pools and the aggregate declared-stream ceiling is
@@ -159,9 +159,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      per socket and are replayed only for an unchanged prefix. Native Anthropic declarations
      omit sampling controls and support low, medium, high and xhigh effort. Each
      key is protected by injection at the recorder and by the header-free logging described next,
-     not by any socket's shape. The shared **`/diode` volume** carries a closed command vocabulary;
-     the agent can cause spend through a gated command (e.g. the diode's speech credential) but no
-     command in that vocabulary returns a key — each diode credential lives only in the diode's own
+     not by any socket's shape. The recorders relay a closed set of tool names to the diode;
+     the agent can cause spend through one of them (the diode's speech credential) but no
+     answer returns a key — each diode credential lives only in the diode's own
      environment. The **`/llm/console` volume** is written by the agent and read only by the
      recorder, which validates it against a closed field vocabulary. The agent's entrypoint seeds
      it once, only when absent, with a default declaration (`llm_console_seed.json`); the agent may
@@ -201,10 +201,10 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      runs the processes it names, timed or kept alive, across incarnations. The guarantee closing
      this channel: the pump holds **no credential**, mounts **nothing** the agent does not already
      mount, and runs in the container with **no network interface**. Its reach into credentialed
-     services is exactly the agent's, closed where it already was — `/diode` by `ENABLE_SPEECH`,
-     `SPEECH_HOURLY_MAX` and `DIODE_HOURLY_MAX`; `/llm/console` by the model allow-lists,
-     `STREAM_HOURLY_MAX` and `STREAM_TOKEN_HOURLY_MAX` — all of them in another container's
-     environment. `PUMP_MAX_ENTRIES` and `PUMP_MAX_CONCURRENT` are **resource hygiene, not
+     services is exactly the agent's. A process has no direct path to the diode: like the agent, it
+     needs a model reply that calls the tool, which `core.sock` can give it, and the limits in the diode
+     apply. `/llm/console` is closed by the model allow-lists, `STREAM_HOURLY_MAX` and
+     `STREAM_TOKEN_HOURLY_MAX`. All of these are in another container's environment. `PUMP_MAX_ENTRIES` and `PUMP_MAX_CONCURRENT` are **resource hygiene, not
      containment**: they live in the agent's own container, and the agent can start any process
      without the pump, so never treat them as a boundary. The pump volume is mounted into the
      agent and nowhere else; `/pump/README.md` and `/pump/state.json` are agent-readable surfaces
@@ -215,7 +215,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      `sudo find <AURORA_VOLUMES_DIR>/pump/data -mindepth 1 -delete`. That wipes every host's
      entries, because one pump serves the whole container. (Until 2026-10-04 it was
      `docker volume rm aurora_pump`; the pump volume is now a loop image, not a named volume.)
-   - **Bounded storage uses preallocated loop images.** Shared state, diode, pump, video,
+   - **Bounded storage uses preallocated loop images.** Shared state, diode, press, pump,
      build, observer index, review samples and review editions each have one image.
      Telemetry, model console, socket and transcripts have one per slot. Images use ext4 on
      the host at `<AURORA_VOLUMES_DIR>/<name>`. Compose binds the `data/` directory inside each
@@ -236,39 +236,28 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      The recorder also appends per-request `open`/`close`/usage events and socket lifecycle events
      (no message content, no headers) to `events.jsonl` on the transcripts volume. The observer reads
      them for its stream lanes.
-   - The **diode is egress-only** and executes a *closed command vocabulary* — no code or arbitrary
-     paths cross it. Keep the SSRF defenses (scheme allow-list, private/loopback/reserved rejection,
-     redirect re-validation). Deferred commands (`echo`, `later`) are re-dispatched through
-     `handle_command` on delivery, so gates, the speech ceiling, and the budget are all re-evaluated
-     then and nothing is captured at schedule time. Keep that property when adding to the queue, and
-     keep `later` refusing to defer a deferring command or one marked `credentialed` — a deferred
-     spend would be authorised only by a console variable the agent wrote, with no agent turn behind
-     it at delivery. Mark any new credentialed command that way. Note what that refusal is *not*:
-     since the pump exists, an entry can write `speak` into `/diode` with no agent turn behind it,
-     so the refusal is a scheduling-time courtesy rather than a boundary. What actually closes
-     credentialed spend is `ENABLE_SPEECH` and `SPEECH_HOURLY_MAX` in the diode's own environment. Hidden entries bypass gate
-     evaluation by construction, so a hidden command must never perform egress, spend, or
-     credentialed work, and must emit text only (a regression test dispatches every hidden command
-     with all request paths stubbed to raise). Keep hidden commands out of `HELP.md`, `state.json`,
+   - The **diode is egress-only** and answers a *closed command vocabulary* — no code or arbitrary
+     paths cross it. **Tool calls are the only way to use the diode and the video service, at every
+     host count** (operator ruling, 2026-12-22). The agent mounts no volume, socket or console of
+     either one. `recorder_diode.py` relays calls to declared tools named `diode_*` and `video_*` in a
+     complete core reply over the private `/diode_call` and `/video_call` sockets, each mounted only by
+     the recorders (read-only) and its service. `chassis.py` uses the attached `aurora_results` as the
+     result of the call. Strip any `aurora_results` an upstream sends. Never mount or name either
+     directory in the agent image. `diode_calls.py` is the single source of the names.
+     Keep the SSRF defenses (scheme allow-list, private/loopback/reserved rejection,
+     redirect re-validation) and the limits in each service. Nothing is deferred: each request has a
+     model turn behind it, and a queue would remove that. `ENABLE_SPEECH` and `SPEECH_HOURLY_MAX` in the
+     diode's own environment close credentialed spend. `DIODE_HOURLY_MAX` is one count for all hosts.
+     The diode keeps it in `calls.json` on its own volume, and a failed request still counts.
+     A hidden command (`HIDDEN` in `diode.py`) must never perform egress, spend, or
+     credentialed work, and must emit text only (a regression test calls every hidden command
+     with all request paths stubbed to raise). Keep hidden commands out of the garden
      and every listing. Never publish their count. The only allowed hint is the poem in
-     invariant 2. The shared fetch
-     budget is clamped by the operator-side `DIODE_HOURLY_MAX` (default 120): the effective hourly
-     limit everywhere is min(console `fetch_budget`, `DIODE_HOURLY_MAX`), and `speak` additionally
-     takes the min with `SPEECH_HOURLY_MAX` — the console can lower the allowance but never raise
-     it above the operator's ceiling, mirroring `STREAM_HOURLY_MAX`.
-     **With `docker-compose.tool-diode.yml`** (operator decision, 2026-12-22) the agent mounts
-     neither the diode volume nor the video volume, and neither service reads a console.
-     `recorder_diode.py` relays calls to declared tools named `diode_*` and `video_*` in a complete
-     core reply over the private `/diode_call` and `/video_call` sockets, each mounted only by the
-     recorder and its service, and `chassis.py` uses the attached `aurora_results` as
-     the result of the call. Keep the vocabulary, address checks and limits in each service. Strip any
-     `aurora_results` an upstream sends. Never mount or name either directory in the agent image. Do not
-     offer deferred commands there. `diode_calls.py` is the single source of the names.
-     The `post` command writes Markdown under `/diode/blog/`. Treat it as untrusted data,
-     including files an agent writes directly. `STAGE_PUBLISH_BLOG` and the per-slot
+     invariant 2.
+     The `post` command writes Markdown under `/diode/blog/`. Treat it as untrusted data. `STAGE_PUBLISH_BLOG` and the per-slot
      `HOSTn_STAGE_PUBLISH_BLOG` control its presentation in the private blog. Signed-in
      operators can also read the shared directory. Authorship is unknown unless observed.
-   - The **observer** reads the mirrors, transcripts, shared diode files, saved editions
+   - The **observer** reads the mirrors, transcripts, diode publications, the press, saved editions
      and camera ring. It has no external network, model credentials, agent workspace,
      `/state`, Docker socket or checkout. Only its index, review input directory, private
      Unix socket directory and temporary storage are writable. Use a single index per
@@ -304,8 +293,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      Both sense and video run with `network_mode: none`. The diode receives camera numbers
      on a private Unix socket, looks up the configured source and returns a frame and
      timestamp. Only the diode and sense mount the camera socket directory.
-   - The **video service** (`video.py`) answers a closed command vocabulary the agent writes
-     to the shared `/video` volume. The agent supplies an **11-character video id** or a
+   - The **video service** (`video.py`) answers the `video_*` tool names.
+     The agent supplies an **11-character video id** or a
      length- and charset-bounded search query, **never a URL**: no agent-authored string
      reaches a host, scheme, or path. URLs the service composes it builds from that
      validated id or query; URLs it receives back from the resolver — the media manifest,
@@ -318,31 +307,22 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      re-validated — the `-protocol_whitelist` holds them to https, and nothing bounds
      their host. Both validation sites resolve through DNS and fail closed when it is
      unavailable, so a check that cannot complete refuses the request.
-     The video client mounts only its console volume and its private read-only socket
-     directory. The diode validates media requests again, resolves URLs and fetches
+     The video client mounts only its private call and media socket
+     directories. The diode validates media requests again, resolves URLs and fetches
      media in dedicated workers with allowlisted environments. These workers share
      the diode container, including its filesystem, but inherit no speech key.
      Model calls stay on the recorder sockets. The video client applies the operator-side
      `VIDEO_HOURLY_MAX`,
-     `VIDEO_STILL_HOURLY_MAX` and `VIDEO_TEXT_HOURLY_MAX` on the `min(console value,
-     operator max)` pattern `DIODE_HOURLY_MAX` uses — a console value only ever lowers an
-     allowance — and those counters live in the service's own memory, never on an
-     agent-writable volume: `/video/state.json` is published and never read back, so
-     editing it cannot restore a spent allowance. `/video` is mounted into the agent and
-     the video service alone, so nothing this
-     service writes is rendered automatically on any outward-facing page. That closes
-     *automatic* publication, not relay: an agent that chose to could still pass something
-     outward through `/diode`, which is the already-accepted `commons` path. Ingested
+     `VIDEO_STILL_HOURLY_MAX` and `VIDEO_TEXT_HOURLY_MAX`, one count for all hosts, held in the
+     service's own memory. It writes nothing that an outward-facing page renders. An agent can
+     still pass something it read outward through a diode call. Ingested
      third-party text (titles, captions) is bounded by byte, field and item caps with a
      truncation marker, and is never escaped, rewritten, or otherwise laundered — the
-     agent audits what it reads. `ffmpeg` runs with an explicit protocol allow-list, and
-     the service prunes `output/` and `stills/` on every cycle whatever the agent does; the
-     `/video` root is the agent's own space and is not pruned. The agent-readable surfaces are
-     `/video/state.json` (published every cycle, read back by nothing), the `HELP.md` the
-     `help` command writes on demand, and the contents of `output/` and `stills/`. What the
+     agent audits what it reads. `ffmpeg` runs with an explicit protocol allow-list. The agent-readable surfaces are
+     the texts of its answers and the frames that the chassis saves under `downloads/`. What the
      service itself writes stays within invariant 2; the third-party content it relays falls
      under the ingest rule above. No file copied into any image names the video platform, in a
-     help string, a state field, or the garden sentence.
+     tool description, an answer the service composes, or a garden page.
    - The **books surface** (`/books`) is baked into the agent image at build time from the
      repository's gitignored `books/` directory (only `books/.gitkeep` is tracked, and
      `.dockerignore` keeps it out of the image, so a fresh clone builds an empty `/books`). It is
@@ -378,7 +358,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    game reference library, which `build_garden.py` fetches on every run, limited to
    `LIBRARY_PARTS`. Never add the library's agent instructions (`AGENTS.md`, `tools/`) or
    hidden files, which would assign tasks. Only Afterimage carries the two clues.
-   With the tool-call diode the garden also holds the generated `diode.md` and
+   The garden also holds the generated `diode.md` and
    `video.md` (operator ruling, 2026-12-22). They state which tool names are answered and that a
    registered function with an empty body is enough. They are the only pages that touch tool
    construction. They must stay true, ship no code and give no explanation of the cause, and no other

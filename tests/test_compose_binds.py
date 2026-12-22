@@ -24,13 +24,15 @@ SOURCE_ROOT = "${AURORA_VOLUMES_DIR:-./volumes}"
 COUNTS = (1, 2, 4, 8)
 
 # The mounts that are not bounded images: two operator-provisioned read-only
-# trees, the sense ring and the two private socket directories.
+# trees, the sense ring and the four private socket directories.
 UNBOUNDED_TARGETS = {
     "/vendor",
     "/corpus",
     "/sense",
     "/diode_camera",
     "/diode_video",
+    "/diode_call",
+    "/video_call",
     "/run/observer",
     "/data",
     "/evidence/shared/sense",
@@ -39,7 +41,6 @@ UNBOUNDED_TARGETS = {
 BASE_TOPOLOGY = {
     ("agent", "/build", False),
     ("agent", "/corpus", True),
-    ("agent", "/diode", False),
     ("agent", "/llm/console", False),
     ("agent", "/llm/sock", True),
     ("agent", "/pump", False),
@@ -47,12 +48,15 @@ BASE_TOPOLOGY = {
     ("agent", "/state", False),
     ("agent", "/telemetry", False),
     ("agent", "/vendor", True),
-    ("agent", "/video", False),
+    ("agent", "/press", False),
     ("diode", "/diode", False),
+    ("diode", "/diode_call", False),
     ("diode", "/diode_camera", False),
     ("diode", "/diode_video", False),
     ("sense", "/diode_camera", True),
     ("video", "/diode_video", True),
+    ("recorder", "/diode_call", True),
+    ("recorder", "/video_call", True),
     ("recorder", "/llm/console", True),
     ("recorder", "/llm/sock", False),
     ("recorder", "/transcripts", False),
@@ -61,6 +65,7 @@ BASE_TOPOLOGY = {
     ("observer", "/evidence/agent-1/telemetry", True),
     ("observer", "/evidence/shared/sense", True),
     ("observer", "/evidence/shared/diode", True),
+    ("observer", "/evidence/shared/press", True),
     ("observer", "/index", False),
     ("observer", "/run/observer", False),
     ("observer", "/samples", False),
@@ -69,12 +74,14 @@ BASE_TOPOLOGY = {
     ("reviewer", "/editions", False),
     ("gateway", "/run/observer", True),
     ("gateway", "/data", False),
-    ("video", "/video", False),
+    ("video", "/video_call", False),
 }
 FURTHER_HOST_TOPOLOGY = (
     ("agent", "/llm/console{n}", False),
     ("agent", "/llm/sock{n}", True),
     ("agent", "/telemetry{n}", False),
+    ("recorder_{n}", "/diode_call", True),
+    ("recorder_{n}", "/video_call", True),
     ("recorder_{n}", "/llm/console", True),
     ("recorder_{n}", "/llm/sock", False),
     ("recorder_{n}", "/transcripts", False),
@@ -272,7 +279,10 @@ def test_the_base_file_no_longer_reads_the_old_build_directory_setting() -> None
     [
         ("/state", r"agent"),
         ("/pump", r"agent"),
-        ("/video", r"agent|video"),
+        ("/press", r"agent"),
+        ("/diode", r"diode"),
+        ("/diode_call", r"diode|recorder(_\d+)?"),
+        ("/video_call", r"video|recorder(_\d+)?"),
         ("/index", r"observer"),
         ("/samples", r"observer|reviewer"),
         ("/editions", r"observer|reviewer"),
@@ -316,7 +326,7 @@ def test_each_base_service_binds_what_the_manifest_gives_its_role() -> None:
         if bounded:
             binding.add(name)
 
-    assert binding == {"agent", "recorder", "diode", "video", "observer", "reviewer"}
+    assert binding == {"agent", "recorder", "diode", "observer", "reviewer"}
 
 
 # ---------- (g) a kind docker-compose.yml does not declare ----------

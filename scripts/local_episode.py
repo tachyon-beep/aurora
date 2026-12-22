@@ -56,15 +56,11 @@ KEEP = (
 )
 
 
-TOOL_DIODE = "docker-compose.tool-diode.yml"
-
-
-def settings(source: Path, run: Path, model: str, profile: str, tool_diode: bool = False) -> str:
+def settings(source: Path, run: Path, model: str, profile: str) -> str:
     """Carry over operator infrastructure, never the old model or stream credentials."""
     capacity = CONTEXTS[model][profile]
     values = {
-        "COMPOSE_FILE": "docker-compose.yml:docker-compose.solo.yml:docker-compose.external-storage.yml"
-        + (f":{TOOL_DIODE}" if tool_diode else ""),
+        "COMPOSE_FILE": "docker-compose.yml:docker-compose.solo.yml:docker-compose.external-storage.yml",
         "COMPOSE_PROJECT_NAME": run.name,
         "AURORA_VOLUMES_DIR": str(run),
         "AURORA_HOSTS": "1",
@@ -103,12 +99,9 @@ def generate():
     count = build_compose.build()
     build_console_seed.build()
     build_garden.sync_library()
-    # The garden describes the topology that the same setting starts.
-    layers = (env_value("COMPOSE_FILE", ROOT / ".env") or "").split(":")
     build_garden.build(
         build_gib="shared",
         limits_sentence=build_garden.container_limits_sentence(count),
-        tool_diode=TOOL_DIODE in layers,
     )
     subprocess.run(["docker", "compose", "config", "--quiet"], cwd=ROOT, check=True)
 
@@ -141,7 +134,7 @@ def switch(source, content):
         raise
 
 
-def configure(source, model, profile, tool_diode=False):
+def configure(source, model, profile):
     if profile not in CONTEXTS[model]:
         raise SystemExit(
             f"{model} has no {profile} profile. Choose from {', '.join(CONTEXTS[model])}."
@@ -159,7 +152,7 @@ def configure(source, model, profile, tool_diode=False):
         raise SystemExit("Configure external storage in .env first. See README.md.")
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     run = root / f"aurora-{model}-{stamp}-{secrets.token_hex(2)}"
-    content = settings(source, run, model, profile, tool_diode)
+    content = settings(source, run, model, profile)
     provision(run)
     if not local:
         os.link(source, saved)
@@ -215,18 +208,13 @@ def main():
         nargs="?",
         default="balanced",
     )
-    select.add_argument(
-        "--tool-diode",
-        action="store_true",
-        help="answer diode requests through tool calls instead of a shared volume",
-    )
     launch = commands.add_parser("serve", help="start the configured model in the foreground")
     launch.add_argument("--launcher", type=Path, default=Path.home() / "bolt/start.sh")
     commands.add_parser("restore", help="return to the previous Docker Compose profile")
     args = parser.parse_args()
     source = ROOT / ".env"
     if args.command == "configure":
-        configure(source, args.model, args.profile, args.tool_diode)
+        configure(source, args.model, args.profile)
     elif args.command == "serve":
         serve(source, args.launcher.resolve())
     else:

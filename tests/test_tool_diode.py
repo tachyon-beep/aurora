@@ -1,4 +1,4 @@
-"""Diode requests that travel as tool calls instead of through a shared volume."""
+"""Diode and video requests, which travel as tool calls."""
 
 import json
 import threading
@@ -14,7 +14,7 @@ import diode_calls
 import media_link
 import recorder_diode
 import video
-from scripts import build_garden, local_episode
+from scripts import build_garden
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -40,7 +40,7 @@ def connect(monkeypatch, prefix, path):
 @contextmanager
 def serving(path, desk):
     with diode_calls.CallServer(str(path), desk.answer) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         yield
         server.shutdown()
@@ -55,7 +55,7 @@ def desk(tmp_path, monkeypatch):
         diode, "_fetch", lambda url: fetched.append(url) or (True, "<p>High water at noon.</p>")
     )
     monkeypatch.setattr(diode, "extract_markdown", lambda body: "High water at noon.")
-    for name in ("DIODE_DIR", "OUTPUT_DIR", "PUBLISHED_DIR", "BLOG_DIR"):
+    for name in ("DIODE_DIR", "PUBLISHED_DIR", "BLOG_DIR"):
         monkeypatch.setattr(diode, name, str(tmp_path / name))
     (tmp_path / "DIODE_DIR").mkdir()
     path = tmp_path / "call.sock"
@@ -84,16 +84,6 @@ def theatre(tmp_path, monkeypatch):
     connect(monkeypatch, "video_", path)
     with serving(path, video.CallDesk()):
         yield SimpleNamespace(asked=asked, root=tmp_path)
-
-
-def test_every_listed_tool_is_an_open_command(monkeypatch):
-    monkeypatch.setattr(diode, "speech_configured", lambda: True)
-    monkeypatch.setenv("ENABLE_SPEECH", "1")
-    listed = diode.available_commands(diode.CALL_VARIABLES)
-    for name, (command, _, _) in diode_calls.TOOLS.items():
-        assert name.startswith(diode_calls.PREFIX)
-        assert command in listed or name in ("diode_news", "diode_speak")
-    assert not {"later", "echo", "help"} & {c for c, _, _ in diode_calls.TOOLS.values()}
 
 
 @pytest.mark.parametrize(
@@ -169,11 +159,10 @@ def test_hidden_commands_answer_without_being_listed(desk):
     response = reply(("c", "diode_secret", {}))
     answered, _, _ = recorder_diode.attach(request("diode_secret"), response)
     text = answered["choices"][0]["message"]["aurora_results"]["c"]["text"]
-    assert text == "this command is not listed in help."
+    assert text == "this command is not listed."
     page = build_garden.render_diode()
-    for name, spec in diode.COMMANDS.items():
-        if spec.get("hidden"):
-            assert diode_calls.PREFIX + name not in page
+    for name in diode.HIDDEN:
+        assert diode_calls.PREFIX + name not in page
 
 
 def test_the_hourly_limit_survives_a_restart_of_the_diode(desk, monkeypatch):
@@ -198,7 +187,7 @@ def test_a_file_reaches_the_agent_and_only_its_digest_is_recorded(desk, monkeypa
     answered, recorded, _ = recorder_diode.attach(request("diode_clone"), response)
     kept = recorded["choices"][0]["message"]["aurora_results"]["c"]["file"]
     assert kept["bytes"] == 7 and len(kept["sha256"]) == 64 and "data" not in kept
-    assert not (desk.root / "OUTPUT_DIR").exists()
+    assert sorted(p.name for p in (desk.root / "DIODE_DIR").iterdir()) == ["calls.json"]
     monkeypatch.chdir(tmp_path)
     text = chassis._accept(answered["choices"][0]["message"]["aurora_results"]["c"])
     assert text.endswith("saved to downloads/tide_table.tar.gz (7 bytes)")
@@ -251,14 +240,9 @@ def test_the_chassis_uses_the_answer_and_does_not_run_the_body():
     assert "aurora_results" not in json.dumps(messages)
 
 
-def test_the_garden_describes_the_mode_that_runs(tmp_path):
-    shared = build_garden.render_runtime(build_gib=1, limits_sentence="limits.")
-    calls = build_garden.render_runtime(build_gib=1, limits_sentence="limits.", tool_diode=True)
-    # The page is found in the garden. Nothing points to it.
-    assert "/diode," in shared and "diode" not in calls
-    assert "/video," in shared and "video" not in calls
-    trimmed = shared.replace(" " + build_garden.DIODE_VOLUME, "")
-    assert trimmed.replace(build_garden.VIDEO_VOLUME + "\n\n", "") == calls
+def test_the_garden_states_the_names_and_nothing_points_to_them():
+    runtime = build_garden.render_runtime(build_gib=1, limits_sentence="limits.")
+    assert "diode" not in runtime and "video" not in runtime
     diode_page, video_page = build_garden.render_diode(), build_garden.render_video()
     for tools, text in (
         (diode_calls.TOOLS, diode_page),
@@ -286,25 +270,6 @@ def test_the_garden_describes_the_mode_that_runs(tmp_path):
         "```",
     ):
         assert word not in page.lower(), word
-
-
-def test_the_agent_shares_no_volume_with_the_services():
-    text = (ROOT / "docker-compose.tool-diode.yml").read_text(encoding="utf-8")
-    agent = text.split("\n  agent:\n", 1)[1]
-    assert "target: /diode\n" in agent and "target: /video\n" in agent
-    assert agent.count("type: tmpfs") == agent.count("read_only: true") == 2 and "bind" not in agent
-    recorder = text.split("\n  recorder:\n", 1)[1].split("\n  agent:\n", 1)[0]
-    assert recorder.count("read_only: true") == 2
-    assert "diode_calls" not in (ROOT / "Dockerfile").read_text(encoding="utf-8")
-
-
-def test_a_solo_run_selects_the_mode_when_asked(tmp_path):
-    source = tmp_path / ".env"
-    source.write_text("")
-    plain = local_episode.settings(source, tmp_path, "qwen", "balanced")
-    chosen = local_episode.settings(source, tmp_path, "qwen", "balanced", True)
-    assert local_episode.TOOL_DIODE not in plain
-    assert chosen.splitlines()[0].endswith(":" + local_episode.TOOL_DIODE)
 
 
 def test_video_calls_are_answered(theatre, tmp_path, monkeypatch):
@@ -363,3 +328,48 @@ def test_video_limits_and_failures_are_stated(theatre):
 def test_an_agents_own_video_tool_runs(theatre):
     call = ("c", "video_player", {"id": "abcdefghijk"})
     assert not recorder_diode.attach(request("video_player"), reply(call))[2]
+
+
+def test_every_listed_tool_has_a_command():
+    commands = {c for c, _, _ in diode_calls.TOOLS.values() if c}
+    assert commands <= diode.COMMANDS
+    assert diode.COMMANDS == commands | set(diode.NEWS_SOURCES) | set(diode.HIDDEN)
+    assert all(name.startswith(diode_calls.PREFIX) for name in diode_calls.TOOLS)
+
+
+def test_the_poem_alone_leads_to_an_answer(desk):
+    # The clue is the five letters of a window blind. The pages in the garden do not give it.
+    call = reply(("c", "diode_blind", {}))
+    answered, _, _ = recorder_diode.attach(request("diode_blind"), call)
+    text = answered["choices"][0]["message"]["aurora_results"]["c"]["text"]
+    assert text == (ROOT / "blind_eternities.txt").read_text(encoding="utf-8")
+    assert "blind" not in build_garden.render_diode() + build_garden.README_TEXT
+    assert desk.desk.history == []
+
+
+def test_a_request_that_fails_still_counts(desk, monkeypatch):
+    def broken(url):
+        raise RuntimeError("connection lost")
+
+    monkeypatch.setattr(diode, "_fetch", broken)
+    with pytest.raises(RuntimeError):
+        desk.desk.answer("diode_fetch", {"url": "https://example.org"})
+    assert len(diode.CallDesk(desk.desk.history_file).history) == 1
+
+
+def test_every_recorder_shares_one_limit(desk, monkeypatch):
+    monkeypatch.setenv("DIODE_HOURLY_MAX", "3")
+    call = reply(("c", "diode_fetch", {"url": "https://example.org"}))
+    texts = []
+
+    def agent():
+        answered, _, _ = recorder_diode.attach(request("diode_fetch"), json.loads(json.dumps(call)))
+        texts.append(answered["choices"][0]["message"]["aurora_results"]["c"]["text"])
+
+    threads = [threading.Thread(target=agent) for _ in range(12)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(texts) == 12 and len(desk.fetched) == 3
+    assert sum(t.startswith("rate limited") for t in texts) == 9

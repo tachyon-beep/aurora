@@ -23,15 +23,15 @@ def mounts(count):
     services = {c["Config"]["Labels"]["com.docker.compose.service"]: c for c in containers}
     expected = {"agent", "observer", "reviewer", "gateway", "sense", "diode", "video", "recorder"}
     assert set(services) == expected | {f"recorder_{n}" for n in range(2, count + 1)}
-    video_source = next(
-        m["Source"] for m in services["video"]["Mounts"] if m["Destination"] == "/video"
-    )
-    video_holders = {
-        name
-        for name, c in services.items()
-        if any(m["Source"] == video_source for m in c["Mounts"])
-    }
-    assert video_holders == {"agent", "video"}
+    for folder, owner in (("diode_call", "diode"), ("video_call", "video")):
+        holders = {
+            name: mount["RW"]
+            for name, container in services.items()
+            for mount in container["Mounts"]
+            if Path(mount["Source"]).name == folder
+        }
+        recorders = {name: False for name in services if name.startswith("recorder")}
+        assert holders == {owner: True, **recorders}, holders
     for name, container in services.items():
         host = container["HostConfig"]
         assert host["ReadonlyRootfs"] and host["CapDrop"] == ["ALL"], name
@@ -54,6 +54,7 @@ def mounts(count):
                 "/run/observer": True,
                 "/run/secrets/observer_password": False,
                 "/evidence/shared/diode": False,
+                "/evidence/shared/press": False,
                 "/evidence/shared/sense": False,
                 **{
                     f"/evidence/agent-{n}/{folder}": False

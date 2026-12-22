@@ -930,7 +930,8 @@ def test_lineage_transcript_fallback_ignores_subcalls(tmp_path):
 
 
 def _listed_diode_commands():
-    return {name for name, spec in diode.COMMANDS.items() if not spec.get("hidden")}
+    # The two older names appear in the files of runs from before 2026-12-22.
+    return set(diode.COMMANDS) - set(diode.HIDDEN) | {"help", "later"}
 
 
 def test_the_verb_map_is_exactly_the_diode_command_vocabulary():
@@ -962,7 +963,7 @@ def test_every_news_source_counts_as_reaching_outside():
 def test_a_hidden_command_is_neither_named_nor_counted():
     """Hidden commands emit text only and appear on no surface, so the stage must
     not count them as reach and must not carry their names at all."""
-    hidden = {name for name, spec in diode.COMMANDS.items() if spec.get("hidden")}
+    hidden = set(diode.HIDDEN)
     source = (data.__file__ and open(data.__file__, encoding="utf-8").read()) or ""
 
     assert hidden

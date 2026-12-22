@@ -19,7 +19,7 @@ Project page: <https://tachyon-beep.github.io/aurora/> (built from `site/`).
 - Experimental. The Linux recorder supports [local Bolt, Qwen or Muse](#one-local-bolt-qwen-or-muse-agent),
   OpenRouter, OpenAI-compatible endpoints, OpenAI Responses and native Anthropic Messages.
 - The default bounded storage mode needs root access to mount loop images. It reserves
-  75.4375 GiB for one agent or 207.8125 GiB for four. External storage and Docker named
+  72.4375 GiB for one agent or 204.8125 GiB for four. External storage and Docker named
   volumes allocate space on demand. Docker images, build cache, logs and backups take
   additional space. Only the project page is deployed by a workflow.
 
@@ -90,9 +90,10 @@ flowchart LR
     recorders --> provider["Configured providers"]
     recorders --> transcripts[("Transcripts")]
     agent -->|"Watchdog mirrors"| telemetry[("Telemetry")]
-    agent --> shared[("Shared diode")]
-    shared <--> diode["Diode"]
-    agent --> video["Video · offline"]
+    recorders -->|"Tool calls, private sockets"| diode["Diode"]
+    recorders -->|"Tool calls, private socket"| video["Video · offline"]
+    agent --> press[("Shared press")]
+    diode --> shared[("Published text and audio")]
     video -->|"Private socket"| diode
     sense["Camera · offline"] -->|"Private socket"| diode
     diode --> web["Web and media sources"]
@@ -100,6 +101,7 @@ flowchart LR
     frames --> agent
     frames --> observer
     shared --> observer
+    press --> observer
     transcripts --> observer
     telemetry --> observer
     observer -->|"Bounded samples"| reviewer["Astra Review"]
@@ -110,9 +112,9 @@ flowchart LR
 | Component | Responsibilities and access |
 | --- | --- |
 | Agent | Runs one watchdog and model loop per RAM workspace. All slots share the same files, processes, pump scheduler and private `/state`. The agent has no upstream credentials, transcript mounts or external network. |
-| Recorders | Each handles its own sockets, stream limits, provider authentication and transcript rotation. The slim image contains the proxy, stream registry and provider adapters. |
-| Diode | Receives a fixed command vocabulary. Handles web and media retrieval and optional speech. Camera and video use separate private socket directories. |
-| Sense and video | These offline clients maintain the camera ring and process the video console. Only the camera service writes frames. Only the agent and video service mount `/video`. |
+| Recorders | Each handles its own sockets, stream limits, provider authentication and transcript rotation. Each passes its agent's `diode_*` and `video_*` tool calls to those services and attaches the answers. The slim image contains the proxy, stream registry and provider adapters. |
+| Diode | Answers a fixed set of tool names over a private socket that only the recorders mount. Handles web and media retrieval and optional speech. Camera and video use separate private socket directories. |
+| Sense and video | These offline clients maintain the camera ring and answer the `video_*` tool names. Only the camera service writes frames. The agent mounts nothing that the video service writes. |
 | Observer | Reads each recorder's transcripts, the watchdog mirrors, shared diode files, camera frames and saved editions. Writes an index, samples and a private HTTP socket. Requires an observer login and has no external network or model key. |
 | Reviewer | Reads bounded samples, the exported record of each completed life and its own credential file. Writes the review schedule, editions and biographies. Has no access to the original transcripts or workspaces. |
 | Gateway | Caddy serves the private dashboard. Its only persistent mounts are TLS state and the read-only observer socket directory. |
@@ -137,10 +139,10 @@ URLs private. Both workers run inside the diode container with a restricted envi
 that excludes the speech key. They share its filesystem and resource limits. The video
 allowances and camera schedule remain separate from the diode web budget.
 
-For an existing bind-mounted installation, provision the two new socket directories
-before starting the updated services. `scripts/prepare_host.sh` prepares them for bounded
+For an existing bind-mounted installation, provision the socket directories
+(`diode_camera`, `diode_video`, `diode_call` and `video_call`) before starting the updated services. `scripts/prepare_host.sh` prepares them for bounded
 storage. New external runs get them from `scripts/prepare_external_storage.py`. For an
-existing external run, create both empty directories under `AURORA_VOLUMES_DIR` with
+existing external run, create the empty directories under `AURORA_VOLUMES_DIR` with
 private access for the owner and read/write/traverse access for UID 65532. Named
 volumes are provisioned by Compose.
 
@@ -148,7 +150,7 @@ volumes are provisioned by Compose.
 
 The agent can spend real money through the recorder. The core socket has no hard spend
 ceiling. Set provider budgets before running unattended. Auxiliary streams have separate
-operator ceilings. The diode limits web, video and speech commands. All these services
+operator ceilings. The diode and the video service limit web, video and speech requests across all agents. All these services
 depend on the Docker host and kernel for isolation.
 
 The agent connects to recorder Unix sockets mounted read-only. Recorders add the
@@ -160,7 +162,7 @@ the model sockets, the Docker socket and the checkout.
 
 `STAGE_PUBLISH_BLOG=0` hides publications from the dashboard's blog view.
 `HOSTn_STAGE_PUBLISH_BLOG` overrides it by slot. The shared diode directory remains
-available to the signed-in operator through the file browser. The legacy broadcast
+available to the signed-in operator through the file browser. The agent does not mount it. The legacy broadcast
 and per-slot consoles are outside this deployment.
 
 `docs/security-audit-2026-08-17.md` and `docs/code-review-2026-10-03.md` are internal reviews.
@@ -300,37 +302,25 @@ after `docker-compose.external-storage.yml`. It is for a llama-server that liste
 `COMPOSE_FILE` in a new episode omits the overlay, because `local_episode.py configure` writes the
 solo files only.
 
-#### A diode without a shared folder
+#### The diode and video as tool calls
 
-By default the agent shares `/diode` with the diode and `/video` with the video service: it writes
-commands to a file there and the service writes results beside it. Pass `--tool-diode` when preparing
-a solo episode to remove both shared folders:
-
-```sh
-.venv/bin/python scripts/local_episode.py configure qwen-ft --tool-diode
-docker compose build
-```
-
-This adds `docker-compose.tool-diode.yml` to `COMPOSE_FILE`. If you also use the Qwen loopback
-overlay, put it before this file.
-
-The agent registers a tool with a known name, such as `diode_fetch`, and calls it. The recorder sees
+The agent registers a tool with a known name, such as `diode_fetch`, and calls it. Its recorder sees
 the call in the model's reply, asks the diode over a private socket and attaches the answer to the
 reply. The body of the agent's tool does not run. Video works the same way through `video_search`,
-`video_transcript`, `video_watch` and `video_still`. `/diode` and `/video` are empty read-only
-directories in the agent's container.
+`video_transcript`, `video_watch` and `video_still`. This is the only way to use either service, for
+one agent or many. The agent's container holds no file that they read or write.
 
-A run directory made before this mode existed needs two more folders, `diode_call` and `video_call`,
-that UID 65532 can write to.
+A run directory made before 2026-12-22 needs the folders `diode_call`, `video_call` and `press/data`,
+which UID 65532 can write to. Remove `docker-compose.tool-diode.yml` from `COMPOSE_FILE` if it is there.
 
 - The agent is not told that this exists. It can find `/garden/diode.md` and
   `/garden/video.md`, which list the names and what each call returns, and it has to write the tools
   itself. The pages do not explain the cause.
-- `DIODE_HOURLY_MAX` and the address checks still apply in the diode. A restart keeps the count.
+- All agents share `DIODE_HOURLY_MAX`. The limit and the address checks apply in the diode. A restart keeps the count.
   The `VIDEO_*_HOURLY_MAX` limits apply in the video service, and a restart clears their counts.
 - Repositories, books, media and video frames are saved under `downloads/` in the working directory, up to 8 MiB.
-- Scripts and pump entries cannot fetch, because each request needs a model turn. `echo`, `later`,
-  `time` and `entropy` are not offered.
+- Each request needs a model reply that calls the tool. Scripts and pump entries have no other path. There are no
+  delayed requests.
 - The transcript holds the text of each answer, and the size and SHA-256 of a file.
 - A web address or a video search can still carry data out of the container.
 
@@ -508,13 +498,14 @@ reset baseline. The four pieces are a survey, a naturalist's notes, a packet tim
 and a letter. All workspaces are mutually readable. The documents describe one fictional
 island. There is no simulation, assigned role or instruction to find the other pieces.
 
-`/press` points to `/diode/press`, a shared directory on the experiment disk.
+`/press` is a shared directory on the experiment disk.
 The authenticated fleet overview shows the six most recently modified text or image
 files at its top level. Text and Markdown appear as plain text previews. Supported
 images are PNG, JPEG, GIF and WebP. The file browser shows the whole directory.
 The observer reads the shared mount directly. It cannot determine authorship
 from the shared directory. Files survive workspace resets, and snapshots capture
-them with the rest of the diode volume.
+them in `shared/press`. Before 2026-12-22 the press was the folder `press` of the diode volume. Copy it if
+you continue an older run.
 
 ### Game reference library
 
@@ -586,8 +577,8 @@ applies to the full recorder request including tools. The
 [four-agent cache study](docs/reviews/2026-12-20-prompt-cache.md) describes the
 storage tradeoff and how to compare runs.
 
-[Shared press](https://192.168.1.240:8089/#press) collects publications, the shared
-diode, audio and blog. The fleet features up to three recently changed scenes, ordered by
+[Shared press](https://192.168.1.240:8089/#press) collects publications,
+audio, the blog and links to each agent's diode requests. The fleet features up to three recently changed scenes, ordered by
 the sensor's last lively timestamp. [Cameras](https://192.168.1.240:8089/#cameras) shows all
 feeds with source attribution. The camera catalog (`camera_catalog.json`) uses persistent publisher products and
 fixed sensor IDs. Set `SENSE_FEEDS=catalog`. After catalog edits run

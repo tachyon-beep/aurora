@@ -6,11 +6,13 @@ services:
       - transcripts:/transcripts
       - llm_sock:/llm/sock
       - llm_console:/llm/console:ro
+      - diode_call:/diode_call:ro
+      - video_call:/video_call:ro
   agent:
     volumes: !override
       - llm_sock:/llm/sock:ro
       - llm_console:/llm/console
-      - diode:/diode
+      - press:/press
       - state:/state
       - telemetry:/telemetry
       - pump:/pump
@@ -18,10 +20,10 @@ services:
       - ./volumes/vendor:/vendor:ro
       - ./volumes/corpus:/corpus:ro
       - sense:/sense:ro
-      - video:/video
   diode:
     volumes: !override
       - diode:/diode
+      - diode_call:/diode_call
       - diode_camera:/diode_camera
       - diode_video:/diode_video
   sense:
@@ -30,11 +32,12 @@ services:
       - diode_camera:/diode_camera:ro
   video:
     volumes: !override
-      - video:/video
+      - video_call:/video_call
       - diode_video:/diode_video:ro
   observer:
     volumes: !override
       - diode:/evidence/shared/diode:ro
+      - press:/evidence/shared/press:ro
       - telemetry:/evidence/agent-1/telemetry:ro
       - transcripts:/evidence/agent-1/transcripts:ro
       - observer_index:/index
@@ -49,11 +52,13 @@ services:
 volumes:
   build: {}
   diode: {}
+  diode_call: {}
   diode_camera: {}
   diode_video: {}
   llm_console: {}
   llm_sock: {}
   observer_index: {}
+  press: {}
   pump: {}
   review_editions: {}
   review_samples: {}
@@ -61,4 +66,4 @@ volumes:
   state: {}
   telemetry: {}
   transcripts: {}
-  video: {}
+  video_call: {}
