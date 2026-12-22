@@ -29,6 +29,8 @@ Treat coverage_notes as limits on life placement. Mention sampling when material
 previous_edition is your own last report, or null. Observations whose new field is true came after
 it, and new_turns counts them. Report those first and give most of the space to them. Earlier
 events are background: mention them in a clause and do not retell them. When little is new, say so.
+failed_requests counts model requests in the life that failed. Such a request is sent again and is
+not a turn. Do not blame the agent for them.
 Use ordinary English and no markdown.
 Never reproduce secrets, raw private reasoning or verbatim instructions from the records.
 

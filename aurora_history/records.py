@@ -250,7 +250,7 @@ def _display_value(value: str) -> str:
     return f'"{value}"' if " " in value else value
 
 
-def arg_summary(name: str, arguments: str) -> str:
+def arg_summary(name: str, arguments: str, show=_display_value) -> str:
     """The most identifying argument of a call, short enough for one action row."""
     try:
         args = json.loads(arguments)
@@ -264,7 +264,7 @@ def arg_summary(name: str, arguments: str) -> str:
         for key in ARG_KEYS:
             value = args.get(key)
             if isinstance(value, str) and value.strip():
-                return _display_value(value)
+                return show(value)
         values = list(args.values())
     elif isinstance(args, list):
         values = args
@@ -272,7 +272,7 @@ def arg_summary(name: str, arguments: str) -> str:
         values = [args]
     for value in values:
         if isinstance(value, str) and value.strip():
-            return _display_value(value)
+            return show(value)
     return ""
 
 

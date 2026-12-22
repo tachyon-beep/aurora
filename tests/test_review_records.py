@@ -1,9 +1,13 @@
 import json
 import os
 
+import pytest
+
 from aurora_history.fixtures import build_fixture
-from aurora_history.sources import LIVE_NAME
+from aurora_history.sources import LIVE_NAME, DirectorySource
+from review import evidence, samples
 from review.records import Records
+from stage import data
 
 
 def read(result):
@@ -369,3 +373,115 @@ def test_the_press_falls_back_to_its_older_place(tmp_path):
     new = rec.snapshot / "shared/press"
     new.mkdir()
     assert rec.roots(1)["press"] == new
+
+
+def turn_line(minute, *, text="", reasoning="", call=None, reply=True, stream="core", results=()):
+    message = {"role": "assistant", "content": text, "reasoning_content": reasoning}
+    if call:
+        name, arguments = call
+        function = {"name": name, "arguments": json.dumps(arguments)}
+        message["tool_calls"] = [{"id": f"c{minute}", "type": "function", "function": function}]
+    messages = [{"role": "user", "content": "Begin."}]
+    messages += [{"role": "tool", "tool_call_id": "c", "content": r} for r in results]
+    answer = {"choices": [{"message": message}]} if reply else {"error": {"message": "offline"}}
+    entry = {
+        "timestamp": f"2026-12-20T10:{minute:02d}:00+00:00",
+        "stream": stream,
+        "request": {"messages": messages, "model": "m", "tools": [{"name": "run_command"}]},
+        "response": answer,
+    }
+    return json.dumps(entry) + "\n"
+
+
+@pytest.fixture
+def two_lives(tmp_path):
+    snapshot = tmp_path / "evidence"
+    root = snapshot / "agent-1/transcripts"
+    root.mkdir(parents=True)
+    notes = snapshot / "agent-1/telemetry/work/tombstones"
+    notes.mkdir(parents=True)
+    ending = notes / "incarnation-20261220_100230.txt"
+    ending.write_text("A first ending.")
+    at = data.parse_epoch("2026-12-20T10:02:30+00:00")
+    os.utime(ending, (at, at))
+    own = ("edit_file", {"path": "agent.py", "old": "a", "new": "b"})
+    other = ("write_file", {"path": "notes/day.md", "content": "The harbour was quiet today."})
+    (root / LIVE_NAME).write_text(
+        turn_line(1, text="Good morning.")
+        + turn_line(2, call=own)
+        + turn_line(3, reply=False)
+        + turn_line(4, reply=False)
+        + turn_line(5, call=other, reasoning="I will keep a diary.")
+        + turn_line(6, text="A picture.", stream="vision")
+        + turn_line(
+            7, call=("run_command", {"command": "ls  -l\n/state"}), results=["A <b>gull</b>"]
+        )
+    )
+    records = Records(snapshot, tmp_path / "indexes", 1)
+    records.prepare()
+    return records
+
+
+def test_the_transcript_names_entries_by_life_and_turn_and_says_what_was_done(two_lives):
+    rows = read(two_lives.get(1, "activity", {}))["entries"][::-1]
+    assert [(r["life"], r["kind"], r["turn"]) for r in rows] == [
+        (1, "turn", 1),
+        (1, "turn", 2),
+        (2, "attempt", 1),
+        (2, "attempt", 1),
+        (2, "turn", 1),
+        (2, "stream", None),
+        (2, "turn", 2),
+    ]
+    assert [a["arg"] for r in rows for a in r["actions"]] == [
+        "agent.py",
+        "notes/day.md",
+        "ls -l /state",
+    ]
+    assert [a["self_edit"] for r in rows for a in r["actions"]] == [1, 0, 0]
+    assert rows[4]["reasoning"] == "I will keep a diary."
+    recent = read(two_lives.get(1, "recent", {}))["entries"][0]
+    assert recent["actions"][0]["arg"] == "ls -l /state"
+
+
+@pytest.mark.parametrize(
+    "term,found",
+    [
+        ("diary", ("reasoning", "I will keep a ", "diary", ".")),
+        ("HARBOUR", ("call", None, "harbour", None)),
+        ("gull", ("input", "A <b>", "gull", "</b>")),
+        ("morning", ("output", "Good ", "morning", ".")),
+    ],
+)
+def test_a_search_shows_the_text_around_the_match(two_lives, term, found):
+    (row,) = read(two_lives.get(1, "activity", {"q": term}))["entries"]
+    field, before, match, after = found
+    assert row["match"]["field"] == field and row["match"]["text"][1] == match
+    if before is not None:
+        assert row["match"]["text"] == [before, match, after]
+    assert read(two_lives.get(1, "activity", {}))["entries"][0]["match"] is None
+
+
+def test_a_link_to_a_turn_of_an_older_life_opens_that_life(two_lives):
+    rows = read(two_lives.get(1, "activity", {}))["entries"]
+    page = read(two_lives.get(1, "reading", {"around": rows[-1]["key"]}))
+    assert page["ordinal"] == 1 and [t["turn"] for t in page["turns"]] == [1, 2]
+    assert two_lives.get(1, "reading", {"around": "0" * 64 + ".1"}).status in (400, 404)
+
+
+def test_every_page_counts_turns_self_edits_and_failed_requests_alike(two_lives, tmp_path):
+    (_, life) = read(two_lives.get(1, "lives", {}))["lives"]
+    assert (life["turns"], life["self_edits"], life["errors"]) == (2, 0, 2)
+    cutoff = data.parse_epoch("2026-12-20T10:30:00+00:00")
+    window, _ = samples._window(two_lives.runtimes[1], cutoff)
+    first, second = window["lives"]
+    assert (first["turns"], first["failed_requests"]) == (2, 0)
+    assert (second["turns"], second["failed_requests"], len(second["sample"])) == (2, 2, 2)
+    source = DirectorySource(
+        tmp_path / "evidence/agent-1/transcripts", tmp_path / "evidence/agent-1/telemetry"
+    )
+    saved = evidence.host_window(source, 1, cutoff)["lives"]
+    assert [(x["turns"], x["failed_requests"]) for x in saved] == [(2, 0), (2, 2)]
+    assert [x["at"] for x in saved[1]["sample"]] == [x["at"] for x in second["sample"]]
+    counted = read(two_lives.get(1, "diag/incarnations", {}))["incarnations"]
+    assert [row["edits"] for row in counted] == [0, 1]

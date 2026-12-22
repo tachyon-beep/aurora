@@ -365,6 +365,7 @@ def _overlay_census(stats, row):
     page reads as "count the events".
     """
     stats["self_edits_this_life"] = None
+    stats["errors_this_life"] = None
     if not isinstance(row, dict) or not row.get("exact"):
         return stats
     turns = row.get("turns")
@@ -374,6 +375,9 @@ def _overlay_census(stats, row):
     edits = row.get("edits")
     if isinstance(edits, int) and not isinstance(edits, bool):
         stats["self_edits_this_life"] = edits
+    errors = row.get("errors")
+    if isinstance(errors, int) and not isinstance(errors, bool):
+        stats["errors_this_life"] = errors
     return stats
 
 

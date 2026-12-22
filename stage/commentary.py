@@ -69,6 +69,9 @@ TOOL_PHRASES = {
     "reset": "resetting its workspace",
     "reset_workspace": "resetting its workspace",
     "list_dir": "looking around",
+    "run_command": "running a command",
+    "context": "checking how full its context is",
+    "compact": "shortening its conversation",
 }
 
 
@@ -351,7 +354,7 @@ def _tool_phrase(name):
         return TOOL_PHRASES[name]
     if name in data.DIODE_VERBS:
         return data.DIODE_VERBS[name]
-    return f"running {name}"
+    return f"using {name}"
 
 
 def play_by_play(turns, diode, stats):

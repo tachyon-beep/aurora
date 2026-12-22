@@ -80,6 +80,7 @@ def test_stream_snapshot_carries_the_full_key_set(tmp_path, monkeypatch):
         "error_count",
         "self_calls",
         "self_edits_this_life",
+        "errors_this_life",
     }
     assert set(snap["diode"]) == {
         "outputs",

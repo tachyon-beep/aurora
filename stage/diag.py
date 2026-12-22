@@ -19,7 +19,7 @@ _index_lock = threading.Lock()
 _index_state = {}
 
 
-EDIT_TOOLS = ("write_file", "migrate")
+EDIT_TOOLS = ("write_file", "edit_file", "migrate")
 
 
 def _edit_count(response):
@@ -40,8 +40,13 @@ def _edit_count(response):
         if not isinstance(call, dict):
             continue
         fn = call.get("function")
-        if isinstance(fn, dict) and fn.get("name") in EDIT_TOOLS:
-            count += 1
+        if not isinstance(fn, dict) or fn.get("name") not in EDIT_TOOLS:
+            continue
+        try:
+            args = json.loads(fn.get("arguments") or "null")
+        except (TypeError, ValueError, RecursionError):
+            args = None
+        count += data.names_own_source(fn["name"], args)
     return count
 
 

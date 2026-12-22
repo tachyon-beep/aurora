@@ -3,7 +3,7 @@
 import json
 
 from aurora_history import views
-from aurora_history.views_common import Snapshot, call_result, limit_param
+from aurora_history.views_common import Snapshot, call_result, key_param, limit_param
 
 PAGE_TURNS = 25
 PAGE_TURNS_MAX = 50
@@ -57,6 +57,12 @@ def reading_view(ctx, conn, params):
     """A page of a life's turns. Without a life, the newest with turns; without a position, its latest page."""
     snap = Snapshot.load(ctx, conn, params)
     identity = params.get("life")
+    if not identity and params.get("around"):
+        # A link to one turn names no life, and the turn may belong to an older one.
+        place = snap.place(snap.entry(key_param(params, "around"))["seq"])
+        if place["life_ix"] is None:
+            raise views.NotFound("entry_not_found")
+        identity = snap.lives[place["life_ix"]]["identity"]
     if not identity:
         if not snap.lives:
             raise views.NotFound("life_not_found")

@@ -25,6 +25,7 @@ from aurora_history.views_common import (
     key_param,
     limit_param,
     outcome,
+    shown_kind,
     text_param,
     worker_enabled,
 )
@@ -290,13 +291,9 @@ def _nav(conn, rows) -> list[dict]:
     nav = []
     for row in rows:
         made = calls.get(row["seq"], [])
-        if row["kind"] == "loop" and row["attempts"] is not None:
-            kind = "turn" if row["final"] else "attempt"
-        else:
-            kind = row["kind"]
         nav.append(
             {
-                "kind": kind,
+                "kind": shown_kind(row),
                 "key": row["key"],
                 "seq": row["seq"],
                 "turn": row["turn"],

@@ -6,7 +6,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-VERSION = 2
+VERSION = 3
 # The schedule file outlives an upgrade, so its format has a version of its own.
 STATE_VERSION = 1
 REVIEW_INTERVAL_MINUTES = int(os.environ.get("REVIEW_INTERVAL_MINUTES", "15"))
@@ -119,7 +119,7 @@ def _excerpt(row, bound):
 def _valid_life(life, bound):
     if not isinstance(life, dict) or life.get("status") not in ("current", "completed"):
         return False
-    fields = {"number", "status", "tool_counts", "turns", "new_turns", "sample"}
+    fields = {"number", "status", "tool_counts", "turns", "new_turns", "failed_requests", "sample"}
     if life["status"] == "completed":
         fields.add("handoff")
     if set(life) != fields:
@@ -132,6 +132,8 @@ def _valid_life(life, bound):
         and 0 <= life["turns"] < 2**63
         and type(life["new_turns"]) is int
         and 0 <= life["new_turns"] <= life["turns"]
+        and type(life["failed_requests"]) is int
+        and 0 <= life["failed_requests"] < 2**63
         and _text(life.get("handoff", ""), 1500)
         and isinstance(counts, dict)
         and len(counts) <= 64

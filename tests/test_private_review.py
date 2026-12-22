@@ -39,6 +39,8 @@ def test_private_transport_enforces_authority_and_read_only_auth(tmp_path):
         try:
             assert b" 403 " in request(host="unknown")
             assert b" 401 " in request(auth="")
+            assert not server.failures
+            assert b" 401 " in request(auth="Basic wrong")
             assert "192.168.1.5" in server.failures
             assert b" 200 " in request()
             assert b" 405 " in request(method="POST")
@@ -90,6 +92,7 @@ def sampled_life():
         "status": "current",
         "turns": 1,
         "new_turns": 1,
+        "failed_requests": 0,
         "tool_counts": {},
         "sample": [row],
     }

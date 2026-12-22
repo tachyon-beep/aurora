@@ -14,10 +14,19 @@ from urllib.parse import quote, urlencode
 
 from aurora_history import views
 from aurora_history.indexer import Indexer
+from aurora_history.records import arg_summary
 from aurora_history.server import VIEWS, HostRuntime, host_status
 from aurora_history.sources import DirectorySource
 from aurora_history.store import Store
-from aurora_history.views_common import int_param, key_param, limit_param, raw_line
+from aurora_history.views_common import (
+    Snapshot,
+    clip,
+    int_param,
+    key_param,
+    limit_param,
+    raw_line,
+    shown_kind,
+)
 from review.reading import reading_view
 from stage import blog, browse, data, diag, sensecam
 
@@ -63,6 +72,66 @@ class RecordResponse:
         disp = "attachment; filename*=UTF-8''" + quote(name, safe="", errors="replace")
         length = len(body) if size is None else size
         return cls(200, "application/octet-stream", body, length, {"Content-Disposition": disp})
+
+
+ACTION_CHARS = 140
+MATCH_CHARS = 110
+
+
+def _one_line(value):
+    return clip(" ".join(value.split()), ACTION_CHARS)
+
+
+def _actions(conn, seq):
+    """What an entry did: each tool it called, with the argument that says most about the call."""
+    rows = conn.execute(
+        """SELECT substr(name,1,80) AS name, arguments, result_state, self_edit
+           FROM calls WHERE seq=? ORDER BY pos LIMIT 6""",
+        (seq,),
+    )
+    return [
+        {
+            "name": row["name"],
+            "arg": arg_summary(row["name"], row["arguments"], _one_line),
+            "result_state": row["result_state"],
+            "self_edit": row["self_edit"],
+        }
+        for row in rows
+    ]
+
+
+def _around(text, term):
+    """The text on both sides of the first place a term occurs, as (before, match, after)."""
+    at = text.lower().find(term.lower())
+    if at < 0:
+        return None
+    end = at + len(term)
+    before = ("…" if at > MATCH_CHARS else "") + text[max(0, at - MATCH_CHARS) : at]
+    after = text[end : end + MATCH_CHARS] + ("…" if len(text) > end + MATCH_CHARS else "")
+    return [before, text[at:end], after]
+
+
+def _matches(conn, seqs, phrase, term):
+    """Where a search found each listed entry: the field, and the text around the match.
+
+    The index matches words and ignores accents and punctuation, so the term itself can be
+    missing from a text it found. Such an entry is listed without an excerpt.
+    """
+    listed = f"seq IN ({','.join('?' * len(seqs))})"
+    found = {}
+    # An entry's own reply is indexed last and says most, so it is looked at first.
+    for query, args in (
+        (
+            f"SELECT seq,field,text FROM fts WHERE fts MATCH ? AND {listed} ORDER BY rowid DESC",
+            (phrase, *seqs),
+        ),
+        (f"SELECT seq,'call',arguments FROM calls WHERE {listed} ORDER BY seq,pos", seqs),
+        (f"SELECT seq,'summary',summary FROM review_summaries WHERE {listed}", seqs),
+    ):
+        for seq, name, text in conn.execute(query, args):
+            if seq not in found and text and (parts := _around(text, term)):
+                found[seq] = {"field": name, "text": parts}
+    return found
 
 
 class ReviewIndexer(Indexer):
@@ -210,7 +279,7 @@ class Records:
                         self._recent(conn) | {"cache": runtime.status.get("cache")}
                     )
                 if route == "activity":
-                    return RecordResponse.json(self._activity(conn, params))
+                    return RecordResponse.json(self._activity(runtime, conn, params))
                 if route == "reading":
                     return RecordResponse.json(reading_view(runtime, conn, params))
                 if route == "raw":
@@ -263,16 +332,12 @@ class Records:
         )
         entries = []
         for row in rows:
-            actions = conn.execute(
-                """SELECT substr(name,1,80) AS name, result_state, self_edit
-                   FROM calls WHERE seq=? ORDER BY pos LIMIT 6""",
-                (row["seq"],),
-            )
-            entries.append(dict(row) | {"actions": [dict(action) for action in actions]})
+            entries.append(dict(row) | {"actions": _actions(conn, row["seq"])})
         return {"entries": entries}
 
     @staticmethod
-    def _activity(conn, params):
+    def _activity(runtime, conn, params):
+        snap = Snapshot.load(runtime, conn, {})
         where = ["e.seq < ?"]
         args = [int_param(params, "before", default=2**63 - 1)]
         if at := params.get("at"):
@@ -313,6 +378,7 @@ class Records:
         limit = limit_param(params, 50)
         rows = conn.execute(
             """SELECT e.seq,e.key,e.stream,e.kind,e.model,e.epoch,substr(e.output,1,1200) AS output,
+               CASE WHEN s.summary IS NULL THEN substr(e.reasoning,1,400) END AS reasoning,
                substr(e.error,1,400) AS error,substr(s.summary,1,1200) AS reasoning_summary
                FROM entries e LEFT JOIN review_summaries s ON e.seq=s.seq WHERE """
             + " AND ".join(where)
@@ -320,13 +386,15 @@ class Records:
             (*args, limit + 1),
         ).fetchall()
         entries = [dict(row) for row in rows[:limit]]
+        found = _matches(conn, [e["seq"] for e in entries], phrase, term) if term else {}
         for entry in entries:
-            entry["tools"] = [
-                r[0]
-                for r in conn.execute(
-                    "SELECT name FROM calls WHERE seq=? ORDER BY pos", (entry["seq"],)
-                )
-            ]
+            place = snap.place(entry["seq"])
+            placed = place is not None and place["life_ix"] is not None
+            entry["kind"] = shown_kind(place) if placed else entry["kind"]
+            entry["turn"] = place["turn"] if placed else None
+            entry["life"] = snap.lives[place["life_ix"]]["ordinal"] if placed else None
+            entry["actions"] = _actions(conn, entry["seq"])
+            entry["match"] = found.get(entry["seq"])
         return {
             "entries": entries,
             "streams": [

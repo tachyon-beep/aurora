@@ -177,7 +177,8 @@ def host_window(source, host, cutoff, count=1):
             except (ValueError, AttributeError, KeyError, TypeError, IndexError, RecursionError):
                 warnings.add("Some unreadable or undated transcript records could not be placed.")
                 continue
-            rows.append((when, rank, index, item, counts, ids, returned))
+            replied = bool((row.get("response") or {}).get("choices"))
+            rows.append((when, rank, index, item, counts, ids, returned, replied))
         return rows
 
     # Rotation publishes the completed archive before truncating the live file. Detect the
@@ -206,8 +207,10 @@ def host_window(source, host, cutoff, count=1):
         counts = Counter()
         for row in members:
             counts.update(row[4])
+        # A request that failed and was sent again is not a turn. The newest one may still be tried.
+        turns = [n for n, row in enumerate(members) if row[7] or n == len(members) - 1]
         picked = []
-        for n in choose(len(members), None, limits["turns"]):
+        for n in (turns[i] for i in choose(len(turns), None, limits["turns"])):
             item, ids = members[n][3], members[n][5]
             # A retried request repeats the results, so look a little past the next one.
             texts = {}
@@ -218,9 +221,10 @@ def host_window(source, host, cutoff, count=1):
         life = {
             "number": ordinal,
             "status": "current" if current else "completed",
-            "turns": len(members),
+            "turns": len(turns),
             "tool_counts": dict(counts),
-            "new_turns": len(members),
+            "new_turns": len(turns),
+            "failed_requests": sum(row[3]["error"] for row in members),
             "sample": picked,
         }
         if not current:

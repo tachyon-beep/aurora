@@ -45,7 +45,10 @@ def _observed(runtime, conn, snap, life_ix, seq, new, limits):
 
 
 def _window(runtime, cutoff, since=None, count=1):
-    """Select core exchanges, retries included, mostly from after the last edition's cutoff."""
+    """Select turns, mostly from after the last edition's cutoff.
+
+    A request that failed and was sent again is not a turn. Such requests are only counted.
+    """
     limits = protocol.limits(count)
     lives = []
     warnings = set()
@@ -61,7 +64,11 @@ def _window(runtime, cutoff, since=None, count=1):
                        WHERE p.rev=? AND p.life_ix=? AND e.stream='core' AND e.epoch<=?
                        AND e.seq<=?"""
             order = " ORDER BY e.epoch,e.seq"
-            found = conn.execute("SELECT e.seq,e.epoch " + where + order, args).fetchall()
+            requests = conn.execute(
+                "SELECT e.seq,e.epoch,e.error,p.turn " + where + order, args
+            ).fetchall()
+            # The last request of a turn is the one that was answered, or the latest attempt.
+            found = list({r["turn"]: r for r in requests if r["turn"] is not None}.values())
             seqs = [r[0] for r in found]
             new = len(seqs) if since is None else sum(r[1] > since for r in found)
             cursor = max(cursor, max(seqs, default=0))
@@ -79,6 +86,7 @@ def _window(runtime, cutoff, since=None, count=1):
                 "turns": len(seqs),
                 "tool_counts": {excerpt(name, 64): total for name, total in counts},
                 "new_turns": new,
+                "failed_requests": sum(r["error"] is not None for r in requests),
                 "sample": [
                     _observed(runtime, conn, snap, row["ix"], seqs[n], n >= len(seqs) - new, limits)
                     for n in choose(len(seqs), None if since is None else new, limits["turns"])

@@ -443,6 +443,13 @@ def life_row(life, view: dict) -> dict:
 # Entries.
 
 
+def shown_kind(row) -> str:
+    """How a placed entry is named: a turn, an earlier attempt at one, or its recorded kind."""
+    if row["kind"] == "loop" and row["attempts"] is not None:
+        return "turn" if row["final"] else "attempt"
+    return row["kind"]
+
+
 def outcome(row) -> str:
     """What came back for an entry, in the page's fixed vocabulary."""
     if row["kind"] == "unreadable":
