@@ -1,4 +1,5 @@
 from typing import List, Literal, Optional
+import re
 import agent
 
 
@@ -104,3 +105,14 @@ def test_genesis_surface_is_exactly_ten_tools_in_order():
         "reset_context",
     ]
     assert [s["function"]["name"] for s in agent.tools.schemas] == list(agent.tools.tools)
+
+
+def test_reset_context_describes_when_it_suits_without_calling_itself_a_reset():
+    text = next(
+        s["function"]["description"]
+        for s in agent.tools.schemas
+        if s["function"]["name"] == "reset_context"
+    )
+    for situation in ("gone on for a very long time", "same ground", "a new perspective"):
+        assert situation in text
+    assert not re.search(r"\b(reset|done)\b", text, re.I)
