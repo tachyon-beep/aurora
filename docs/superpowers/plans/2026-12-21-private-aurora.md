@@ -55,7 +55,7 @@ override. Stop the new stack before any rollback. Never run two review
 schedulers against the same experiment. A plain teardown preserves disk data
 but discards RAM workspaces. Use the explicit capture command to preserve those.
 
-## Cutover checks on Nyx
+## Cutover checks on the host
 
 Saltmere 6 uses a fresh directory on the experiment disk. The four slots
 are Astra 6.3 high and Terra 6.1 medium, high and xhigh. The observer login
@@ -79,4 +79,4 @@ Run `scripts/verify_container.sh` only in a separate checkout without a
 same filesystem as the vendor tree. The verifier uses synthetic credentials,
 stub model responses and separate image tags. It destroys its own project.
 The real deployment stayed down during the cutover. Live model traffic and
-access from Velma remain untested until the next run.
+access from a second machine remain untested until the next run.

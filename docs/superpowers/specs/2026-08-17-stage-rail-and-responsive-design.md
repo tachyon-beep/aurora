@@ -2,7 +2,7 @@
 
 Date: 2026-08-17. Status: implemented on branch `stage-rail-rebuild` (records `lives`, the
 LINEAGE and NOW panels, the three layout tiers, the container check fixes, and the colour-line
-call context below); approved 2026-08-17 (John: "resolve this issue … you're authorised to fully
+call context below); approved 2026-08-17 (operator: "resolve this issue … you're authorised to fully
 adjust the layout and reach down into the containers").
 Companion plan: `docs/superpowers/plans/2026-08-17-stage-rail-and-responsive.md`.
 Supersedes the THE SUBJECT / THE STORY SO FAR / THE DEAD rulings in

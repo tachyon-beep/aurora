@@ -150,7 +150,7 @@ def configure(source, model, profile):
         raise SystemExit("An existing .env.pre-local would be overwritten.")
     root = Path(env_value("AURORA_VOLUMES_DIR", source) or "").parent
     if not root.is_absolute() or not env_value("AURORA_ASSETS_DIR", source):
-        raise SystemExit("Configure external storage in .env first. See README.md.")
+        raise SystemExit("Configure external storage in .env first. See docs/setup.md.")
     stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
     run = root / f"aurora-{model}-{stamp}-{secrets.token_hex(2)}"
     content = settings(source, run, model, profile)
@@ -190,7 +190,9 @@ def serve(source, launcher):
     if not run.is_absolute() or not (run / "model").is_dir():
         raise SystemExit("The local model socket directory is missing.")
     if not launcher.is_file() or "AURORA_MODEL_SOCKET" not in launcher.read_text():
-        raise SystemExit(f"{launcher} needs the AURORA_MODEL_SOCKET option described in README.md.")
+        raise SystemExit(
+            f"{launcher} needs the AURORA_MODEL_SOCKET option described in docs/setup.md."
+        )
     env = os.environ | {
         "AURORA_MODEL_SOCKET": str(run / "model/llama.sock"),
         "CTX_SIZE": str(CONTEXTS[model][profile]),

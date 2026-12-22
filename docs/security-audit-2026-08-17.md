@@ -443,8 +443,8 @@ this is depth, not a fix). `noexec` is free on `/state`, `/diode` and `/pump` â€
 executes from them. **`/build` must stay executable**: `CARGO_TARGET_DIR=/build/target`, so cargo
 builds and runs binaries there.
 
-One host-side note: `volumes/build.img` is mode `0664` owned by `john`, and root loop-mounts it
-without `nosuid`/`nodev`. A host process running as `john` can write the raw filesystem image and
+One host-side note: `volumes/build.img` is mode `0664` owned by `user`, and root loop-mounts it
+without `nosuid`/`nodev`. A host process running as `user` can write the raw filesystem image and
 plant a setuid or device node. The agent cannot use either (`no-new-privileges`), so this is a
 host-compromise amplifier rather than an agent escape â€” but `-o nosuid,nodev` on that mount costs
 nothing.

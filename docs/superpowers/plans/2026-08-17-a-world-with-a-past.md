@@ -50,7 +50,7 @@ Copied verbatim from the spec and CLAUDE.md. Every task's requirements implicitl
 
 ## Operator Prerequisites (not code)
 
-These are John's. **All rulings landed on 2026-08-17; every task below is unblocked.** Tracked in
+These are the operator's. **All rulings landed on 2026-08-17; every task below is unblocked.** Tracked in
 spec §6.
 
 - [x] Ruling: syzygy trim — keep ≤4 pieces plus pawnless 5-piece, 346 MB (spec §4.6)

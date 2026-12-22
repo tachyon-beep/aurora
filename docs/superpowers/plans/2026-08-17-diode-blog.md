@@ -1453,8 +1453,8 @@ Expected: everything passes except the 20 pre-existing `tests/test_sense.py` fai
 - [ ] **Step 3: Serve the blog locally and look at it**
 
 ```bash
-mkdir -p /tmp/claude-1000/-home-john-aurora/bff5003a-15ea-4fcf-9dfb-ab460ccd854c/scratchpad/diode/blog
-cat > /tmp/claude-1000/-home-john-aurora/bff5003a-15ea-4fcf-9dfb-ab460ccd854c/scratchpad/diode/blog/20260817_120000_000000.md <<'EOF'
+mkdir -p /tmp/scratch/diode/blog
+cat > /tmp/scratch/diode/blog/20260817_120000_000000.md <<'EOF'
 # A first post
 
 Some **bold** text, a [link](https://example.com), and a diagram:
@@ -1467,9 +1467,9 @@ graph TD; A[start] --> B{choice}; B -->|yes| C[done]; B -->|no| A
 |-----|-----|
 | a   | 1   |
 EOF
-DIODE_DIR=/tmp/claude-1000/-home-john-aurora/bff5003a-15ea-4fcf-9dfb-ab460ccd854c/scratchpad/diode \
-TRANSCRIPT_DIR=/tmp/claude-1000/-home-john-aurora/bff5003a-15ea-4fcf-9dfb-ab460ccd854c/scratchpad/transcripts \
-TELEMETRY_DIR=/tmp/claude-1000/-home-john-aurora/bff5003a-15ea-4fcf-9dfb-ab460ccd854c/scratchpad/telemetry \
+DIODE_DIR=/tmp/scratch/diode \
+TRANSCRIPT_DIR=/tmp/scratch/transcripts \
+TELEMETRY_DIR=/tmp/scratch/telemetry \
 STREAM_PORT=18091 CONSOLE_PORT=18092 .venv/bin/python -m stage.server &
 sleep 1; curl -s -D - http://127.0.0.1:18091/blog | head -30
 ```

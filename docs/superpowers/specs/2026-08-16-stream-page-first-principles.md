@@ -1,6 +1,6 @@
 # Stream page first principles: pacing over clicking
 
-Date: 2026-08-16. Status: approved for implementation (John, 2026-08-16).
+Date: 2026-08-16. Status: approved for implementation (operator, 2026-08-16).
 Companion plan: `docs/superpowers/plans/2026-08-16-stream-page-rebuild.md`.
 Tracker: aurora-4b713bfe9f.
 

@@ -34,18 +34,18 @@ reasoning was never extended to the six volumes the agent actually lives in.
 
 ### The uid collision
 
-Container uid 1000 (`appuser`) **is** host uid 1000 (`john`), the repository owner. Files the
-services write to host bind mounts appear on the host as `john`:
+Container uid 1000 (`appuser`) **is** host uid 1000 (`user`), the repository owner. Files the
+services write to host bind mounts appear on the host as `user`:
 
 ```
 $ ls -la volumes/sense/
-drwxrwxr-x 11 john john 4096 Aug 17 15:28 .
+drwxrwxr-x 11 user user 4096 Aug 17 15:28 .
 ```
 
 There is a concrete degradation chain, not merely a theoretical one. If `build.img` is not
 loop-mounted — after a reboot with no fstab entry, which the entrypoint warns about and then
 proceeds past — `/build` becomes a plain directory **inside the repository working tree**,
-writable by the agent as `john`.
+writable by the agent as `user`.
 
 ## Goals
 
@@ -269,7 +269,7 @@ Separate Docker daemon for aurora with `userns-remap`:
 - Deferred because daemon-wide remap would orphan 88 unrelated volumes and disrupt the
   operator's other projects, and because a second daemon duplicates image storage.
 - Prerequisite already partly present: `/etc/subuid` and `/etc/subgid` carry
-  `john:100000:65536`; a `dockremap` entry would need creating.
+  `user:100000:65536`; a `dockremap` entry would need creating.
 
 ## Risks
 

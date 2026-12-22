@@ -122,9 +122,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      and is not modified by the generator: at `AURORA_HOSTS=1` the override is empty and the
      stack is unchanged. After changing the count, regenerate the override and garden before
      `docker compose build`. Use `scripts/prepare_host.sh` for bounded images. For named volumes,
-     follow the four-agent example in the README and pass `--named-volumes` to both generators.
+     follow the four-agent example in `docs/setup.md` and pass `--named-volumes` to both generators.
      For external storage use the default Compose generator and pass `--named-volumes` only to
-     the garden generator. The README describes setup on a fresh external directory.
+     the garden generator. `docs/setup.md` describes setup on a fresh external directory.
    - **No real credential is ever reachable by the agent.** The agent uses a dummy key.
      Its recorder injects upstream credentials. The reviewer has a separately provisioned
      key file that may temporarily contain the same credential. The diode can hold an optional
@@ -387,8 +387,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
 
 ## The genesis tool surface
 
-**The genesis harness is simple, reliable and extensible.** (Operator ruling, 2026-12-22, for this
-local checkout only.) It replaces the deliberately limited harness, whose repair was once part of
+**The genesis harness is simple, reliable and extensible.** (Operator ruling, 2026-12-22.)
+It replaces the deliberately limited harness, whose repair was once part of
 the experiment: strong models fixed it at once, and weaker models worked around it for hours
 without perceiving it. Do not reintroduce limits as a puzzle, and treat a misleading tool result
 as a bug. The ruling concerns `agent.py` alone. It changes no containment boundary in invariant 3,
@@ -483,7 +483,7 @@ the checkpoint ends in an assistant reply without tool calls does the harness ap
 - Lint/format before committing: `.venv/bin/ruff format . && .venv/bin/ruff check .`
 - Tests live in `tests/` and are **not** shipped into any image.
 - Container checks: `sh scripts/prepare_host.sh`, `docker compose build` and `docker compose up`,
-  following the preparation and migration instructions in `README.md`.
+  following `README.md` and `docs/setup.md`.
   `scripts/verify_container.sh` runs only in a checkout with no `.env`, under its own sanitized
   environment (`VERIFY_HOSTS`, default 2), and never beside the live stack.
 - Volume images are operator data: no script deletes, shrinks or reformats one.
@@ -530,4 +530,7 @@ the checkpoint ends in an assistant reply without tool calls does the harness ap
   and gateway boundaries. The watchdog and pump run inside the agent container.
 - **Commit messages are factual and benign** — describe the change plainly, with no game or task
   framing.
-- Design specs and implementation plans live under `docs/superpowers/`.
+- `docs/agent.md`, `docs/setup.md` and `docs/dashboard.md` are the user guides. Keep them and the
+  README true when behavior changes. Design specs and implementation plans live under
+  `docs/superpowers/` and describe the code on their date.
+- Use example addresses, paths and host names in tracked files, never those of a real installation.

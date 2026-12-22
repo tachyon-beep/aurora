@@ -37,10 +37,10 @@ spare height for the turns that follow. It goes further in three places:
 
 The mockup is [an HTML page](../../design-assets/2026-10-03-agent-history-mockup.html)
 with illustrative content and three screenshots:
-[reading stream at 1920 × 1080](../../design-assets/2026-10-03-agent-history-mockup-turns.png),
-[reading stream at 2560 × 1440](../../design-assets/2026-10-03-agent-history-mockup-turns-2560.png),
-[reading stream at 1440 × 900](../../design-assets/2026-10-03-agent-history-mockup-turns-1440.png) and
-[Overview at 1920 × 1080](../../design-assets/2026-10-03-agent-history-mockup-overview.png).
+reading stream at 1920 × 1080 (image not kept),
+reading stream at 2560 × 1440 (image not kept),
+reading stream at 1440 × 900 (image not kept) and
+Overview at 1920 × 1080 (image not kept).
 The written rules below govern implementation. The mockup establishes layout and
 visual direction only.
 

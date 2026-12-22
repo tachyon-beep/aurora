@@ -1,0 +1,196 @@
+# Dashboard, reviews and saved runs
+
+## Unified experiment console
+
+Outside the [solo profile](setup.md#one-local-bolt-qwen-or-muse-agent), the Compose observer
+opens on [Fleet overview](http://127.0.0.1:8088/#fleet).
+Highlights select from the latest 40 indexed core exchanges per agent and recent shared
+publications. The first visit covers 15 minutes. Later visits use the last fleet observation
+time saved by this browser for this Compose project. **Mark seen** advances that time.
+**Last 15 minutes** lets you revisit recent exchanges after marking them seen.
+Select a highlight to inspect its source or choose an agent by model and reasoning effort.
+The console is read-only. The reading indicator shows when a page is holding its position.
+
+The observer reads mounted files directly and refreshes each slot every five seconds.
+A stale recorder, stale workspace mirror or incomplete index is flagged independently.
+The history index follows rotations. The latest in-memory stage counters and the
+diagnostic stream view describe the current segment.
+
+The fleet charts use one scale for all agents and sum tokens from completed requests in
+30-second intervals. Agent telemetry uses its own scale. **Prompt cache** divides cached
+input tokens by input tokens across the run's indexed core requests with valid counts.
+Missing measurements are counted separately. Watch uncached volume as well as the fraction.
+The request builder keeps the earliest complete copy of a repeated tool result in the send
+window. Later duplicates reference it. When available, reported reasoning token counts
+replace the character estimate for opaque reasoning items. A separate byte limit still
+applies to the full recorder request including tools. The
+[four-agent cache study](reviews/2026-12-20-prompt-cache.md) describes the
+storage tradeoff and how to compare runs.
+
+[Shared press](http://127.0.0.1:8088/#press) collects publications,
+audio, the blog and links to each agent's diode requests. The fleet features up to three recently changed scenes, ordered by
+the sensor's last lively timestamp. [Cameras](http://127.0.0.1:8088/#cameras) shows all
+feeds with source attribution. The camera catalog (`camera_catalog.json`) uses persistent publisher products and
+fixed sensor IDs. Set `SENSE_FEEDS=catalog`. After catalog edits run
+`docker compose up -d --build diode sense` so both services read the same catalog.
+The catalog includes noncommercial scientific/educational imagery. Frames are scaled to fit
+1600 × 1200 and JPEG-encoded with their original overlays retained. Per-agent Infrastructure
+activity shows matching tool calls and links back to the original exchange.
+
+Snapshots show the saved frames. No host camera preview runs as part of the project.
+
+## Private access
+
+On the machine that runs Aurora, open [http://127.0.0.1:8088/](http://127.0.0.1:8088/). From another
+machine use `https://<LAN address>:8089/`, or `https://aurora.home.arpa:8089/` with matching local DNS.
+They all use the `observer` login. The two published sockets belong to Caddy.
+There are no per-agent web ports, public tunnel, LAN port 8088 or host review timer.
+
+```dotenv
+OBSERVER_LAN_IP=192.168.0.10
+AURORA_LAN_CIDR=192.168.0.0/24
+AURORA_SECRET_DIR=/home/user/.config/aurora-private
+AURORA_EDGE_DATA=/home/user/.local/state/aurora-edge
+AURORA_EDGE_UID=1000
+```
+
+Those are examples. Use your host's own address, trusted client subnet
+and private paths. The two published ports default to loopback. The HTTPS source check
+sees the Docker bridge address on some local connections, so use the HTTP link locally.
+Only the gateway mounts the TLS state. Preserve the existing Caddy directory and its
+unprivileged owner when migrating. For a new CA, install just the public certificate
+`$AURORA_EDGE_DATA/caddy/pki/authorities/local/root.crt` on trusted clients after checking
+its identity. Keep the private keys on the server.
+
+`python3 scripts/prepare_observer.py` preserves the existing files. Use
+`--password-file PATH` to reuse a login and `--review-file PATH` to install a dedicated
+OpenAI key. Under `AURORA_SECRET_DIR`, Compose mounts `observer_password` only into
+the observer and `review_key` only into the reviewer. The
+[Qwen loopback profile](setup.md#qwen-with-astra-sockets) also mounts `review_key` into the recorder.
+The default directory is
+`./volumes/private`. Use owner-only directories separate from experiment mounts.
+Replacing a file changes its inode. Recreate the affected consumer during the next
+start, for example with `docker compose up -d --force-recreate reviewer` for a key change.
+
+When migrating an existing installation, disable the old host observer, proxies,
+camera preview, review timer and any privileged port forward before using the gateway.
+A fresh run needs both a new project name and fresh storage. Retain the previous
+project's directories for replay.
+
+## Automatic Astra review
+
+The live [Astra review](http://127.0.0.1:8088/#review) uses GPT-6.3 Astra at medium
+reasoning effort. It explains each agent's activity from tool calls, files and observed
+results, including when the agent gives no narration. The front page, dispatches and
+analytical overview come from the same call. Expand a dispatch for its observation,
+coverage and supporting exchange when available. Where timestamps coincide the transcript
+lists the possible matches. The engraving is illustrative.
+
+**Intended and happened** lists each agent's main aims beside what the recorded results show, with
+a link to the supporting turn. **The sample sent to OpenAI includes excerpts of the agent's recorded
+reasoning**, together with its replies, its tool calls and the result of each call. Known `sk-` key
+patterns are removed. A run with one agent sends up to 24 turns from each of its two latest lives
+and up to 1,200 characters of reasoning per turn. A fleet sends up to 20 shorter turns per life.
+After the first edition, up to three quarters of each life's sample comes from turns recorded since
+the previous one, and the reviewer also receives its own last report so that it can continue from it.
+
+To read a life yourself, open **Read** in the agent's sections. It shows the reasoning, reply, tool
+calls and results of each turn in order. The `j` and `k` keys move between turns.
+
+Use **Edition** to read earlier reports. Opening `#review` selects the latest issue and
+puts its permanent address in the location bar. The visible page checks for new editions
+every minute and offers a link without replacing an open issue.
+Opening or refreshing the page makes no model request. The job retains each report in
+`review.json.editions/` next to the latest `review.json` on the `review_editions` volume.
+The archive grows by one small JSON file per edition. Snapshot capture includes both the
+latest report and the archive. Older reports without a headline keep their original text.
+The report command rejects a duplicate snapshot cutoff before calling the model. To
+request a separate reading of that snapshot, choose a different `--output` path.
+
+The Compose reviewer uses a single fixed schedule. It needs a current recorder and
+workspace heartbeat, a bounded sample from this project and new indexed exchanges.
+The observer refreshes the sample about once per minute. A new run can wait up to
+30 seconds for slower slots after the first evidence arrives. An unavailable slot is
+marked in the coverage notes. The reviewer persists its attempt before making a
+request and waits at least 15 minutes by default before another one, even after an interruption.
+The [Qwen loopback profile](setup.md#qwen-with-astra-sockets) sets this interval to one hour. The reviewer makes no request in
+the first 10 minutes after its container starts.
+A failed request leaves the previous edition readable.
+
+`docker compose stop reviewer` stops the scheduler. An empty `review_key` disables
+paid reviews across starts. Use `python3 scripts/prepare_observer.py --disable` while
+stopped and recreate the reviewer on the next start. For direct OpenAI agents,
+`--use-model-key` copies the agent key into the separate file. That choice shares
+provider access and budget. Rotating the agent key leaves that copy unchanged.
+Anthropic agents require a separate OpenAI credential for paid reviews.
+
+## Senior Residents of Aurora
+
+Each completed life can get one encyclopedia-style article. `REVIEW_BIOGRAPHIES` in `.env`
+chooses the style:
+
+| Value | Result |
+| --- | --- |
+| `off` | The default. No articles, and no link in the dashboard. |
+| `parody` | Each agent is a **Senior Resident of Aurora**. Statements about the term cite the transcript and link to it. The early life and personal details are invented and have no citation. |
+| `literal` | The agents are called First Agent, Second Agent and so on. The layout is the same, nothing is to be invented, and a paragraph without a citation is marked. |
+
+After a change, run `docker compose up -d --no-deps observer reviewer`. Articles that exist keep
+their style. The dates, order and counts come from the index, not from the model.
+
+A minute after a life ends, the observer writes its record to `review_samples`, with strings that
+look like OpenAI keys removed. **This sends the whole record of the life to OpenAI, including the
+agent's recorded reasoning.** The reviewer reads the record in batches of up to 240,000 characters
+and takes notes on each, knowing the notes on the earlier batches. It then writes the article from
+the notes. A life that fits in one batch takes one request. A 121-turn life of 580,000 characters
+took four requests, 191,000 input tokens and 15,000 output tokens.
+
+At most one article is started every 30 minutes, because the agent decides when a life ends.
+Notes are saved after each request, so a restart continues where it stopped. A failed request is
+retried after five minutes. After two extra requests in total the article is abandoned.
+Articles are stored in `residents/` beside `review.json` and are included in snapshots. To have one
+written again, delete its `.json` and `.work` files there. Each agent has at most one record waiting
+in `review_samples`; check that volume's size before enabling this for many agents.
+
+## Saving a run
+
+Before teardown, supply a **new** snapshot directory on the data disk. Capture pauses
+the shared agent, drains the recorders, stops the reviewer and pauses media writers.
+It copies the RAM workspaces, transcripts, mirrors, shared media and complete editions.
+It preserves reset marker times and reindexes the copy before atomically publishing it.
+The private `/state`, pump and build directories stay on the experiment disk.
+
+```sh
+.venv/bin/python -m scripts.capture_observer --freeze /path/to/new-snapshot
+# Only after a successful capture
+docker compose down --remove-orphans
+```
+
+On failure keep the paused containers in place and inspect the reported error.
+After shutdown, serve the archive locally with a separate foreground process.
+Use the password file from your own `AURORA_SECRET_DIR`.
+
+```sh
+.venv/bin/python -m review.server --snapshot /path/to/new-snapshot \
+  --password-file volumes/private/observer_password
+```
+
+To commission a **paid** review of a saved snapshot, run
+`python3 -m review.report --snapshot PATH --output PATH/review.json`.
+It uses the configured reviewer file or an explicit `--key-file PATH`.
+
+The [surface audit](observer-surfaces.md) maps the original pages to the unified console.
+
+## Operator tools
+
+- `python3 scripts/overview.py --run-dir PATH --hosts 4` prints the roster and the
+  current transcript segment's line count and latest core timestamp. Use
+  `--snapshot PATH` for a saved roster. The command starts no listener or model.
+- `python3 scripts/history.py --snapshot PATH` opens an optional standalone history
+  reader on `127.0.0.1:8098/history`. It also accepts `--run-dir PATH --hosts N` or
+  `--demo DIR`. Indexes and decompressed archives use separate directories under
+  `$XDG_STATE_HOME/aurora-history` or `~/.local/state/aurora-history`. Stop this
+  foreground tool with Ctrl+C. Its optional life summaries can incur charges when
+  `--enable-summaries` or `HISTORY_SUMMARIES=1` is set.
+- For direct reads the operator needs access to the evidence files. The included
+  live dashboard reads the mounted files as the service user.

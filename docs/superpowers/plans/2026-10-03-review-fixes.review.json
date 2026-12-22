@@ -2,7 +2,7 @@
   "verdict": "CHANGES_REQUESTED",
   "summary": "Plan has 11 blocking issues after deduplication across five reviewers and 18 warnings. No hallucinations: every symbol, path and line reference verified. The blockers are fixes that leave their finding partly open (T2/T3 writers, T7 stream_credential_present, T9 whole-body relay, T2 console clobber), tests that fail or hang as specified (T5 AST guard, T1/T2/T4 barrier vs loop-stop, FIFO hang guard, T10 AF_UNIX, T14 semaphore release), and deploy-time consequences the plan does not name (lineage boundary, T11 port hand-off, T7/T9 operator-config outcomes). No ledger ruling is reversed. Ten conflicts resolved; one (Q4 with Task 7) flagged for human confirmation.",
   "plan_file": "docs/superpowers/plans/2026-10-03-review-fixes.md",
-  "edit_list": "/tmp/claude-1000/-home-john-aurora/c4b6b014-6885-45d8-b51d-7ea4774647f8/scratchpad/planreview/synthesis-edits.md",
+  "edit_list": "/tmp/scratch/planreview/synthesis-edits.md",
   "reviewed_at": "2026-10-02T23:34:48Z",
   "reviewers": [
     "reality",

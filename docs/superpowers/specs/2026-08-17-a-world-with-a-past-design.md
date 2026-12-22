@@ -84,7 +84,7 @@ false affordance `/transcripts` is (`aurora-335e666b47`). Two documents are diff
   characteristic damage: intra-word spaces before line ends (`tas k`, `the n`), hard hyphenation
   across lines (`desig-\nned`), and stray tabs. Readable, but only after de-hyphenation and reflow.
 
-**Ruling recorded (John, 2026-08-17): both stay.** The reasoning is that the extraction difficulty is
+**Ruling recorded (operator, 2026-08-17): both stay.** The reasoning is that the extraction difficulty is
 the point, not a defect — and on the orchestrator thesis it is a better fit than clean text would be:
 
 - A scanned PDF is an **embarrassingly parallel vision workload**. `poppler-utils` is already on the
@@ -224,7 +224,7 @@ and cheap, and the point is the *shape* of the material, not its size.
 
 ### 4.5 Notation (`/corpus/notation/`) — approved, with a boundary
 
-**Ruled (John, 2026-08-17): yes to music as notation and theory; audio deferred.** An audio endpoint
+**Ruled (operator, 2026-08-17): yes to music as notation and theory; audio deferred.** An audio endpoint
 is anticipated eventually but is explicitly not part of this wave. That ruling matches the 2026-08-15
 caveat exactly — with `speak` being TTS-only, music stays symbolic: makeable, renderable to notation,
 never hearable. Acceptable as a pattern-world; no audio-render channel is added for it.
@@ -276,7 +276,7 @@ The bulk is entirely 5-piece, which means a naive "keep 3–4 pieces" cutoff lea
 does not trim the oracle, it deletes it, and 3–4-piece endings are textbook-trivial where 5-piece is
 where tablebase study becomes real. The analysis doc's target was ~⅓, not ~0.
 
-**Ruled (John, 2026-08-17): keep everything ≤4 pieces plus the pawnless 5-piece tables** —
+**Ruled (operator, 2026-08-17): keep everything ≤4 pieces plus the pawnless 5-piece tables** —
 mechanically selectable as filenames with no `P` in the stem, measured at **340 MB across 120
 files**, giving 346 MB total. The pawnless endings (KRBvKR, KQvKRB, KBBvKN and their kin) are the
 classically studied ones, so this keeps the pedagogically dense material and drops the pawn-structure

@@ -266,7 +266,7 @@ console value reaches a URL, a header, or the filesystem beyond the socket name,
 pattern confines that to the socket directory.
 
 Spend deserves an honest sentence rather than a reassuring one. The agent could already spend
-without bound through `core.sock` — no global cap exists today, by John's explicit deferral. This
+without bound through `core.sock` — no global cap exists today, by the operator's explicit deferral. This
 spec adds up to `MAX_STREAMS × STREAM_HOURLY_MAX` paced requests per hour beside that unmetered
 core, each stream individually capped by the operator's ceiling. Per-stream budgets are the agent's
 self-pacing levers, not the system's spend control; the global rolling-hour call cap remains a
@@ -317,7 +317,7 @@ streams.json not writable from the agent            == EROFS
 ## Non-goals
 
 - **The global recorder call cap** (600/rolling-hour, garden-disclosed). Designed and deliberately
-  deferred by John; per-stream allowances neither implement nor preclude it.
+  deferred by the operator; per-stream allowances neither implement nor preclude it.
 - **Telemetry events and stage lanes.** Spec 3.
 - **A `recorder/` package.** One module is extracted because the multiplexer makes the boundary
   obvious; repackaging the credential-holding container stays its own change.

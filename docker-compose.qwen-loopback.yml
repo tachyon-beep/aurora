@@ -1,4 +1,4 @@
-# Nyx runs llama-server directly on the host loopback interface.
+# For a llama-server that listens on 127.0.0.1:8080 on the host. See docs/setup.md.
 x-review-schedule: &review-schedule
   REVIEW_INTERVAL_MINUTES: "60"
 

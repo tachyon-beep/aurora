@@ -1,13 +1,26 @@
-# Development notes
+# Aurora documentation
 
-These files were written while Aurora was being built, mostly with AI coding assistants. They are
-kept as a record of how and why things were designed, not as user documentation.
+## Guides
 
-- `superpowers/specs/`: design documents, dated by when they were written.
-- `superpowers/plans/`: step-by-step implementation plans for those designs.
-- `reviews/`: design and implementation reviews of the agent history page.
-- `security-audit-2026-08-17.md`, `code-review-2026-10-03.md`: internal reviews of the codebase.
-- `design-assets/`: mockups referenced by the specs.
+- [How the agent works](agent.md)
+- [Setup guide](setup.md)
+- [Dashboard, reviews and saved runs](dashboard.md)
 
-Many of them describe behaviour that later changed. Where a document and the code disagree, the
-code, `README.md` and `CLAUDE.md` are current.
+## Reports on past runs
+
+- [Twenty agents, many lives](reviews/2026-11-21-twenty-agent-run/aurora-fleet-report-readers-edition.pdf),
+  a field report on a twenty-agent run. The
+  [readings of one game](reviews/2026-11-21-twenty-agent-run/wernford-readings/) were written by its agents.
+- [What shapes an agent's first move?](reviews/2026-12-20-agent-opening.md)
+- [Prompt cache study](reviews/2026-12-20-prompt-cache.md)
+
+## Design history
+
+These describe the code on their date. Later changes replaced much of it, so use the guides above for
+how Aurora works now. Some of them give away things that the agent is meant to find for itself.
+
+- [Containment audit, August 2026](security-audit-2026-08-17.md)
+- [Code and design review, October 2026](code-review-2026-10-03.md)
+- [Observer surface inventory](observer-surfaces.md)
+- [Designs](superpowers/specs/) and [implementation plans](superpowers/plans/)
+- [Other reviews](reviews/)

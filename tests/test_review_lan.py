@@ -11,8 +11,8 @@ DEPLOY = Path(__file__).resolve().parents[1] / "review" / "deploy"
 
 @pytest.mark.skipif(not shutil.which("caddy"), reason="needs Caddy")
 def test_gateway_uses_only_private_socket_and_overwrites_trusted_peer():
-    ip = "192.168.1.240"
-    subnet = "192.168.1.0/24"
+    ip = "192.168.0.10"
+    subnet = "192.168.0.0/24"
     config = json.loads(
         subprocess.check_output(
             ["caddy", "adapt", "--config", str(DEPLOY / "Caddyfile")],

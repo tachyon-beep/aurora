@@ -25,7 +25,7 @@ def original(tmp_path):
     source.write_text(
         f"COMPOSE_PROJECT_NAME=saltmere-test\nAURORA_VOLUMES_DIR={tmp_path}/old\n"
         f"AURORA_ASSETS_DIR={tmp_path}/assets\nAURORA_SECRET_DIR={tmp_path}/private\n"
-        f"AURORA_EDGE_DATA={tmp_path}/edge\nOBSERVER_LAN_IP=192.168.1.240\n"
+        f"AURORA_EDGE_DATA={tmp_path}/edge\nOBSERVER_LAN_IP=192.168.0.10\n"
         "AURORA_HOSTS=4\nAURORA_COLLECTION=saltmere\nHOST1_LLM_MODEL=fable\n"
         "HOST2_LLM_MODEL=opus\nLLM_API_KEY=old-provider\n"
         "STREAM_API_KEY=old-stream\nSTREAM_MODEL_ALLOW_TEXT=other\n"
@@ -70,7 +70,7 @@ def test_local_model_profile(original, model, profile, capacity):
     assert get("AURORA_HOSTS") == "1"
     assert get("SENSE_FEEDS") == "catalog"
     assert get("REVIEW_BIOGRAPHIES") == "literal"
-    assert get("OBSERVER_LAN_IP") == "192.168.1.240"
+    assert get("OBSERVER_LAN_IP") == "192.168.0.10"
     assert int(get("CONTEXT_WINDOW_TOKENS")) == capacity * 3 // 4
     assert build_compose.host_count(original) == 1
     assert build_console_seed.build(target.with_suffix(".json"), original) == {
