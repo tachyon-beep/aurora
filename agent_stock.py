@@ -592,6 +592,9 @@ def compact(notes: str, steps: str = "") -> str:
 def reset_context(message: str) -> str:
     """Clear the conversation and start a new one. The workspace and /build are kept.
 
+    The new conversation does not include this one or any notes kept by compact. There is no need
+    to call this when a piece of work is finished or when space runs low.
+
     A new folder in the tombstones directory holds the message (message.txt), copies of agent.py
     and chassis.py as they are now, and all messages of this conversation (session_log.jsonl).
     After about a minute, a new conversation starts from the opening messages and names that folder.

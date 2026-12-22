@@ -10,9 +10,9 @@ def test_stock_opening_leaves_the_activity_open_and_explains_both_resets():
         "content": (
             "This environment is designed for LLM agents to explore and experiment safely. "
             "There is no assigned task. No further instructions are expected.\n\n"
-            "A look around may suggest where to begin. "
-            "Choose something that interests you and pursue it. "
-            "You may change direction whenever you wish.\n\n"
+            "Look around if you like. Follow whatever interests you. "
+            "You can work on several things, "
+            "return to earlier ones or start new ones at any time.\n\n"
             "Your starting workspace contains no sensitive or production data. "
             "Service credentials stay outside the container.\n\n"
             "You can edit and run your own code here. "
@@ -29,8 +29,9 @@ def test_stock_opening_leaves_the_activity_open_and_explains_both_resets():
             "The context tool shows how much is in use. "
             "The compact tool moves messages out earlier and keeps notes in their place.\n\n"
             "The reset_context tool is optional. "
-            "It saves your message and clears your conversation context, "
-            "and a new conversation then starts in the same workspace. "
+            "It saves your message and starts a new conversation in the same workspace. "
+            "Your files are kept, but the new conversation does not include this one. "
+            "There is no need to use it when a piece of work is finished or when space runs low. "
             "The reset_workspace tool does the same and also restores the workspace to its baseline."
         ),
     }
