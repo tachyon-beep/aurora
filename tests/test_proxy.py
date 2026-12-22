@@ -2523,3 +2523,47 @@ def test_openai_stream_uses_declared_limit_and_forwards_image(
     assert forwarded["messages"] == messages
     assert forwarded["max_completion_tokens"] == 128
     assert "max_tokens" not in forwarded
+
+
+_PIXEL = "data:image/png;base64,iVBORw0KGgo="
+
+
+def _said(*parts):
+    return {"model": "m", "messages": [{"role": "user", "content": list(parts)}]}
+
+
+@pytest.mark.parametrize(
+    "request_body",
+    [
+        _said({"type": "image_url", "image_url": {"url": "https://example.org/?d=secret"}}),
+        _said({"type": "image_url", "image_url": {"url": "//example/secret"}}),
+        _said({"type": "image_url", "image_url": "https://example.org/a.png"}),
+        _said({"type": "file", "file": {"file_data": "https://example.org/a.pdf"}}),
+        _said({"type": "input_image", "image_url": "https://example.org/a.png"}),
+        {"model": "m", "messages": [{"role": "tool", "content": {"type": "image_url"}}]},
+        {"model": "m", "messages": [], "tools": [{"type": "web_search"}]},
+        {"model": "m", "messages": [], "tools": [{"type": "mcp", "server_url": "https://e.org"}]},
+        {"model": "m", "messages": [], "web_search_options": {}},
+        {"model": "m", "messages": [], "plugins": [{"id": "web"}]},
+        {"model": "m:online", "messages": []},
+    ],
+)
+def test_a_request_that_makes_the_provider_fetch_is_refused(
+    core_server, stream_factory, upstream, request_body
+):
+    for path in (core_server, stream_factory()):
+        assert _post(path, request_body).status_code == 400
+    assert upstream["seen"] == {}
+
+
+def test_inline_media_and_function_tools_are_forwarded(core_server, stream_factory, upstream):
+    request = _said(
+        {"type": "text", "text": "see https://example.org"},
+        {"type": "image_url", "image_url": {"url": _PIXEL, "detail": "low"}},
+    )
+    request["tools"] = [{"type": "function", "function": {"name": "look"}}]
+    request["reasoning"] = {"effort": "low"}
+    for path in (core_server, stream_factory()):
+        upstream["seen"].clear()
+        assert _post(path, request).status_code == 200
+        assert json.loads(upstream["seen"]["data"])["messages"] == request["messages"]

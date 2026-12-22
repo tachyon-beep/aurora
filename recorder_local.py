@@ -87,6 +87,19 @@ _CHAT_FIELDS = {
 }
 
 
+# Fields a cloud provider also accepts. Everything else is refused, because some fields make the
+# provider fetch an address or run a search that the agent worded, past the diode and its limits.
+_CLOUD_FIELDS = _CHAT_FIELDS | {
+    "n",
+    "reasoning",
+    "include_reasoning",
+    "repetition_penalty",
+    "top_a",
+    "usage",
+    "verbosity",
+}
+
+
 def _check_part(part):
     kind = part["type"]
     if kind == "text" and isinstance(part["text"], str):
@@ -121,3 +134,35 @@ def request_body(data):
         for part in content:
             _check_part(part)
     return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+def cloud_refusal(data):
+    """Why a request to a cloud provider is not forwarded, or None when it is."""
+    unknown = sorted(data.keys() - _CLOUD_FIELDS)
+    if unknown:
+        return f"unsupported request field: {unknown[0][:80]}"
+    model = data.get("model")
+    if isinstance(model, str) and model.endswith(":online"):
+        return "models with web search are not supported"
+    messages = data.get("messages", [])
+    tools = data.get("tools") or []
+    if not isinstance(tools, list) or any(
+        not isinstance(tool, dict) or tool.get("type") != "function" for tool in tools
+    ):
+        return "only function tools are supported"
+    # A provider refuses messages that are not a list.
+    for message in messages if isinstance(messages, list) else ():
+        content = message.get("content") if isinstance(message, dict) else None
+        if content is None or isinstance(content, str):
+            continue
+        try:
+            for part in content:
+                if part["type"] == "refusal":
+                    continue
+                _check_part(part)
+                url = part["type"] != "text" and part[part["type"]].get("url")
+                if url and not url.startswith("data:"):
+                    raise ValueError("expected a data url")
+        except (KeyError, ValueError, TypeError, AttributeError):
+            return "content must be text or inline base64 media"
+    return None

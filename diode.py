@@ -906,6 +906,10 @@ def handle_command(command, fetch_history, files=None):
 
     if name not in COMMANDS:
         return UNKNOWN_COMMAND.format(name=name), fetch_history
+    # Published text stays on this host, and speak shortens its own.
+    if name not in ("publish", "post", "speak"):
+        if len(arg.encode("utf-8", "surrogatepass")) > diode_calls.QUERY_LIMIT:
+            return f"refused: longer than {diode_calls.QUERY_LIMIT} bytes", fetch_history
     if name == "speak" and not speech_configured():
         return f"not available: {name}", fetch_history
 

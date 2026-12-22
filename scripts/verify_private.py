@@ -18,10 +18,11 @@ def compose(*args):
 
 def mounts(count):
     ids = compose("ps", "-q").splitlines()
-    assert len(ids) == count + 7, "unexpected service count"
+    assert len(ids) == count + 8, "unexpected service count"
     containers = json.loads(subprocess.check_output(["docker", "inspect", *ids]))
     services = {c["Config"]["Labels"]["com.docker.compose.service"]: c for c in containers}
-    expected = {"agent", "observer", "reviewer", "gateway", "sense", "diode", "video", "recorder"}
+    expected = {"agent", "observer", "reviewer", "gateway", "sense", "video", "recorder"}
+    expected |= {"diode", "diode_net"}
     assert set(services) == expected | {f"recorder_{n}" for n in range(2, count + 1)}
     for folder, owner in (("diode_call", "diode"), ("video_call", "video")):
         holders = {
@@ -35,6 +36,7 @@ def mounts(count):
     for name, container in services.items():
         host = container["HostConfig"]
         assert host["ReadonlyRootfs"] and host["CapDrop"] == ["ALL"], name
+        assert host["CapAdd"] in (None, []) or name == "diode_net", name
         assert any("no-new-privileges" in item for item in host["SecurityOpt"]), name
         if name != "gateway":
             assert not host["PortBindings"], name

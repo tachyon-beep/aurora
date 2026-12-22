@@ -563,6 +563,9 @@ each served socket's entry states model_since, the time its current model
 was set, and previous_models, the models that name was served with before
 it and when each stopped.
 
+media in messages must be inline base64 data. tools must be functions. a
+request with a remote media address or an unsupported field is refused.
+
 declared values replace the corresponding fields of each request on that
 socket. the current sockets, their settings, and their use are in
 streams.json. the model identifiers a declaration may set are listed in

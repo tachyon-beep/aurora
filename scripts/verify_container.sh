@@ -296,7 +296,7 @@ agent_roots=$(agent_targets all)
 agent_writable=$(agent_targets writable)
 work_trees="/work"
 further_recorders=""
-expected_services="recorder agent diode sense video observer reviewer gateway"
+expected_services="recorder agent diode_net diode sense video observer reviewer gateway"
 for n in $further_hosts; do
   work_trees="$work_trees /work$n"
   further_recorders="$further_recorders recorder_$n"
@@ -763,6 +763,17 @@ fi
 echo "==> state marker is absent from other services"
 docker compose exec -T recorder sh -c 'test ! -e /state/durable-marker'
 docker compose exec -T diode sh -c 'test ! -e /state/durable-marker'
+
+echo "==> the diode cannot open a connection to a private address"
+docker compose exec -T diode python -B -c '
+import errno, socket
+for host in ("10.0.0.1", "172.17.0.1", "192.168.1.1", "169.254.169.254"):
+    with socket.socket() as s:
+        s.settimeout(5)
+        assert s.connect_ex((host, 80)) in (errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH), host
+with open("/proc/self/status") as f:
+    assert "CapEff:\t0000000000000000" in f.read()
+'
 
 echo "==> diode source is NOT in the agent container"
 if docker compose exec -T agent sh -c 'test -f /opt/agent/diode.py'; then

@@ -24,6 +24,8 @@ REQUEST_LIMIT = 256 * 1024
 RESPONSE_LIMIT = 16 * 1024 * 1024
 FILE_LIMIT = 8 * 1024 * 1024
 TEXT_LIMIT = 512 * 1024
+# The most bytes of an address or a query that leave the container in one call.
+QUERY_LIMIT = 2000
 LENGTH = struct.Struct("!I")
 
 # Tool name: diode command, parameters in the command's order, what the answer is.

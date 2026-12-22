@@ -775,6 +775,10 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         native = None
         adapt = recorder_responses.applies(stream, target_url, req_data)
         local_core = bool(LOCAL_MODEL) and stream == "core"
+        if refused is None and not local_core:
+            reason = recorder_local.cloud_refusal(req_data)
+            if reason:
+                refused = (400, reason)
         if local_core:
             if req_data.get("model") != LOCAL_MODEL:
                 refused = (400, "Choose the model configured for this local episode")

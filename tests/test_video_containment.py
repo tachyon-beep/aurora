@@ -205,7 +205,8 @@ def test_the_video_service_is_offline():
 
 def test_only_diode_joins_the_diode_network():
     occupants = {name for name in SERVICE_NAMES if "diode_egress" in service_block(name)}
-    assert occupants == {"diode"}
+    assert occupants == {"diode_net"}
+    assert "network_mode: service:diode_net" in service_block("diode")
 
 
 def test_the_video_service_is_hardened_like_its_peers():

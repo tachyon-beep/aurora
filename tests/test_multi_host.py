@@ -877,6 +877,7 @@ def _merged(count: int) -> dict:
 def test_the_private_stack_grows_by_one_recorder_per_slot(count):
     services = _merged(count)
     base = {"agent", "diode", "sense", "video", "recorder", "reviewer", "gateway", "observer"}
+    base.add("diode_net")
     assert set(services) == base | {f"recorder_{n}" for n in range(2, count + 1)}
     assert {name for name, body in services.items() if body.get("ports")} == {"gateway"}
     assert "networks:" not in build_compose.build_text(count).replace("    networks: [egress]", "")
@@ -884,10 +885,13 @@ def test_the_private_stack_grows_by_one_recorder_per_slot(count):
         assert body["cap_drop"] == ["ALL"] and body["read_only"] == "true"
         assert body["security_opt"] == ["no-new-privileges:true"]
         assert body["pids_limit"] and body["mem_limit"]
+        assert body.get("cap_add") == (["NET_ADMIN"] if name == "diode_net" else None)
         if name in {"agent", "sense", "video", "observer"}:
             assert body["network_mode"] == "none"
+        elif name == "diode":
+            assert body["network_mode"] == "service:diode_net"
         else:
-            expected = {"reviewer": "review_egress", "diode": "diode_egress", "gateway": "edge"}
+            expected = {"reviewer": "review_egress", "diode_net": "diode_egress", "gateway": "edge"}
             assert body["networks"] == [expected.get(name, "egress")]
 
 

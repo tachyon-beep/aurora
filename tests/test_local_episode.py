@@ -201,6 +201,7 @@ def test_local_compose_isolates_the_model_and_keeps_astra(original):
         "observer",
         "reviewer",
         "diode",
+        "diode_net",
         "sense",
         "video",
     }

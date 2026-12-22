@@ -376,3 +376,18 @@ def test_every_recorder_shares_one_limit(desk, monkeypatch):
         thread.join()
     assert len(texts) == 12 and len(desk.fetched) == 3
     assert sum(t.startswith("rate limited") for t in texts) == 9
+
+
+def test_one_call_carries_a_bounded_address_or_query(desk):
+    limit = diode_calls.QUERY_LIMIT
+    base = "https://example.org/?"
+    for name, field in (("diode_fetch", "url"), ("diode_wikipedia", "title")):
+        value = base + "a" * (limit - len(base) + 1)
+        assert "refused: longer" in desk.desk.answer(name, {field: value})["text"]
+    # Bytes count, not characters.
+    assert "refused: longer" in desk.desk.answer("diode_fetch", {"url": "é" * limit})["text"]
+    assert desk.desk.history == [] and desk.fetched == []
+    desk.desk.answer("diode_fetch", {"url": base + "a" * (limit - len(base))})
+    assert len(desk.fetched) == 1
+    assert "posted" in desk.desk.answer("diode_post", {"markdown": "a" * (limit + 1)})["text"]
+    assert f"at most {limit} bytes" in build_garden.render_diode()

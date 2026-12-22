@@ -77,7 +77,9 @@ def render_diode() -> str:
         diode_calls.TOOLS,
         "coordinates are written as latitude,longitude. ref and radius_m can be omitted. "
         "diode_news returns its list of sources when the source is not one of them. only public "
-        "addresses are answered. diode_speak is answered only when speech is configured.",
+        "addresses are answered. "
+        f"an address or a query can have at most {diode_calls.QUERY_LIMIT} bytes. "
+        "diode_speak is answered only when speech is configured.",
         f"at most {_hourly('DIODE_HOURLY_MAX')} answers that use the network are given in an hour, "
         f"and {_hourly('SPEECH_HOURLY_MAX')} of them can be diode_speak.",
     )

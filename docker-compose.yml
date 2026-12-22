@@ -260,7 +260,11 @@ services:
         target: /diode_call
         bind:
           create_host_path: false
-    networks: [diode_egress]
+    network_mode: service:diode_net
+    depends_on:
+      diode_net:
+        condition: service_healthy
+        restart: true
     healthcheck:
       test: ["CMD-SHELL", "test -S /diode_call/call.sock && test -S /diode_video/media.sock && test -S /diode_camera/media.sock"]
       interval: 3s
@@ -273,6 +277,39 @@ services:
     security_opt: ["no-new-privileges:true"]
     pids_limit: 384
     mem_limit: 1536m
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # Owns the diode's network and limits it to public addresses (diode_net.nft), then sleeps.
+  # The capability covers this network namespace alone. The diode joins it without one.
+  diode_net:
+    build:
+      context: .
+      dockerfile: Dockerfile.diode
+    image: aurora-diode
+    init: true
+    user: "0:0"
+    entrypoint: ["sh", "-c", "nft -f /opt/diode/diode_net.nft && exec sleep infinity"]
+    networks: [diode_egress]
+    # The rules refuse a resolver on the local network.
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    healthcheck:
+      test: ["CMD", "nft", "list", "chain", "inet", "diode", "out"]
+      interval: 2s
+      timeout: 2s
+      retries: 10
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 16
+    mem_limit: 64m
     restart: unless-stopped
     logging:
       driver: json-file

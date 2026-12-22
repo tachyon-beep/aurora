@@ -153,6 +153,10 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      reasoning inside max_tokens). The recorder additionally *sets* `stream_options.include_usage`
      on a streamed declared-stream request — the one field it sets rather than replaces — because
      an SSE response otherwise reports no usage and could not be charged against its token quota.
+     For any cloud upstream, on every socket, `cloud_refusal` accepts only listed fields, inline media
+     and function tools, because a provider that fetches an address for the agent would bypass the
+     diode. Do not add a field that names an address or starts a search. What a provider or model
+     server does with an accepted request is outside Aurora's promise.
      The recorder adapts supported OpenAI core tool requests to Responses. For either upstream
      set to `https://api.anthropic.com/v1`, it translates buffered and streamed calls to
      Messages with automatic prompt caching. Signed provider blocks stay in bounded memory
@@ -244,6 +248,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      the recorders (read-only) and its service. `chassis.py` uses the attached `aurora_results` as the
      result of the call. Strip any `aurora_results` an upstream sends. Never mount or name either
      directory in the agent image. `diode_calls.py` is the single source of the names.
+     `diode_net` owns the diode's network namespace and rejects private destinations with
+     `diode_net.nft`. It is the only service with a capability (`NET_ADMIN`), mounts nothing and runs
+     nothing else. Agent-worded addresses and queries are limited to `QUERY_LIMIT` bytes.
      Keep the SSRF defenses (scheme allow-list, private/loopback/reserved rejection,
      redirect re-validation) and the limits in each service. Nothing is deferred: each request has a
      model turn behind it, and a queue would remove that. `ENABLE_SPEECH` and `SPEECH_HOURLY_MAX` in the

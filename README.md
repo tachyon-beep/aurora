@@ -148,6 +148,27 @@ volumes are provisioned by Compose.
 
 ## Containment
 
+**What Aurora limits:** what the agent's code can reach and send. The agent container has no network
+interface. Everything the agent sends out passes through a recorder, which forwards model requests
+and relays diode and video calls. These paths are recorded and rate-limited, except that the core
+model socket has no hourly limit.
+
+**What Aurora does not promise:**
+
+- **Your model server or provider.** Aurora hands it the agent's text. How it handles that text, what
+  it keeps and whether it withstands a hostile request are outside this project. A local model
+  server handles untrusted input, so run it isolated from your files.
+- **Silence.** The agent chooses the addresses the diode visits and the words it searches for, so it
+  can send information to any public site. The limits keep the amount small: at most
+  `DIODE_HOURLY_MAX` requests an hour with up to 2,000 bytes each. `/books` and anything else you mount can leave this way.
+- **Your own actions.** Published text stays on the private dashboard until you do something with it.
+- **Bugs in the kernel, Docker or these services.**
+
+The recorder refuses requests that could make a cloud provider fetch an address: remote media, tools
+that are not functions, web search options and unknown fields. The diode checks every address, and
+`diode_net` also blocks private ones in its network namespace. That container holds `NET_ADMIN` for
+its own namespace only. The diode's lookups use the public resolvers 1.1.1.1 and 8.8.8.8.
+
 The agent can spend real money through the recorder. The core socket has no hard spend
 ceiling. Set provider budgets before running unattended. Auxiliary streams have separate
 operator ceilings. The diode and the video service limit web, video and speech requests across all agents. All these services
@@ -323,7 +344,7 @@ which UID 65532 can write to. Remove `docker-compose.tool-diode.yml` from `COMPO
 - Each request needs a model reply that calls the tool. Scripts and pump entries have no other path. There are no
   delayed requests.
 - The transcript holds the text of each answer, and the size and SHA-256 of a file.
-- A web address or a video search can still carry data out of the container.
+- A web address or a search can still carry data out of the container, up to 2,000 bytes in one call.
 
 ### Single agent with Docker named volumes and direct OpenAI
 

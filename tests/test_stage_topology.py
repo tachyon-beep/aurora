@@ -229,6 +229,7 @@ def test_four_distinct_networks_and_no_public_broadcast():
         "agent",
         "recorder",
         "diode",
+        "diode_net",
         "sense",
         "video",
         "gateway",
