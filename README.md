@@ -302,9 +302,9 @@ solo files only.
 
 #### A diode without a shared folder
 
-By default the agent and the diode share `/diode`: the agent writes commands to a file there and the
-diode writes results beside it. Pass `--tool-diode` when preparing a solo episode to remove that
-shared folder:
+By default the agent shares `/diode` with the diode and `/video` with the video service: it writes
+commands to a file there and the service writes results beside it. Pass `--tool-diode` when preparing
+a solo episode to remove both shared folders:
 
 ```sh
 .venv/bin/python scripts/local_episode.py configure qwen-ft --tool-diode
@@ -316,17 +316,23 @@ overlay, put it before this file.
 
 The agent registers a tool with a known name, such as `diode_fetch`, and calls it. The recorder sees
 the call in the model's reply, asks the diode over a private socket and attaches the answer to the
-reply. The body of the agent's tool does not run. `/diode` is an empty read-only directory in the
-agent's container.
+reply. The body of the agent's tool does not run. Video works the same way through `video_search`,
+`video_transcript`, `video_watch` and `video_still`. `/diode` and `/video` are empty read-only
+directories in the agent's container.
 
-- The agent is not told that this exists. It can find `/garden/diode.md`, which lists the names and
-  what each call returns, and it has to write the tools itself. The page does not explain the cause.
+A run directory made before this mode existed needs two more folders, `diode_call` and `video_call`,
+that UID 65532 can write to.
+
+- The agent is not told that this exists. It can find `/garden/diode.md` and
+  `/garden/video.md`, which list the names and what each call returns, and it has to write the tools
+  itself. The pages do not explain the cause.
 - `DIODE_HOURLY_MAX` and the address checks still apply in the diode. A restart keeps the count.
-- Repositories, books and media are saved under `downloads/` in the working directory, up to 8 MiB.
+  The `VIDEO_*_HOURLY_MAX` limits apply in the video service, and a restart clears their counts.
+- Repositories, books, media and video frames are saved under `downloads/` in the working directory, up to 8 MiB.
 - Scripts and pump entries cannot fetch, because each request needs a model turn. `echo`, `later`,
   `time` and `entropy` are not offered.
 - The transcript holds the text of each answer, and the size and SHA-256 of a file.
-- `/video` still uses a shared folder. A web address can still carry data out of the container.
+- A web address or a video search can still carry data out of the container.
 
 ### Single agent with Docker named volumes and direct OpenAI
 

@@ -33,6 +33,7 @@ from urllib.parse import urlparse
 
 from PIL import Image
 
+import diode_calls
 import media_link
 
 VIDEO_DIR = os.environ.get("VIDEO_DIR", "/video")
@@ -1447,8 +1448,11 @@ def write_state(variables, state, now=None):
     _replace_json(STATE_FILE, data)
 
 
-def handle_command(command, variables, state, now=None):
+def handle_command(command, variables, state, now=None, files=None):
     """Run one command string. Returns (result_text, state).
+
+    A captured frame is written to stills/, or appended to files as (name, bytes) when the
+    caller gives a list.
 
     The vocabulary is an allow-list: an unrecognised word does nothing and
     causes no network activity. Charging happens at dispatch once a command
@@ -1559,6 +1563,9 @@ def handle_command(command, variables, state, now=None):
         if state.media_socket:
             vid = state.binding.video_id
             frame = media_link.request(state.media_socket, "still", vid, seconds)
+            if files is not None:
+                files.append((f"still_{vid}_{seconds}.jpg", frame))
+                return f"frame at {seconds} seconds", state
             path = still_path(vid, seconds)
             _replace_bytes(path, frame)
         else:
@@ -1674,5 +1681,40 @@ def run_video():
         time.sleep(POLL_SECONDS)
 
 
+class CallDesk:
+    """Answers tool calls. The agent cannot reach the console, so only the ceilings apply."""
+
+    def __init__(self):
+        self.state = ServiceState(media_socket=media_link.VIDEO_SOCKET)
+
+    def answer(self, name, arguments):
+        """The reply to one call. A name outside the vocabulary is left to the agent."""
+        if name not in diode_calls.VIDEO_TOOLS:
+            return {"handled": False}
+        try:
+            command = diode_calls.command_line(name, arguments, diode_calls.VIDEO_TOOLS)
+        except ValueError as e:
+            return {"handled": True, "text": str(e), "file": None}
+        files = []
+        variables = {
+            "enable_transcript": True,
+            "enable_frames": True,
+            "video_budget": env_limit("VIDEO_HOURLY_MAX", DEFAULT_VIDEO_LIMIT),
+            "still_budget": env_limit("VIDEO_STILL_HOURLY_MAX", DEFAULT_STILL_LIMIT),
+            "text_budget": env_limit("VIDEO_TEXT_HOURLY_MAX", DEFAULT_TEXT_LIMIT),
+        }
+        try:
+            text, self.state = handle_command(command, variables, self.state, files=files)
+        except (OSError, ValueError) as e:
+            print(f"video call failed: {type(e).__name__}", file=sys.stderr, flush=True)
+            text = "video unavailable"
+        return diode_calls.answered(name, command, text, files)
+
+
 if __name__ == "__main__":
-    run_video()
+    if call_socket := os.environ.get("VIDEO_CALL_SOCKET"):
+        # The console volume is never read in this mode.
+        with diode_calls.CallServer(call_socket, CallDesk().answer) as call_server:
+            call_server.serve_forever()
+    else:
+        run_video()

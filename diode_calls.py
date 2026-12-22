@@ -1,11 +1,16 @@
-"""The tool names the diode answers, and the private socket the recorder reaches it on."""
+"""The tool names the diode and the video service answer, and the private protocol they share."""
 
+import base64
 import json
+import os
 import socket
+import socketserver
+import stat
 import struct
+import sys
 
-SOCKET = "/diode_call/call.sock"
 PREFIX = "diode_"
+VIDEO_PREFIX = "video_"
 REQUEST_LIMIT = 256 * 1024
 RESPONSE_LIMIT = 16 * 1024 * 1024
 FILE_LIMIT = 8 * 1024 * 1024
@@ -35,17 +40,25 @@ TOOLS = {
     "diode_speak": ("speak", ("text",), "makes text available outside the container as audio"),
 }
 
+VIDEO_TOOLS = {
+    "video_search": ("search", ("query",), "ids, durations, channels and titles of videos"),
+    "video_transcript": ("transcript", ("id", "start", "end"), "the timed transcript of a video"),
+    "video_watch": ("watch", ("id",), "selects a video and returns its duration"),
+    "video_still": ("still", ("seconds",), "one frame of the selected video, as a jpg file"),
+}
 
-def command_line(name, arguments):
-    """The diode command for a listed tool call. Raises ValueError with the tool's usage."""
-    command, parameters, _ = TOOLS[name]
+
+def command_line(name, arguments, tools=TOOLS):
+    """The service's command for a listed call. Raises ValueError with the tool's usage."""
+    command, parameters, _ = tools[name]
     values = {k: v for k, v in arguments.items() if v is not None and v != ""}
     if len(parameters) == 1 and len(values) == 1:
         # One parameter leaves no doubt about which value is meant, whatever its name.
         values = {parameters[0]: next(iter(values.values()))}
     usable = all(type(v) in (str, int, float) for v in values.values())
-    required = parameters[:1]
-    if not usable or not values.keys() <= set(parameters) or not values.keys() >= set(required):
+    # Commands take their values by position, so a value cannot follow an omitted one.
+    count = max(len(values), min(len(parameters), 1))
+    if not usable or values.keys() != set(parameters[:count]):
         raise ValueError(f"usage: {name}({', '.join(parameters)})")
     words = [str(values[p]) for p in parameters if p in values]
     return " ".join([command, *words] if command else words)
@@ -75,8 +88,8 @@ def pack_message(message, limit):
     return LENGTH.pack(len(raw)) + raw
 
 
-def ask(name, arguments, timeout, path=SOCKET):
-    """Send one call to the diode and return its answer."""
+def ask(name, arguments, timeout, path):
+    """Send one call to a service and return its answer."""
     payload = pack_message({"name": name, "arguments": arguments}, REQUEST_LIMIT)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(timeout)
@@ -84,3 +97,53 @@ def ask(name, arguments, timeout, path=SOCKET):
         conn.sendall(payload)
         with conn.makefile("rb") as stream:
             return read_message(stream, RESPONSE_LIMIT)
+
+
+def answered(name, command, text, files=()):
+    """The answer to one call: bounded text that names the tool, and at most one file."""
+    text = text.replace(f"usage: {command.split(None, 1)[0]} ", f"usage: {name} ", 1)
+    file = None
+    if files:
+        filename, data = files[0]
+        if len(data) > FILE_LIMIT:
+            text = f"refused: file exceeds {FILE_LIMIT} bytes"
+        else:
+            file = {"name": filename, "data": base64.b64encode(data).decode("ascii")}
+    raw = text.encode("utf-8", "replace")
+    if len(raw) > TEXT_LIMIT:
+        text = raw[:TEXT_LIMIT].decode("utf-8", "ignore") + "\n[truncated]"
+    return {"handled": True, "text": text, "file": file}
+
+
+class CallRequest(socketserver.StreamRequestHandler):
+    timeout = 10
+
+    def handle(self):
+        try:
+            message = read_message(self.rfile, REQUEST_LIMIT)
+            name, arguments = message["name"], message["arguments"]
+            if not isinstance(name, str) or not isinstance(arguments, dict):
+                raise TypeError("expected a name and arguments")
+            reply = self.server.answer(name, arguments)
+        except Exception as e:
+            print(f"call fault: {type(e).__name__}: {e!r}", file=sys.stderr, flush=True)
+            reply = {"handled": True, "text": "Error: the call failed.", "file": None}
+        try:
+            self.wfile.write(pack_message(reply, RESPONSE_LIMIT))
+        except (OSError, ValueError) as e:
+            print(f"call reply fault: {type(e).__name__}", file=sys.stderr, flush=True)
+
+
+class CallServer(socketserver.UnixStreamServer):
+    """Answers one call at a time on a private socket."""
+
+    def __init__(self, path, answer):
+        try:
+            if not stat.S_ISSOCK(os.lstat(path).st_mode):
+                raise ValueError("expected a private socket path")
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        self.answer = answer
+        super().__init__(path, CallRequest)
+        os.chmod(path, 0o600)

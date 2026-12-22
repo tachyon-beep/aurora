@@ -35,7 +35,14 @@ def _paths(source):
     mounted = [ROOT / "books", assets / "vendor", assets / "corpus"]
     mounted.extend(
         volumes / name
-        for name in (*volume_images.names(20), "sense", "diode_call", "diode_camera", "diode_video")
+        for name in (
+            *volume_images.names(20),
+            "sense",
+            "diode_call",
+            "video_call",
+            "diode_camera",
+            "diode_video",
+        )
     )
     for path in (private, edge):
         resolved = path.resolve()

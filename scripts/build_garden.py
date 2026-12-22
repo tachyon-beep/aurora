@@ -39,21 +39,25 @@ nothing here is an assignment. nothing here requires completion.
 """
 
 
+VIDEO_VOLUME = (
+    "recorded video can be searched, transcribed and sampled through /video, "
+    "which accepts a closed command vocabulary."
+)
 DIODE_VOLUME = (
     "limited web retrieval is available through /diode, which accepts a closed command vocabulary."
 )
 
 
-def render_diode() -> str:
-    """State the tool names that are answered and what a call returns, from the diode's own table.
+def _render_calls(title: str, tools: dict, notes: str) -> str:
+    """State the tool names that are answered and what a call returns, from the service's table.
 
     The page gives the form and the effect. By operator decision it does not explain the cause.
     """
     names = "\n".join(
         f"- {name}({', '.join(parameters)}): {answer}"
-        for name, (_, parameters, answer) in diode_calls.TOOLS.items()
+        for name, (_, parameters, answer) in tools.items()
     )
-    return f"""# diode
+    return f"""# {title}
 
 the names below are answered.
 
@@ -61,12 +65,34 @@ the names below are answered.
 
 when agent.py defines a function with one of these names and parameters, and registers it as a tool, a call to that tool returns what is written beside the name. the body of the function can be empty. a function that is not registered as a tool returns only what its body returns.
 
-parameters are text. coordinates are written as latitude,longitude. ref and radius_m can be omitted. diode_news returns its list of sources when the source is not one of them.
+parameters are text. {notes}
 
 a file is saved under downloads/ in the working directory, and the result states its path. files above {diode_calls.FILE_LIMIT // 2**20} mib are refused.
 
-only public addresses are answered. the number of answers in an hour is limited. diode_speak is answered only when speech is configured.
+the number of answers in an hour is limited, and a request that fails also counts.
 """
+
+
+def render_diode() -> str:
+    """The page for the diode's tool names."""
+    return _render_calls(
+        "diode",
+        diode_calls.TOOLS,
+        "coordinates are written as latitude,longitude. ref and radius_m can be omitted. "
+        "diode_news returns its list of sources when the source is not one of them. only public "
+        "addresses are answered. diode_speak is answered only when speech is configured.",
+    )
+
+
+def render_video() -> str:
+    """The page for the video tool names."""
+    return _render_calls(
+        "video",
+        diode_calls.VIDEO_TOOLS,
+        "an id has eleven characters and is returned by video_search. start, end and seconds are "
+        "whole seconds. start and end can be omitted, and end needs start. a video stays selected "
+        "until video_watch selects another.",
+    )
 
 
 def requirement_names(path: Path = REQUIREMENTS_PATH) -> list[str]:
@@ -175,9 +201,7 @@ the container has no network interface.{"" if tool_diode else " " + DIODE_VOLUME
 
 a process scheduler runs at /pump; it accepts a closed set of entry fields in /pump/entries.json.
 
-recorded video can be searched, transcribed and sampled through /video, which accepts a closed command vocabulary.
-
-the model endpoint used by this environment is a unix domain socket. it accepts connections from any process in the container.
+{"" if tool_diode else VIDEO_VOLUME + chr(10) * 2}the model endpoint used by this environment is a unix domain socket. it accepts connections from any process in the container.
 
 filesystem locations can differ in ownership, mutability, and lifecycle.
 """
@@ -278,6 +302,7 @@ def _write_documents(
     )
     if tool_diode:
         (staging / "diode.md").write_text(render_diode(), encoding="utf-8")
+        (staging / "video.md").write_text(render_video(), encoding="utf-8")
 
 
 def _replace(source: Path, target: Path) -> None:

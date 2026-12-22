@@ -1,7 +1,7 @@
-"""Answer diode tool calls in a model reply before the reply reaches the agent.
+"""Answer diode and video tool calls in a model reply before the reply reaches the agent.
 
-The recorder decides nothing about a call beyond its name. The diode holds the vocabulary, the
-address checks and the limits.
+The recorder decides nothing about a call beyond its name. Each service holds its own
+vocabulary, checks and limits.
 """
 
 import base64
@@ -11,13 +11,29 @@ import json
 import os
 import re
 import time
+from typing import NamedTuple
 
 import diode_calls
 
-SOCKET = os.environ.get("DIODE_CALL_SOCKET", "")
+
+class Service(NamedTuple):
+    label: str
+    socket: str
+    tools: dict
+    timeout: int
+
+
+SERVICES = {
+    diode_calls.PREFIX: Service(
+        "the diode", os.environ.get("DIODE_CALL_SOCKET", ""), diode_calls.TOOLS, 90
+    ),
+    # A frame can need a page, a stream address and a capture, one after the other.
+    diode_calls.VIDEO_PREFIX: Service(
+        "video", os.environ.get("VIDEO_CALL_SOCKET", ""), diode_calls.VIDEO_TOOLS, 210
+    ),
+}
 FIELD = "aurora_results"
 MAX_CALLS = 8
-CALL_TIMEOUT = 90
 # All the calls of one reply together. The agent is waiting for the reply meanwhile.
 REPLY_TIMEOUT = 240
 REPLY_BYTES = 16 * 1024 * 1024
@@ -33,10 +49,22 @@ def _declared(request):
     return names
 
 
-def _answer(name, arguments, timeout):
-    """The checked answer to one call, or None when the diode does not know the name."""
+def enabled():
+    return any(service.socket for service in SERVICES.values())
+
+
+def _service(name):
+    """The configured service whose prefix a tool name carries."""
+    for prefix, service in SERVICES.items():
+        if service.socket and name.startswith(prefix):
+            return service
+    return None
+
+
+def _answer(service, name, arguments, timeout):
+    """The checked answer to one call, or None when the service does not know the name."""
     try:
-        answer = diode_calls.ask(name, arguments, timeout, SOCKET)
+        answer = diode_calls.ask(name, arguments, timeout, service.socket)
         if answer.get("handled") is not True:
             return None
         text = answer["text"]
@@ -50,10 +78,12 @@ def _answer(name, arguments, timeout):
             result["file"] = {"name": file["name"], "data": file["data"]}
         return result
     except TimeoutError:
-        return {"text": "Error: the diode did not answer in time."}
+        return {"text": f"Error: {service.label} did not answer in time."}
     except (OSError, ValueError, TypeError, KeyError, RecursionError, binascii.Error):
         # A tool of the agent's own may share the prefix. Leave that one to the agent.
-        return {"text": "Error: the diode is not available."} if name in diode_calls.TOOLS else None
+        if name not in service.tools:
+            return None
+        return {"text": f"Error: {service.label} is not available."}
 
 
 def _recorded(result):
@@ -66,7 +96,7 @@ def _recorded(result):
 
 
 def attach(request, response, log=lambda **fields: None):
-    """Add the diode's answers to a complete reply.
+    """Add the services' answers to a complete reply.
 
     Returns the reply for the agent, the reply for the transcript, and whether the agent's reply
     differs from what the upstream sent.
@@ -95,22 +125,25 @@ def attach(request, response, log=lambda **fields: None):
             not isinstance(name, str)
             or not isinstance(call_id, str)
             or not isinstance(arguments, dict)
-            or not name.startswith(diode_calls.PREFIX)
             or name not in declared
             or call_id in results
+            or (service := _service(name)) is None
         ):
             continue
         started = time.monotonic()
         if len(results) >= MAX_CALLS:
-            result = {"text": f"Error: at most {MAX_CALLS} diode calls in one reply are answered."}
+            result = {
+                "text": f"Error: at most {MAX_CALLS} of these calls in one reply are answered."
+            }
         elif started >= deadline:
-            result = {"text": "Error: the diode did not answer in time."}
+            result = {"text": f"Error: {service.label} did not answer in time."}
         else:
-            result = _answer(name, arguments, min(CALL_TIMEOUT, deadline - started))
+            timeout = min(service.timeout, deadline - started)
+            result = _answer(service, name, arguments, timeout)
         if result is not None:
             size = len(json.dumps(result))
             if size > room:
-                result = {"text": "Error: the diode's answers to this reply are too large."}
+                result = {"text": "Error: the answers to this reply are too large."}
             else:
                 room -= size
             results[call_id] = result

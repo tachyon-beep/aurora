@@ -1,4 +1,3 @@
-import base64
 import datetime
 import errno
 import http.client
@@ -9,7 +8,6 @@ import os
 import re
 import secrets
 import socket
-import socketserver
 import stat
 import sys
 import tempfile
@@ -1832,55 +1830,14 @@ class CallDesk:
         text, self.history = handle_command(command, variables, list(before), files)
         if self.history != before:
             _replace_json(self.history_file, {"fetches": self.history})
-        text = text.replace(f"usage: {command.split(None, 1)[0]} ", f"usage: {name} ", 1)
-        file = None
-        if files:
-            filename, data = files[0]
-            if len(data) > diode_calls.FILE_LIMIT:
-                text = f"refused: file exceeds {diode_calls.FILE_LIMIT} bytes"
-            else:
-                file = {"name": filename, "data": base64.b64encode(data).decode("ascii")}
-        raw = text.encode("utf-8", "replace")
-        if len(raw) > diode_calls.TEXT_LIMIT:
-            text = raw[: diode_calls.TEXT_LIMIT].decode("utf-8", "ignore") + "\n[truncated]"
-        return {"handled": True, "text": text, "file": file}
-
-
-class CallRequest(socketserver.StreamRequestHandler):
-    timeout = 10
-
-    def handle(self):
-        try:
-            message = diode_calls.read_message(self.rfile, diode_calls.REQUEST_LIMIT)
-            name, arguments = message["name"], message["arguments"]
-            if not isinstance(name, str) or not isinstance(arguments, dict):
-                raise TypeError("expected a name and arguments")
-            reply = self.server.desk.answer(name, arguments)
-        except Exception as e:
-            print(f"call fault: {type(e).__name__}: {e!r}", file=sys.stderr, flush=True)
-            reply = {"handled": True, "text": "Error: the call failed in the diode.", "file": None}
-        try:
-            self.wfile.write(diode_calls.pack_message(reply, diode_calls.RESPONSE_LIMIT))
-        except (OSError, ValueError) as e:
-            print(f"call reply fault: {type(e).__name__}", file=sys.stderr, flush=True)
-
-
-def run_calls(path):
-    """Serve tool calls from the recorder. The console volume is never read in this mode."""
-    try:
-        if not stat.S_ISSOCK(os.lstat(path).st_mode):
-            raise ValueError("expected a private socket path")
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
-    with socketserver.UnixStreamServer(path, CallRequest) as server:
-        os.chmod(path, 0o600)
-        server.desk = CallDesk(os.path.join(DIODE_DIR, "calls.json"))
-        server.serve_forever()
+        return diode_calls.answered(name, command, text, files)
 
 
 if __name__ == "__main__":
     if call_socket := os.environ.get("DIODE_CALL_SOCKET"):
-        run_calls(call_socket)
+        # The console volume is never read in this mode.
+        desk = CallDesk(os.path.join(DIODE_DIR, "calls.json"))
+        with diode_calls.CallServer(call_socket, desk.answer) as call_server:
+            call_server.serve_forever()
     else:
         run_diode()

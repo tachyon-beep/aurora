@@ -77,7 +77,8 @@ def test_the_core_socket_carries_a_diode_answer(core_server, upstream, transcrip
         "tools": [{"type": "function", "function": {"name": "diode_fetch"}}],
     }
     assert "aurora_results" not in _post(core_server, request).text and not asked
-    monkeypatch.setattr(recorder_diode, "SOCKET", "/private/call.sock")
+    service = recorder_diode.SERVICES["diode_"]._replace(socket="/private/call.sock")
+    monkeypatch.setitem(recorder_diode.SERVICES, "diode_", service)
     message = _post(core_server, request).json()["choices"][0]["message"]
     assert message["aurora_results"] == {"c": {"text": "Noon."}}
     assert asked == [("diode_fetch", {"url": "https://example.org"})]

@@ -1,6 +1,8 @@
 # A diode answered through tool calls
 
-Approved by the operator on 2026-12-22 for solo runs, as an option.
+Approved by the operator on 2026-12-22 for solo runs, as an option. Extended the same day to the
+video service, which has its own socket, names (`video_*`) and garden page (`video.md`). Where this
+document says the diode, the same holds for the video service.
 
 ## Aim
 
@@ -52,7 +54,7 @@ with the reply. Hidden commands stay unlisted and their count is not published.
 
 ## Not included
 
-- `/video`, `/pump` and `/sense` keep their volumes. `/video` needs the same treatment before the
-  model sockets are the only two-way channel. The observer still reads the workspace mirror.
+- `/pump` and `/sense` keep their volumes. The pump has no network, and the agent can only read
+  `/sense`. The observer still reads the workspace mirror.
 - Scripts and pump entries cannot fetch. Each request needs a model turn.
 - Streamed replies and the other model sockets are not intercepted.

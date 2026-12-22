@@ -935,7 +935,12 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 spent = 0 if upstream_refused else None
             registry.settle(stream, ticket, spent)
 
-        if recorder_diode.SOCKET and stream == "core" and relayed is None and response_code == 200:
+        if (
+            recorder_diode.enabled()
+            and stream == "core"
+            and relayed is None
+            and response_code == 200
+        ):
             answered, log_data, changed = recorder_diode.attach(
                 req_data,
                 res_data,

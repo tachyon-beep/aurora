@@ -8,12 +8,12 @@ RUN pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/requ
 RUN groupadd --gid 65532 videouser \
     && useradd --create-home --uid 65532 --gid 65532 videouser
 
-COPY --chown=videouser:videouser media_link.py video.py /opt/video/
+COPY --chown=videouser:videouser media_link.py diode_calls.py video.py /opt/video/
 
 # Pre-create the shared /video mountpoint owned by uid 65532. Both this service
 # and the agent run as uid 65532 and write to it, and cap_drop:[ALL] +
 # no-new-privileges means neither can write a root-owned mount.
-RUN mkdir -p /diode_video && chown videouser:videouser /diode_video
+RUN mkdir -p /diode_video /video_call && chown videouser:videouser /diode_video /video_call
 RUN mkdir -p /video && chown videouser:videouser /video
 
 USER videouser

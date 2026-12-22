@@ -27,6 +27,7 @@ def create_run(run: Path, hosts: int, *, system_disk: Path = Path("/")) -> None:
     paths = [run / name / "data" for name in volume_images.names(hosts)] + [
         run / "sense",
         run / "diode_call",
+        run / "video_call",
         run / "diode_camera",
         run / "diode_video",
     ]
