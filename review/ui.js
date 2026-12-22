@@ -129,6 +129,7 @@ async function get(url, signal) {
     const problem = await response.json().catch(() => ({}));
     const messages = {
       edition_not_found: "That edition is unavailable. Open the latest edition to see the archive.",
+      resident_not_found: "There is no article at that address. Open the list of residents.",
       indexing: "The transcript index is being prepared. Try again in a moment.",
     };
     const message = messages[problem.error] || "The record could not be read (HTTP " + response.status + ").";
@@ -140,7 +141,7 @@ function localState() {
   const [raw, query = ""] = location.hash.slice(1).split("?");
   const [, id, section] = raw.split("/");
   const q = Object.fromEntries(new URLSearchParams(query));
-  let page = ["review", "press", "cameras"].includes(raw) ? raw : "fleet";
+  let page = ["review", "residents", "press", "cameras"].includes(raw) ? raw : "fleet";
   if (/^agent\/\d+(?:\/|$)/.test(raw)) page = "agent";
   if (page === "fleet" && q.blogPage) page = "press";
   if (solo()) {
@@ -197,6 +198,12 @@ function names(state) {
   home.textContent = solo() ? "Agent overview" : "Fleet overview";
   outputs.href = outputsLink();
   outputs.textContent = solo() ? "Outputs" : "Shared press";
+  // A saved run carries no setting, so its articles stay reachable.
+  const biographies = fleet.biographies ?? "parody",
+    residentsOption = document.querySelector('#scope [value="residents"]');
+  el("residents-link").hidden = residentsOption.hidden = biographies === "off";
+  el("residents-link").textContent = residentsOption.textContent =
+    biographies === "literal" ? "Past agents" : "Senior Residents";
   el("home-option").textContent = home.textContent;
   el("home-option").value = solo() ? "1" : "fleet";
   el("outputs-option").textContent = outputs.textContent;
@@ -216,7 +223,7 @@ function names(state) {
   }
   selector.value = state.page === "agent" ? String(state.agent)
     : state.page === "press" ? outputsLink().slice(1) : state.page;
-  for (const name of ["fleet", "review", "press", "cameras"])
+  for (const name of ["fleet", "review", "residents", "press", "cameras"])
     current(el(name + "-link"), state.page === name);
   if (solo()) current(home, state.page === "agent");
   const bar = el("sections"),
@@ -1366,12 +1373,14 @@ async function refresh(background = false) {
     const content = document.createDocumentFragment();
     const source = fleet.agents.find((a) => a.stage?.stats) || fleet.agents[0];
     let selected = null,
-      issue = null;
+      issue = null,
+      resident = "";
     if (s.page === "fleet") await fleetView(content, s, signal);
     if (s.page === "review") {
       issue = await get("/api/review" + params({ edition: s.q.edition }), signal);
       if (solo()) issue.earlier = await earlierDispatches(issue, signal);
     }
+    if (s.page === "residents") resident = await residentsView(content, s, signal);
     if (s.page === "agent") selected = await agentView(content, s, next, signal);
     if (s.page === "cameras") await cameraView(content, source, signal);
     if (s.page === "press" && source) {
@@ -1391,7 +1400,8 @@ async function refresh(background = false) {
     if (s.page === "review") {
       if (issue.selected && !s.q.edition) history.replaceState(null, "", issueLink(issue.selected));
       reviewView(content, issue);
-    } else if (selected)
+    } else if (resident) intro("Experiment", resident, "");
+    else if (selected)
       intro(
         solo() ? "Solo episode" : identity(selected),
         sectionLabels[s.section],

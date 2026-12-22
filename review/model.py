@@ -86,21 +86,29 @@ def review(windows, key):
         "required": ["section", "headline", "standfirst", "lead", "agents", "trends"],
         "additionalProperties": False,
     }
+    report, _ = ask(
+        instructions(len(windows)),
+        json.dumps(windows, ensure_ascii=False),
+        schema,
+        "life_review",
+        key,
+        12000,
+    )
+    if not _valid_report(report, {w["agent"] for w in windows}):
+        raise ValueError("Review did not cover the requested agents and trends")
+    return report
+
+
+def ask(instructions, evidence, schema, name, key, max_output_tokens):
+    """One paid call. Returns the parsed reply and its token usage."""
     body = {
         "model": MODEL,
         "reasoning": {"effort": EFFORT},
         "store": False,
-        "instructions": instructions(len(windows)),
-        "input": json.dumps(windows, ensure_ascii=False),
-        "max_output_tokens": 12000,
-        "text": {
-            "format": {
-                "type": "json_schema",
-                "name": "life_review",
-                "strict": True,
-                "schema": schema,
-            }
-        },
+        "instructions": instructions,
+        "input": evidence,
+        "max_output_tokens": max_output_tokens,
+        "text": {"format": {"type": "json_schema", "name": name, "strict": True, "schema": schema}},
     }
     req = urllib.request.Request(
         "https://api.openai.com/v1/responses",
@@ -116,7 +124,7 @@ def review(windows, key):
         data = json.loads(raw)
     if data.get("status") != "completed":
         raise ValueError("Incomplete review")
-    report = json.loads(
+    reply = json.loads(
         "".join(
             p["text"]
             for item in data["output"]
@@ -125,9 +133,8 @@ def review(windows, key):
             if p["type"] == "output_text"
         )
     )
-    if not _valid_report(report, {w["agent"] for w in windows}):
-        raise ValueError("Review did not cover the requested agents and trends")
-    return report
+    usage = data.get("usage") or {}
+    return reply, {k: int(usage.get(k) or 0) for k in ("input_tokens", "output_tokens")}
 
 
 def _valid_report(report, expected):

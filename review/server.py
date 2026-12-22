@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
 
-from review import cameras, editions
+from review import cameras, editions, residents
 from review.records import RecordResponse, Records
 
 ASSETS = {
@@ -29,6 +29,8 @@ ASSETS = {
     "/mark.svg": ("mark.svg", "image/svg+xml"),
     "/paper.js": ("paper.js", "text/javascript"),
     "/paper.css": ("paper.css", "text/css"),
+    "/residents.js": ("residents.js", "text/javascript"),
+    "/residents.css": ("residents.css", "text/css"),
     "/fleet.js": ("fleet.js", "text/javascript"),
     "/ui.js": ("ui.js", "text/javascript"),
 }
@@ -251,6 +253,16 @@ class Handler(BaseHTTPRequestHandler):
                     result = RecordResponse.json({"error": "edition_not_found"}, 404)
                 else:
                     result = RecordResponse.json(report | {"running": False, "error": None})
+            elif url.path == "/api/residents":
+                try:
+                    found = residents.read(
+                        residents.folder(self.server.report_path),
+                        params.get("id"),
+                    )
+                except FileNotFoundError:
+                    result = RecordResponse.json({"error": "resident_not_found"}, 404)
+                else:
+                    result = RecordResponse.json(found)
             elif match := AGENT_ROUTE.fullmatch(url.path):
                 result = self.server.records.get(int(match[1]), match[2], params)
             else:
@@ -327,14 +339,18 @@ def main():
     else:
         from review.live import LiveRecords
 
-        samples = None
+        report = args.report or Path("/editions/review.json")
+        samples = lives = None
+        if args.samples and residents.STYLE != "off":
+            from review.lives import LifeWriter
+
+            lives = LifeWriter(args.samples, residents.folder(report))
         if args.samples:
             from review.samples import SampleWriter
 
             samples = SampleWriter(args.samples)
-        records = fleet = LiveRecords(args.evidence, state, samples=samples)
+        records = fleet = LiveRecords(args.evidence, state, samples=samples, lives=lives)
         records.prepare()
-        report = args.report or Path("/editions/review.json")
     try:
         listener = (
             UnixObserverServer(str(args.socket), Handler)

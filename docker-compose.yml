@@ -385,6 +385,7 @@ services:
     environment:
       AURORA_RUN_ID: ${COMPOSE_PROJECT_NAME}
       AURORA_HOSTS: "1"
+      REVIEW_BIOGRAPHIES: ${REVIEW_BIOGRAPHIES:-off}
       HOST1_LLM_MODEL: ${HOST1_LLM_MODEL:-${LLM_MODEL:-}}
       HOST1_REASONING_EFFORT: ${REASONING_EFFORT:-}
       HOST1_STAGE_PUBLISH_BLOG: ${HOST1_STAGE_PUBLISH_BLOG:-${STAGE_PUBLISH_BLOG:-1}}
@@ -461,6 +462,7 @@ services:
     environment:
       AURORA_RUN_ID: ${COMPOSE_PROJECT_NAME}
       AURORA_HOSTS: "1"
+      REVIEW_BIOGRAPHIES: ${REVIEW_BIOGRAPHIES:-off}
     secrets: [review_key]
     volumes:
       - type: bind

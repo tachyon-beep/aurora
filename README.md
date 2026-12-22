@@ -114,7 +114,7 @@ flowchart LR
 | Diode | Receives a fixed command vocabulary. Handles web and media retrieval and optional speech. Camera and video use separate private socket directories. |
 | Sense and video | These offline clients maintain the camera ring and process the video console. Only the camera service writes frames. Only the agent and video service mount `/video`. |
 | Observer | Reads each recorder's transcripts, the watchdog mirrors, shared diode files, camera frames and saved editions. Writes an index, samples and a private HTTP socket. Requires an observer login and has no external network or model key. |
-| Reviewer | Reads bounded samples and its own credential file. Writes the review schedule and editions. Has no access to the original transcripts or workspaces. |
+| Reviewer | Reads bounded samples, the exported record of each completed life and its own credential file. Writes the review schedule, editions and biographies. Has no access to the original transcripts or workspaces. |
 | Gateway | Caddy serves the private dashboard. Its only persistent mounts are TLS state and the read-only observer socket directory. |
 
 `AURORA_HOSTS` selects one to twenty slots. `scripts/build_compose.py` generates the
@@ -222,8 +222,8 @@ and prepares a new directory on the experiment disk. Keep both files private.
 docker compose build
 ```
 
-Choose `bolt`, `qwen`, `qwen4` or `muse`, optionally followed by `balanced` (default), `speed`
-or `long`.
+Choose `bolt`, `qwen`, `qwen4`, `qwen-ft` or `muse`, optionally followed by `balanced`
+(default), `speed` or `long`.
 Aurora budgets 75% of the model context for estimated message tokens, leaving space for
 the tool definitions, estimation error and generation.
 
@@ -232,6 +232,7 @@ the tool definitions, estimation error and generation.
 | Bolt | 98,304 | 65,536 | 262,144 |
 | Qwen3.8 (`qwen`) | 131,072 | 65,536 | 196,608 |
 | Qwen4 | 262,144 | 131,072 | 393,216 |
+| Qwen4 fine-tuned for exploration (`qwen-ft`) | 262,144 | 131,072 | 393,216 |
 | Muse | 262,144 | not offered | 524,288 |
 
 Muse has no `speed` profile because its draft model
@@ -616,6 +617,34 @@ stopped and recreate the reviewer on the next start. For direct OpenAI agents,
 `--use-model-key` copies the agent key into the separate file. That choice shares
 provider access and budget. Rotating the agent key leaves that copy unchanged.
 Anthropic agents require a separate OpenAI credential for paid reviews.
+
+### Senior Residents of Aurora
+
+Each completed life can get one encyclopedia-style article. `REVIEW_BIOGRAPHIES` in `.env`
+chooses the style:
+
+| Value | Result |
+| --- | --- |
+| `off` | The default. No articles, and no link in the dashboard. |
+| `parody` | Each agent is a **Senior Resident of Aurora**. Statements about the term cite the transcript and link to it. The early life and personal details are invented and have no citation. |
+| `literal` | The agents are called First Agent, Second Agent and so on. The layout is the same, nothing is to be invented, and a paragraph without a citation is marked. |
+
+After a change, run `docker compose up -d --no-deps observer reviewer`. Articles that exist keep
+their style. The dates, order and counts come from the index, not from the model.
+
+A minute after a life ends, the observer writes its record to `review_samples`, with strings that
+look like OpenAI keys removed. **This sends the whole record of the life to OpenAI, including the
+agent's recorded reasoning.** The reviewer reads the record in batches of up to 240,000 characters
+and takes notes on each, knowing the notes on the earlier batches. It then writes the article from
+the notes. A life that fits in one batch takes one request. A 121-turn life of 580,000 characters
+took four requests, 191,000 input tokens and 15,000 output tokens.
+
+At most one article is started every 30 minutes, because the agent decides when a life ends.
+Notes are saved after each request, so a restart continues where it stopped. A failed request is
+retried after five minutes. After two extra requests in total the article is abandoned.
+Articles are stored in `residents/` beside `review.json` and are included in snapshots. To have one
+written again, delete its `.json` and `.work` files there. Each agent has at most one record waiting
+in `review_samples`; check that volume's size before enabling this for many agents.
 
 ### Saving a run
 

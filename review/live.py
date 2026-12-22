@@ -11,7 +11,7 @@ from pathlib import Path
 
 from aurora_history.sources import LIVE_NAME, DirectorySource
 from aurora_history.views_common import RevisionUnavailable, Snapshot, life_row
-from review import protocol
+from review import protocol, residents
 from review.records import RecordResponse, Records
 from review.samples import sources_active
 from stage import codewatch, data, server
@@ -104,7 +104,7 @@ def _lineage(runtime, work, now):
 
 
 class LiveRecords:
-    def __init__(self, root, state_dir, *, env=None, samples=None):
+    def __init__(self, root, state_dir, *, env=None, samples=None, lives=None):
         self.run_id, self.roster = roster(os.environ if env is None else env)
         self.root = Path(root).resolve()
         self.count = len(self.roster)
@@ -117,6 +117,7 @@ class LiveRecords:
         self.history.blog_enabled = {a["agent"]: a["blog_enabled"] for a in self.roster}
         self.edits = {n: codewatch.edit_state() for n in self.history.runtimes}
         self.samples = samples
+        self.lives = lives
         self._start_lock = threading.Lock()
         self._poller = None
         self._stopped = threading.Event()
@@ -144,6 +145,8 @@ class LiveRecords:
             )
         if self.samples and not self._stopped.is_set():
             self.samples.update(self)
+        if self.lives and not self._stopped.is_set():
+            self.lives.update(self)
 
     def _slot(self, agent):
         n = agent["agent"]
@@ -215,6 +218,7 @@ class LiveRecords:
         return {
             "mode": "live",
             "review_interval_minutes": protocol.REVIEW_INTERVAL_MINUTES,
+            "biographies": residents.STYLE,
             "run_id": self.run_id,
             "captured_at": captured or time.time(),
             "agents": agents,

@@ -250,8 +250,9 @@ def test_four_distinct_networks_and_no_public_broadcast():
 def test_reviewer_image_has_only_the_edition_writer_protocol_and_scheduler():
     text = _read("Dockerfile.reviewer")
     assert (
-        "COPY review/__init__.py review/protocol.py review/editions.py review/model.py review/reviewer.py ./review/"
+        "COPY review/__init__.py review/protocol.py review/editions.py review/model.py review/residents.py review/biographer.py review/reviewer.py ./review/"
         in text
     )
     assert "stage/" not in text and "aurora_history" not in text
     assert "review/model.py" not in _read("Dockerfile.observer")
+    assert "biographer" not in _read("Dockerfile.observer")

@@ -16,7 +16,7 @@ if __package__ in (None, ""):  # Invoked as python scripts/capture_observer.py.
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from aurora_history.sources import TOMBSTONE_PATTERN, tombstone_file
-from review import editions
+from review import editions, residents
 from review.live import LiveRecords
 
 
@@ -195,6 +195,7 @@ def capture(destination, *, freeze=False):
         latest = folder / "review.json"
         if latest.is_file(follow_symlinks=False):
             editions.copy_to(latest, temp / "review.json")
+        residents.copy_to(residents.folder(latest), temp / "residents")
     _projection(temp, project, agents)
     write_json(
         temp / "fleet.json",

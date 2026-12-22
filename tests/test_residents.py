@@ -1,0 +1,342 @@
+import json
+import subprocess
+import sys
+import time
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from aurora_history.fixtures import build_fixture
+from aurora_history.sources import DirectorySource
+from review import lives, model, protocol, residents, reviewer
+from review.records import Records
+from scripts import capture_observer
+from tests.test_history_site import CHROME
+from tests.test_review_ui import render
+
+NAME = "1-" + "a" * 16
+
+
+def article(**changes):
+    return {
+        "name": "Ada Socket",
+        "short_description": "Resident and tool maker",
+        "infobox": [{"label": "Born", "value": "In a tmpfs"}],
+        "lead": ["Ada Socket served as the 1st Senior Resident of Aurora."],
+        "sections": [
+            {
+                "heading": "Early life",
+                "level": 2,
+                "paragraphs": [{"text": "It was small.", "cites": []}],
+            },
+            {
+                "heading": "The <b>clock</b>",
+                "level": 3,
+                "paragraphs": [{"text": "It built a clock.", "cites": ["E2", "E999", "E2", "T2"]}],
+            },
+        ],
+        "categories": ["Clockmakers"],
+    } | changes
+
+
+def life(identity=NAME, chunks=("one",), **changes):
+    return {
+        "version": 1,
+        "run_id": "test",
+        "id": identity,
+        "agent": 1,
+        "model": "qwen4",
+        "ordinal": 1,
+        "began": 100.0,
+        "ended": 4000.0,
+        "ending": "declared",
+        "turns": 9,
+        "self_edits": 2,
+        "errors": 0,
+        "tools": {"done": 1},
+        "coverage": "all",
+        "chunks": list(chunks),
+        "refs": {"E2": {"key": "abc", "at": 200.0}, "T2": {"key": None, "at": 4000.0}},
+    } | changes
+
+
+@pytest.fixture
+def desk(tmp_path, monkeypatch):
+    """A reviewer whose paid calls are recorded and answered from a list."""
+    inputs, outputs = tmp_path / "samples", tmp_path / "editions"
+    inputs.mkdir()
+    outputs.mkdir()
+    (tmp_path / "key").write_text("fixture")
+    service = reviewer.Reviewer("test", 1, inputs, outputs, tmp_path / "key")
+    service.calls, service.fail = [], []
+
+    def ask(instructions, evidence, schema, name, key, limit):
+        service.calls.append((name, instructions, evidence))
+        if service.fail:
+            raise service.fail.pop()
+        usage = {"input_tokens": 10, "output_tokens": 1}
+        if name == "life_notes":
+            return {"items": [{"title": f"n{len(service.calls)}"}], "called_itself": ""}, usage
+        return article(), usage
+
+    monkeypatch.setattr(model, "ask", ask)
+    service.put = lambda message: protocol.publish(
+        residents.evidence_path(inputs, message["id"]), message, residents.EVIDENCE_BYTES
+    )
+    service.folder = outputs / "residents"
+    return service
+
+
+def test_a_short_life_takes_one_call_and_unknown_citations_are_dropped(desk):
+    assert not desk.biography(1000)
+    desk.put(life())
+    assert desk.biography(1000)
+    saved = residents.read(desk.folder, NAME)["article"]
+    assert saved["sections"][1]["paragraphs"][0]["cites"] == [1, 2]
+    assert [(r["kind"], r["key"]) for r in saved["references"]] == [
+        ("exchange", "abc"),
+        ("farewell", None),
+    ]
+    assert saved["ordinal"] == 1 and saved["model"] == "qwen4"
+    assert not desk.biography(99999) and len(desk.calls) == 1
+
+
+def test_the_setting_chooses_the_style_and_written_articles_keep_theirs(desk, monkeypatch):
+    desk.put(life())
+    desk.biography(1000)
+    monkeypatch.setattr(residents, "STYLE", "literal")
+    second = "1-" + "b" * 16
+    desk.put(life(second, ordinal=2, began=4000.0, ended=9000.0, chunks=["one", "two"]))
+    assert [desk.biography(9000 + n) for n in range(4)] == [False, False, True, False]
+    parody, literal = desk.calls[0][1], desk.calls[-1][1]
+    assert "Senior Resident of Aurora" in parody and "Invent nothing" not in parody
+    assert "Second Agent" in literal and "parody" not in literal
+    assert all("parody" not in c[1] for c in desk.calls[1:3])
+    found = residents.read(desk.folder, second)
+    assert found["literal"] and found["article"]["name"] == "Second Agent"
+    first = residents.read(desk.folder, NAME)["article"]
+    assert not first["literal"] and first["name"] == "Ada Socket"
+    monkeypatch.setattr(residents, "STYLE", "off")
+    assert residents.read(desk.folder)["literal"]
+
+
+def test_an_unknown_style_is_refused():
+    run = subprocess.run(
+        [sys.executable, "-B", "-c", "import review.residents"],
+        env={"REVIEW_BIOGRAPHIES": "yes"},
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode and "off, parody or literal" in run.stderr
+
+
+def test_the_setting_reaches_both_services_and_defaults_to_off():
+    compose = (Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text()
+    assert compose.count("REVIEW_BIOGRAPHIES: ${REVIEW_BIOGRAPHIES:-off}") == 2
+
+
+def test_agent_names():
+    names = [residents.agent_name(n) for n in (1, 10, 11, 22)]
+    assert names == ["First Agent", "Tenth Agent", "11th Agent", "22nd Agent"]
+
+
+def test_a_long_life_is_annotated_in_parts_that_know_the_earlier_notes(desk):
+    desk.put(life(chunks=["one", "two", "three"]))
+    assert [desk.biography(1000 + n) for n in range(4)] == [False, False, False, True]
+    assert [c[0] for c in desk.calls] == ["life_notes"] * 3 + ["life_article"]
+    third = json.loads(desk.calls[2][2])
+    assert third["records"] == "three" and len(third["earlier_notes"]) == 2
+    assert "part 3 of 3" in desk.calls[2][1]
+    final = json.loads(desk.calls[3][2])
+    assert len(final["research_notes"]) == 3 and "records" not in final
+    saved = residents.read(desk.folder, NAME)["article"]
+    assert saved["usage"] == {"input_tokens": 40, "output_tokens": 4}
+
+
+def test_work_resumes_after_a_restart_and_failed_calls_are_bounded(desk):
+    desk.put(life(chunks=["one", "two"]))
+    assert not desk.biography(1000)
+    again = reviewer.Reviewer("test", 1, desk.inputs, desk.outputs, desk.secret)
+    desk.fail = [OSError()]
+    with pytest.raises(OSError):
+        again.biography(1001)
+    assert not again.biography(1002) and len(desk.calls) == 2
+    assert not again.biography(1400)
+    assert again.biography(1401) and len(desk.calls) == 4
+
+    other = "1-" + "b" * 16
+    desk.put(life(other))
+    desk.fail = [OSError() for _ in range(9)]
+    now = 9000
+    for _ in range(12):
+        with pytest.raises((OSError, RuntimeError)):
+            assert desk.biography(now)
+            break
+        now += reviewer.RETRY_DELAY
+        if residents.finished(desk.folder, other):
+            break
+    assert len(desk.calls) == 4 + 1 + reviewer.SPARE_CALLS
+    assert not desk.biography(now + 1)
+
+
+def test_frequent_endings_cannot_multiply_the_cost(desk):
+    names = [f"1-{n:016x}" for n in range(6)]
+    for name in names:
+        desk.put(life(name))
+    done = [now for now in range(1000, 1000 + 2 * 3600, 5) if desk.biography(now)]
+    assert len(done) == 4 and all(b - a >= 1800 for a, b in zip(done, done[1:]))
+
+
+def test_no_key_or_evidence_from_another_run_makes_no_call(desk):
+    desk.put(life(run_id="other"))
+    with pytest.raises(ValueError):
+        desk.biography(1000)
+    desk.put(life())
+    desk.secret.write_text("")
+    assert not desk.biography(1000)
+    assert not desk.calls
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"chunks": []},
+        {"chunks": ["x" * (residents.CHUNK_CHARS + 1)]},
+        {"agent": 2},
+        {"ended": float("inf")},
+        {"refs": {"L": {"key": None, "at": None}}},
+        {"extra": 1},
+        {"turns": True},
+    ],
+)
+def test_malformed_evidence_is_refused(change):
+    assert residents.valid_evidence(life(), "test", NAME)
+    assert not residents.valid_evidence(life(**change), "test", NAME)
+
+
+def test_the_predecessor_is_named_to_the_writer(desk):
+    desk.put(life())
+    desk.biography(1000)
+    second = "1-" + "b" * 16
+    desk.put(life(second, ordinal=2, began=4000.0, ended=9000.0))
+    desk.biography(9100)
+    assert json.loads(desk.calls[1][2])["facts"]["predecessor"]["name"] == "Ada Socket"
+    assert "the 2nd Senior Resident of Aurora" in desk.calls[1][1]
+
+
+@pytest.mark.parametrize(
+    "n, word", [(1, "1st"), (2, "2nd"), (11, "11th"), (23, "23rd"), (112, "112th")]
+)
+def test_ordinals(n, word):
+    assert residents.ordinal(n) == word
+
+
+def test_the_observer_hands_over_each_completed_life_once(tmp_path):
+    fixture = build_fixture(tmp_path / "evidence")
+    records = Records(
+        tmp_path,
+        tmp_path / "state",
+        1,
+        source_factory=lambda n: DirectorySource(fixture.transcripts, fixture.telemetry),
+    )
+    records.prepare()
+
+    class Live:
+        run_id = "test"
+        roster = [{"agent": 1, "model": "qwen4"}]
+        history = records
+
+    samples, folder = tmp_path / "samples", tmp_path / "residents"
+    samples.mkdir()
+    folder.mkdir()
+    writer = lives.LifeWriter(samples, folder)
+    seen = []
+    for _ in range(10):
+        writer.update(Live)
+        writer.update(Live)
+        waiting = residents.pending(samples)
+        if not waiting:
+            break
+        ((name, path),) = waiting.items()
+        message = protocol.read_json(path, residents.EVIDENCE_BYTES)
+        assert residents.valid_evidence(message, "test", name)
+        assert any(ref["key"] for ref in message["refs"].values())
+        seen.append((message["ordinal"], name))
+        (folder / f"{name}.json").write_text("{}")
+    assert [n for n, _ in seen] == sorted({n for n, _ in seen}) and seen
+    with closing(records.runtimes[1].store.connect()) as conn:
+        ended = conn.execute(
+            "SELECT count(*) FROM lives WHERE rev=(SELECT max(rev) FROM lives)"
+            " AND end_label IS NOT NULL AND turns>0"
+        ).fetchone()[0]
+    assert len(seen) == ended
+
+
+def test_credentials_are_removed_from_the_evidence():
+    assert lives._KEY.sub("[redacted]", "a sk-proj-" + "x" * 30 + " b") == "a [redacted] b"
+
+
+def test_a_snapshot_copies_articles_and_not_work_in_progress(tmp_path):
+    folder = tmp_path / "residents"
+    folder.mkdir()
+    (folder / f"{NAME}.json").write_text("{}")
+    (folder / f"{NAME}.work").write_text("{}")
+    residents.copy_to(folder, tmp_path / "copy")
+    assert sorted(p.name for p in (tmp_path / "copy").iterdir()) == [
+        f"{NAME}.json",
+    ]
+    assert capture_observer.residents is residents
+
+
+def test_the_api_lists_articles_and_refuses_unknown_ones(desk):
+    assert residents.read(desk.folder)["residents"] == []
+    desk.put(life())
+    desk.biography(time.time())
+    listed = residents.read(desk.folder)
+    assert listed["article"] is None and listed["residents"][0]["name"] == "Ada Socket"
+    for name in ("1-" + "b" * 16, "../key"):
+        with pytest.raises(FileNotFoundError):
+            residents.read(desk.folder, name)
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+@pytest.mark.parametrize("selected", [False, True])
+@pytest.mark.parametrize("literal", [False, True])
+def test_the_encyclopedia_pages(tmp_path, desk, selected, literal, monkeypatch):
+    monkeypatch.setattr(residents, "STYLE", "literal" if literal else "parody")
+    desk.put(life())
+    desk.biography(1000)
+    data = residents.read(desk.folder, NAME if selected else None)
+    script = f"""
+    const residentData = {json.dumps(data)};
+    window.fetch = async (url) => {{
+      if (url === "/api/fleet") return Response.json({{mode: "live",
+        biographies: "{residents.STYLE}", agents: [
+        {{agent: 1, model: "qwen4", solo: true, stage: {{stats: {{incarnation: 2}}}}}}]}});
+      if (url.startsWith("/api/residents")) return Response.json(residentData);
+      return Response.json({{}});
+    }};
+    """
+    out = tmp_path / "page"
+    out.mkdir()
+    dom = render(out, "#residents" + (f"?id={NAME}" if selected else ""), script)
+    body = dom.split("<body", 1)[1].split("<script", 1)[0]
+    assert (
+        "Records unavailable" not in body and ("First Agent" if literal else "Ada Socket") in body
+    )
+    if literal:
+        for word in ("Senior Residents", "Office", "portrait", "invented", "Incumbent"):
+            assert word not in body
+        assert ("[no reference]" in body) == selected
+        assert ">Past agents</a>" in body
+        return
+    if selected:
+        assert "<b>Ada Socket</b> served as the 1st" in body
+        assert "&lt;b&gt;clock&lt;/b&gt;" in body
+        assert 'href="#agent/1/history?timeline=1&amp;key=abc"' in body
+        assert "Office established" in body and "Personal details are invented" in body
+    else:
+        assert "List of Senior Residents of Aurora" in body and "Incumbent" in body
+        assert f'href="#residents?id={NAME}"' in body
