@@ -81,15 +81,22 @@ def sampled_life():
         "at": "2026-12-18",
         "speech": "Hello",
         "actions": [],
-        "provider_summary": "",
-        "preceding_tool_results": [],
+        "new": True,
+        "reasoning": "",
         "error": False,
     }
-    return {"number": 1, "status": "current", "turns": 1, "tool_counts": {}, "sample": [row]}
+    return {
+        "number": 1,
+        "status": "current",
+        "turns": 1,
+        "new_turns": 1,
+        "tool_counts": {},
+        "sample": [row],
+    }
 
 
 def write_sample(service, now, *, cursor=1, project="test"):
-    base = {"version": 1, "run_id": project}
+    base = {"version": protocol.VERSION, "run_id": project}
     protocol.publish(service.inputs / "heartbeat.json", base | {"at": now})
     life = sampled_life()
     windows = [{"agent": 1, "lives": [life], "coverage_notes": []}]
@@ -105,7 +112,7 @@ def test_interrupted_review_retains_last_good_edition_and_wont_repeat_after_rest
     service = setup_review(tmp_path)
     calls = []
 
-    def review(windows, key, cutoff):
+    def review(windows, key, cutoff, previous):
         assert key == "fixture"
         assert not service.tick(cutoff)
         calls.append(cutoff)
@@ -170,7 +177,7 @@ def test_schedule_requires_fresh_matching_evidence(tmp_path, monkeypatch, condit
     elif condition == "wrong_count":
         data["windows"].append(data["windows"][0])
     elif condition == "bad_version":
-        data["version"] = 2
+        data["version"] = protocol.VERSION - 1
     elif condition == "no_samples":
         data["windows"][0]["lives"] = []
     protocol.publish(path, data)
@@ -205,7 +212,7 @@ def test_only_live_pair_publishes_indexed_excerpts(tmp_path, monkeypatch, agent,
         "stream": "core",
         "request": {"messages": [], "tools": [{"name": "fixture"}]},
         "response": {
-            "choices": [{"message": {"content": "Hello", "reasoning_content": "private"}}]
+            "choices": [{"message": {"content": "Hello", "reasoning_content": "I will say hello"}}]
         },
     }
     source.live.write_text(json.dumps(entry) + "\n")
@@ -231,10 +238,10 @@ def test_only_live_pair_publishes_indexed_excerpts(tmp_path, monkeypatch, agent,
     assert path.exists() == (agent and recorder)
     assert (service.inputs / "heartbeat.json").exists() == (agent and recorder)
     if agent and recorder:
-        assert "private" not in path.read_text()
         message = protocol.read_json(path)
         assert protocol.validate_sample(message, "test", 1, time.time())
         assert message["windows"][0]["lives"][0]["sample"][0]["speech"] == "Hello"
+        assert message["windows"][0]["lives"][0]["sample"][0]["reasoning"] == "I will say hello"
         (source.transcripts / ".recorder-alive").unlink()
         store.refresh()
         assert not (service.inputs / "heartbeat.json").exists()
@@ -245,9 +252,11 @@ def test_only_live_pair_publishes_indexed_excerpts(tmp_path, monkeypatch, agent,
     "patch",
     [
         {"unexpected": "extra"},
-        {"speech": "x" * 351},
-        {"actions": [["call", "arg"]] * 5},
-        {"preceding_tool_results": ["ok"] * 4},
+        {"speech": "x" * 601},
+        {"reasoning": "x" * 1201},
+        {"actions": [{"tool": "t", "arguments": "", "result": None}] * 5},
+        {"actions": [{"tool": "t", "arguments": "", "result": "x" * 501}]},
+        {"new": 1},
         {"error": 1},
         {"at": ""},
     ],
@@ -280,7 +289,7 @@ def test_drifting_sample_clock_after_observer_restart_keeps_review_on_time(tmp_p
     service = setup_review(tmp_path)
     calls = []
 
-    def review(windows, key, cutoff):
+    def review(windows, key, cutoff, previous):
         calls.append(cutoff)
         return {"cutoff": cutoff}
 
@@ -289,7 +298,7 @@ def test_drifting_sample_clock_after_observer_restart_keeps_review_on_time(tmp_p
     monkeypatch.setattr(
         samples,
         "_window",
-        lambda runtime, now: (
+        lambda runtime, now, since, count: (
             {"agent": 1, "lives": [sampled_life()], "coverage_notes": []},
             int(now),
         ),
@@ -305,12 +314,61 @@ def test_drifting_sample_clock_after_observer_restart_keeps_review_on_time(tmp_p
     assert 1900 - samples.SAMPLE_INTERVAL <= calls[1] <= 1900
 
 
+def test_the_next_edition_reads_mostly_new_turns_and_receives_the_last_report(
+    tmp_path, monkeypatch
+):
+    service = setup_review(tmp_path)
+    source = live.source_at(tmp_path, 1)
+    source.transcripts.mkdir(parents=True)
+    source.tombstones.mkdir(parents=True)
+    messages, lines = [{"role": "user", "content": "Begin."}], []
+    for n in range(60):
+        call = {"id": f"c{n}", "function": {"name": "run_command", "arguments": f'{{"n": {n}}}'}}
+        reply = {"role": "assistant", "content": "", "tool_calls": [call]}
+        row = {
+            "timestamp": f"2026-11-01T00:{n:02d}:00Z",
+            "stream": "core",
+            "request": {"messages": list(messages), "tools": [{"name": "run_command"}]},
+            "response": {"choices": [{"message": reply | {"reasoning_content": f"Aim {n}"}}]},
+        }
+        lines.append(json.dumps(row) + "\n")
+        messages += [reply, {"role": "tool", "tool_call_id": f"c{n}", "content": f"result {n}"}]
+    source.live.write_text("".join(lines))
+    records = live.Records(
+        tmp_path, tmp_path / "index", 1, source_factory=lambda n: live.source_at(tmp_path, n)
+    )
+    records.prepare()
+    runtime = records.runtimes[1]
+    now = time.time()
+    first, cursor = samples._window(runtime, now)
+    (life,) = first["lives"]
+    assert len(life["sample"]) == 24 and life["new_turns"] == 60
+    assert life["sample"][5]["reasoning"].startswith("Aim ")
+    number = life["sample"][5]["reasoning"].split()[1]
+    assert life["sample"][5]["actions"][0]["result"] == f"result {number}"
+
+    since = live.data.parse_epoch("2026-11-01T00:49:00Z")
+    (life,) = samples._window(runtime, now, since)[0]["lives"]
+    assert life["new_turns"] == 10
+    assert [row["new"] for row in life["sample"]] == [False] * 14 + [True] * 10
+    (life,) = samples._window(runtime, now, now)[0]["lives"]
+    assert life["new_turns"] == 0 and len(life["sample"]) == protocol.REPORTED_TURNS
+
+    message = {"version": protocol.VERSION, "run_id": "test", "cutoff": now}
+    message |= {"windows": [first], "cursors": [cursor]}
+    assert protocol.validate_sample(message, "test", 1, now)
+    editions.publish(service.outputs / "review.json", {"cutoff": since, "run_id": "test"})
+    writer = samples.SampleWriter(service.inputs, service.outputs / "review.json")
+    assert writer._last_cutoff("test") == since and writer._last_cutoff("other") is None
+    assert service._last_edition(service.outputs / "review.json")["cutoff"] == since
+
+
 def test_failed_slot_does_not_hold_the_first_edition_forever(tmp_path, monkeypatch):
     service = setup_review(tmp_path)
     writer = samples.SampleWriter(service.inputs)
     fleet = stub_fleet(2)
 
-    def window(runtime, now):
+    def window(runtime, now, since, count):
         if runtime.n == 1:
             raise LookupError("rotating")
         return {"agent": runtime.n, "lives": [sampled_life()], "coverage_notes": []}, 1
@@ -389,7 +447,9 @@ def test_stopping_observer_removes_socket_and_reviewer_heartbeat(tmp_path):
 def test_six_hour_review_interval_uses_last_persisted_attempt(tmp_path, monkeypatch):
     service = setup_review(tmp_path)
     monkeypatch.setattr(protocol, "INTERVAL", 6 * 3600)
-    monkeypatch.setattr(model, "compose_report", lambda windows, key, cutoff: {"cutoff": cutoff})
+    monkeypatch.setattr(
+        model, "compose_report", lambda windows, key, cutoff, previous: {"cutoff": cutoff}
+    )
     write_sample(service, 100)
     assert service.tick(100)
     due = 100 + 6 * 3600

@@ -163,7 +163,7 @@ root = Path("/tmp")
 key = root / "key"
 key.write_text("offline")
 calls = []
-def stub(windows, credential, cutoff):
+def stub(windows, credential, cutoff, previous=None):
     assert len(windows) == count and credential == "offline"
     calls.append(cutoff)
     if len(calls) > 1:

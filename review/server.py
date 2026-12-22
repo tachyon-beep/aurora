@@ -355,7 +355,7 @@ def main():
         if args.samples:
             from review.samples import SampleWriter
 
-            samples = SampleWriter(args.samples)
+            samples = SampleWriter(args.samples, report)
         records = fleet = LiveRecords(args.evidence, state, samples=samples, lives=lives)
         records.prepare()
     try:

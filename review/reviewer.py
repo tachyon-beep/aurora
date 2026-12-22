@@ -51,7 +51,7 @@ class Reviewer:
         else:
             if (
                 old.get("run_id") != self.run_id
-                or old.get("version") != protocol.VERSION
+                or old.get("version") != protocol.STATE_VERSION
                 or not protocol.valid_cursors(old.get("cursors"), self.count)
                 or not protocol.fresh(old.get("attempted"), now, 1e11)
                 or not protocol.fresh(old.get("cutoff"), old["attempted"], protocol.SAMPLE_AGE)
@@ -87,7 +87,7 @@ class Reviewer:
         protocol.publish(
             state,
             {
-                "version": protocol.VERSION,
+                "version": protocol.STATE_VERSION,
                 "run_id": self.run_id,
                 "attempted": now,
                 "cutoff": sample["cutoff"],
@@ -95,9 +95,18 @@ class Reviewer:
             },
             durable=True,
         )
-        result = model.compose_report(sample["windows"], key, sample["cutoff"])
+        previous = self._last_edition(report)
+        result = model.compose_report(sample["windows"], key, sample["cutoff"], previous)
         editions.publish(report, result | {"run_id": self.run_id})
         return True
+
+    def _last_edition(self, path):
+        """The newest edition of this run, so that the next one can continue from it."""
+        try:
+            edition = editions.read(path)["report"]
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+        return edition if edition and edition.get("run_id") == self.run_id else None
 
     def biography(self, now=None):
         """Make at most one paid call towards the article on one completed life."""

@@ -54,6 +54,30 @@ function sampling(agents) {
   return sum("sampled") + " of " + sum("turns") + " turns sampled";
 }
 
+const aimStatus = {
+  achieved: "Achieved",
+  partly: "Partly",
+  failed: "Did not work",
+  ongoing: "Still going",
+  unclear: "Unclear",
+};
+function intentions(parent, a) {
+  if (!a.intent?.length) return;
+  const box = add(parent, "section", "", "aims");
+  add(box, "h2", "Intended and happened");
+  for (const aim of a.intent) {
+    const row = add(box, "div", "", "aim");
+    add(row, "strong", aimStatus[aim.status] || "Unclear", "aim-status aim-" + aim.status);
+    const text = add(row, "dl");
+    add(text, "dt", "Intended");
+    add(text, "dd", aim.intended);
+    add(text, "dt", "Happened");
+    const outcome = add(text, "dd", aim.happened + " ");
+    if (aim.evidence_at)
+      link(outcome, "See the turn", href(a.agent, "activity", { at: aim.evidence_at, stream: "core" }));
+  }
+}
+
 function newspaperHeading(parent, count, when, serial, current) {
   const head = add(parent, "div", "", "paper-head");
   const left = add(head, "div");
@@ -97,6 +121,7 @@ function dispatch(parent, a, commonNotes, edition = null) {
   const details = add(story, "details");
   add(details, "summary", (a.brief ? "Observation" : "Sources") + " · " + sampling([a]));
   if (a.brief) add(details, "p", a.paragraph);
+  if (!solo()) intentions(details, a);
   for (const l of a.lives || []) {
     add(
       details,
@@ -109,7 +134,10 @@ function dispatch(parent, a, commonNotes, edition = null) {
         number(l.sampled) +
         "/" +
         number(l.turns) +
-        " sampled",
+        " sampled" +
+        (l.new_turns == null || l.new_turns === l.turns
+          ? ""
+          : " · " + number(l.new_turns) + " new since the last edition"),
       "source-note",
     );
   }
@@ -122,6 +150,7 @@ function dispatch(parent, a, commonNotes, edition = null) {
       "Supporting exchange",
       href(a.agent, "activity", { at: a.evidence_at, stream: "core" }),
     );
+  link(nav, "Read the life", href(a.agent, "read"));
   link(nav, "Full transcript", href(a.agent, "activity"));
 }
 
@@ -171,6 +200,7 @@ function reviewView(view, data) {
   add(lead, "div", [r.model, r.effort + " reasoning", sampling(r.agents)].join("  ·  "), "byline");
   const copy = add(lead, "div", "", "copy");
   for (const text of r.lead || r.trends) add(copy, "p", text);
+  if (solo()) intentions(lead, r.agents[0]);
   if (r.lead) {
     const full = add(lead, "details", "", "sources");
     add(full, "summary", "Read Astra’s full overview");

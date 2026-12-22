@@ -28,7 +28,7 @@ def generate(snapshot, key_file=None):
             try:
                 root = snapshot / f"agent-{agent}"
                 source = DirectorySource(root / "transcripts", root / "telemetry")
-                return host_window(source, agent, cutoff)
+                return host_window(source, agent, cutoff, len(agents))
             except (RuntimeError, SourceUnavailable):
                 if attempt:
                     return {

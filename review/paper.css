@@ -449,3 +449,46 @@ body[data-page="review"] .mast {
     print-color-adjust: exact;
   }
 }
+
+.aims {
+  border-top: 1px solid var(--faint);
+  margin-top: 24px;
+  padding-top: 14px;
+}
+.aims h2 {
+  font: bold 24px/1.2 var(--roman);
+  margin: 0 0 6px;
+}
+.aim {
+  display: grid;
+  grid-template-columns: 118px minmax(0, 1fr);
+  gap: 4px 16px;
+  padding: 12px 0;
+}
+.aim + .aim {
+  border-top: 1px solid var(--faint);
+}
+.aim-status {
+  font: 700 14px/1.6 var(--sans);
+}
+.aim-achieved {
+  color: #1c5c3b;
+}
+.aim-failed {
+  color: var(--red);
+}
+.aim dl {
+  margin: 0;
+}
+.aim dt {
+  font: 700 13px/1.5 var(--sans);
+  color: var(--dim);
+}
+.aim dd {
+  margin: 0 0 6px;
+}
+@media (max-width: 640px) {
+  .aim {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

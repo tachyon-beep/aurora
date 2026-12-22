@@ -488,3 +488,30 @@ def test_reading_page_shows_recorded_text_as_data_and_folds_long_text(tmp_path, 
     assert "First 200 of 9,000 characters" in body
     assert 'data-folded="1"' in body and 'data-opened="1"' in body
     assert 'data-wide="0"' in body
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+@pytest.mark.parametrize("size", ["1440,900", "390,844"])
+def test_newspaper_sets_what_was_intended_beside_what_happened(tmp_path, size):
+    script = """
+    window.fetch = async (url) => {
+      if (url === "/api/fleet") return Response.json({mode: "live", run_id: "run",
+        agents: [{agent: 1, model: "bolt", solo: true, stage: {stats: {}}}]});
+      return Response.json({editions: ["1000000"], selected: "1000000", report: {
+        cutoff: 1, model: "astra", effort: "medium", section: "Tides", headline: "A clock",
+        standfirst: "It ticks.", lead: ["One.", "Two."], trends: ["Three.", "Four."],
+        agents: [{agent: 1, headline: "Clock", brief: "Built.", paragraph: "Long.",
+          evidence_at: null, lives: [{number: 1, status: "current", turns: 40, sampled: 24,
+          new_turns: 12}], intent: [
+            {intended: "Build <b>a clock</b>", happened: "It ran", status: "achieved",
+              evidence_at: "2026-12-20T10:00:00+00:00"},
+            {intended: "Sync the time", happened: "No network", status: "failed",
+              evidence_at: null}]}]}});
+    };
+    """
+    dom = render(tmp_path, "#review", script, size=size)
+    aims = dom.split('class="aims"', 1)[1].split("</section>", 1)[0]
+    assert "Build &lt;b&gt;a clock&lt;/b&gt;" in aims and "It ran" in aims
+    assert "Achieved" in aims and "Did not work" in aims
+    assert aims.count("See the turn") == 1
+    assert "12 new since the last edition" in dom

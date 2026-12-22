@@ -11,10 +11,11 @@ from aurora_history.views_common import (
     RevisionUnavailable,
     Snapshot,
     SourceFailed,
+    call_result,
     raw_line,
 )
-from review import protocol
-from review.evidence import excerpt, observation, sample
+from review import editions, protocol
+from review.evidence import attach_results, choose, excerpt, observation
 
 # Generate more often than the sample expiry. A restarter can miss a paid
 # interval if the sample clock and the reviewer's persisted timer drift apart.
@@ -35,8 +36,17 @@ SAMPLE_ERRORS = (
 )
 
 
-def _window(runtime, cutoff):
-    """Select the same evenly spaced core exchanges as a frozen review, including retries."""
+def _observed(runtime, conn, snap, life_ix, seq, new, limits):
+    item, _, ids = observation(json.loads(raw_line(runtime, conn, seq)), limits)
+    calls = conn.execute("SELECT * FROM calls WHERE seq=?", (seq,)).fetchall()
+    texts = {call["call_id"]: call_result(snap, call, life_ix)[1] for call in calls}
+    attach_results(item, ids, texts, limits)
+    return item | {"new": new}
+
+
+def _window(runtime, cutoff, since=None, count=1):
+    """Select core exchanges, retries included, mostly from after the last edition's cutoff."""
+    limits = protocol.limits(count)
     lives = []
     warnings = set()
     cursor = 0
@@ -50,10 +60,10 @@ def _window(runtime, cutoff):
             where = """FROM placement p JOIN entries e ON e.seq=p.seq
                        WHERE p.rev=? AND p.life_ix=? AND e.stream='core' AND e.epoch<=?
                        AND e.seq<=?"""
-            seqs = [
-                r[0]
-                for r in conn.execute("SELECT e.seq " + where + " ORDER BY e.epoch,e.seq", args)
-            ]
+            order = " ORDER BY e.epoch,e.seq"
+            found = conn.execute("SELECT e.seq,e.epoch " + where + order, args).fetchall()
+            seqs = [r[0] for r in found]
+            new = len(seqs) if since is None else sum(r[1] > since for r in found)
             cursor = max(cursor, max(seqs, default=0))
             counts = conn.execute(
                 """SELECT substr(name,1,64),count(*) AS uses FROM calls WHERE seq IN
@@ -68,8 +78,10 @@ def _window(runtime, cutoff):
                 "status": "current" if current else "completed",
                 "turns": len(seqs),
                 "tool_counts": {excerpt(name, 64): total for name, total in counts},
+                "new_turns": new,
                 "sample": [
-                    observation(json.loads(raw_line(runtime, conn, n)))[0] for n in sample(seqs)
+                    _observed(runtime, conn, snap, row["ix"], seqs[n], n >= len(seqs) - new, limits)
+                    for n in choose(len(seqs), None if since is None else new, limits["turns"])
                 ],
             }
             if not current:
@@ -96,8 +108,9 @@ def sources_active(source, now):
 
 
 class SampleWriter:
-    def __init__(self, folder):
+    def __init__(self, folder, report=None):
         self.folder = folder
+        self.report = report
         self.next_sample = 0
         self.first_evidence = None
 
@@ -110,6 +123,16 @@ class SampleWriter:
         except SAMPLE_ERRORS as exc:
             # Index refresh must continue if sampling or publication fails.
             print(f"Review sample deferred ({type(exc).__name__})", file=sys.stderr, flush=True)
+
+    def _last_cutoff(self, run_id):
+        """When the newest saved edition of this run stopped reading, or None before the first."""
+        if self.report is None:
+            return None
+        try:
+            report = editions.read(self.report)["report"]
+        except (OSError, ValueError, TypeError, AttributeError):
+            return None
+        return report["cutoff"] if report and report.get("run_id") == run_id else None
 
     def _publish(self, live, now):
         pulse = self.folder / "heartbeat.json"
@@ -128,13 +151,14 @@ class SampleWriter:
         if now < self.next_sample:
             return
         self.next_sample = now + 15
+        since = self._last_cutoff(live.run_id)
         windows = []
         cursors = []
         for runtime in live.history.runtimes.values():
             window, cursor = None, 0
             if runtime in online:
                 try:
-                    window, cursor = _window(runtime, now)
+                    window, cursor = _window(runtime, now, since, live.count)
                 except SAMPLE_ERRORS:
                     # A rotation during sampling must not discard the other slots.
                     pass

@@ -11,19 +11,25 @@ from pathlib import Path
 
 from aurora_history.indexer import tombstone_epoch
 from aurora_history.sources import MAX_LINE_BYTES
+from review import protocol
 from stage.data import parse_epoch
 
 
-def excerpt(text, limit):
+def excerpt(text, limit, tail=0):
+    """The start of a text on one line, with the last ``tail`` characters when it is cut."""
     clean = re.sub(r"sk-(?:proj-)?[A-Za-z0-9_-]{20,}", "[redacted]", str(text or ""))
-    return " ".join(clean.split())[:limit]
+    clean = " ".join(clean.split())
+    if len(clean) <= limit or not tail:
+        return clean[:limit]
+    return clean[: limit - tail - 3] + " … " + clean[-tail:]
 
 
-def observation(row):
+def observation(row, limits):
+    """One exchange, its call counts and the ids of the shown actions, whose results come later."""
     reply = row.get("response") or {}
     choices = reply.get("choices") or []
     msg = choices[0].get("message", {}) if choices else {}
-    actions = []
+    actions, ids = [], []
     counts = Counter()
     for call in msg.get("tool_calls") or []:
         fn = call.get("function") or {}
@@ -31,29 +37,69 @@ def observation(row):
         if not name:
             continue
         counts[name] += 1
-        if len(actions) < 4:
-            actions.append([name, excerpt(fn.get("arguments"), 160)])
-    results = []
+        if len(actions) < protocol.ACTIONS:
+            arguments = excerpt(fn.get("arguments"), limits["arguments"])
+            actions.append({"tool": name, "arguments": arguments, "result": None})
+            ids.append(call.get("id"))
+    # A plan opens a train of thought and a decision closes it, so keep both ends.
+    thought = msg.get("reasoning_content") or msg.get("reasoning") or msg.get("reasoning_summary")
+    return (
+        {
+            "at": row["timestamp"],
+            "new": True,
+            "reasoning": excerpt(thought, limits["reasoning"], limits["reasoning"] // 3),
+            "speech": excerpt(msg.get("content"), limits["speech"]),
+            "actions": actions,
+            "error": bool(reply.get("error")),
+        },
+        counts,
+        ids,
+    )
+
+
+def attach_results(item, ids, texts, limits):
+    """Give each shown action the result recorded for its own call id."""
+    for action, call_id in zip(item["actions"], ids, strict=True):
+        if isinstance(call_id, str) and texts.get(call_id) is not None:
+            action["result"] = excerpt(texts[call_id], limits["result"], limits["result"] // 3)
+
+
+def _returned(row, limits):
+    """Results that a request carries for the calls of the exchange before it, by call id."""
+    found = {}
     for m in reversed((row.get("request") or {}).get("messages") or []):
-        if m.get("role") != "tool":
+        if m.get("role") == "assistant":
             break
-        results.append(excerpt(m.get("content"), 180))
-        if len(results) == 3:
-            break
-    return {
-        "at": row["timestamp"],
-        "actions": actions,
-        "preceding_tool_results": results,
-        "speech": excerpt(msg.get("content"), 350),
-        "provider_summary": excerpt(msg.get("reasoning_summary"), 220),
-        "error": bool(reply.get("error")),
-    }, counts
+        if m.get("role") == "tool" and isinstance(m.get("tool_call_id"), str):
+            found[m["tool_call_id"]] = excerpt(
+                m.get("content"), limits["result"], limits["result"] // 3
+            )
+    return found
 
 
-def sample(rows, limit=20):
-    if len(rows) <= limit:
-        return rows
-    return [rows[i * (len(rows) - 1) // (limit - 1)] for i in range(limit)]
+def _spread(start, stop, count):
+    """Evenly spaced positions in a range, including both of its ends."""
+    size = stop - start
+    if count >= size:
+        return list(range(start, stop))
+    if count < 2:
+        return [stop - 1] * count
+    return [start + i * (size - 1) // (count - 1) for i in range(count)]
+
+
+def choose(total, new, limit):
+    """Positions to sample. Three quarters go to turns newer than the last edition.
+
+    ``new`` counts those turns, which are the last ones, or is None when there is no edition yet.
+    """
+    if total <= limit:
+        return list(range(total))
+    if new is None or new >= total:
+        return _spread(0, total, limit)
+    if new == 0:
+        return _spread(0, total, protocol.REPORTED_TURNS)
+    recent = max(min(new, limit * 3 // 4), limit - (total - new))
+    return _spread(0, total - new, limit - recent) + _spread(total - new, total, recent)
 
 
 def _live_lines(source):
@@ -94,7 +140,8 @@ def _archive_precedes(name, epoch):
     return end.timestamp() + 1 <= epoch
 
 
-def host_window(source, host, cutoff):
+def host_window(source, host, cutoff, count=1):
+    limits = protocol.limits(count)
     notes = []
     warnings = set()
     listed_notes = source.list_tombstones()
@@ -125,11 +172,12 @@ def host_window(source, host, cutoff):
                     raise ValueError("Undated record")
                 if not start <= when <= cutoff:
                     continue
-                item, counts = observation(row)
+                item, counts, ids = observation(row, limits)
+                returned = _returned(row, limits)
             except (ValueError, AttributeError, KeyError, TypeError, IndexError, RecursionError):
                 warnings.add("Some unreadable or undated transcript records could not be placed.")
                 continue
-            rows.append((when, rank, index, item, counts))
+            rows.append((when, rank, index, item, counts, ids, returned))
         return rows
 
     # Rotation publishes the completed archive before truncating the live file. Detect the
@@ -158,12 +206,22 @@ def host_window(source, host, cutoff):
         counts = Counter()
         for row in members:
             counts.update(row[4])
+        picked = []
+        for n in choose(len(members), None, limits["turns"]):
+            item, ids = members[n][3], members[n][5]
+            # A retried request repeats the results, so look a little past the next one.
+            texts = {}
+            for later in members[n + 1 : n + 4]:
+                texts = later[6] | texts
+            attach_results(item, ids, texts, limits)
+            picked.append(item)
         life = {
             "number": ordinal,
             "status": "current" if current else "completed",
             "turns": len(members),
             "tool_counts": dict(counts),
-            "sample": [r[3] for r in sample(members)],
+            "new_turns": len(members),
+            "sample": picked,
         }
         if not current:
             life["handoff"] = excerpt(

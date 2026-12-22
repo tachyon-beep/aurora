@@ -6,7 +6,9 @@ import stat
 import tempfile
 from pathlib import Path
 
-VERSION = 1
+VERSION = 2
+# The schedule file outlives an upgrade, so its format has a version of its own.
+STATE_VERSION = 1
 REVIEW_INTERVAL_MINUTES = int(os.environ.get("REVIEW_INTERVAL_MINUTES", "15"))
 if REVIEW_INTERVAL_MINUTES < 1:
     raise ValueError("REVIEW_INTERVAL_MINUTES must be positive")
@@ -15,6 +17,19 @@ HEARTBEAT_AGE = 25
 SAMPLE_AGE = 150
 SAMPLE_BYTES = 3 * 2**20
 STATE_BYTES = 4096
+ACTIONS = 4
+# A long life that the last edition already covered needs only a reminder.
+REPORTED_TURNS = 6
+
+
+def limits(count):
+    """Turns sampled from each life, and characters kept of each part of a turn.
+
+    One agent has the whole review to itself. A fleet shares one request between its agents.
+    """
+    if count == 1:
+        return {"turns": 24, "reasoning": 1200, "speech": 600, "arguments": 500, "result": 500}
+    return {"turns": 20, "reasoning": 300, "speech": 350, "arguments": 160, "result": 180}
 
 
 def read_json(path, limit=STATE_BYTES):
@@ -68,40 +83,43 @@ def _text(value, limit):
     return isinstance(value, str) and len(value) <= limit
 
 
-def _excerpt(row):
-    if not isinstance(row, dict) or set(row) != {
-        "at",
-        "speech",
-        "provider_summary",
-        "error",
-        "actions",
-        "preceding_tool_results",
-    }:
-        return False
-    actions = row["actions"]
-    results = row["preceding_tool_results"]
+def _action(action, bound):
     return (
-        _text(row["at"], 64)
-        and bool(row["at"])
-        and _text(row["speech"], 350)
-        and _text(row["provider_summary"], 220)
-        and isinstance(row["error"], bool)
-        and isinstance(actions, list)
-        and len(actions) <= 4
-        and all(
-            isinstance(pair, list) and len(pair) == 2 and _text(pair[0], 64) and _text(pair[1], 160)
-            for pair in actions
-        )
-        and isinstance(results, list)
-        and len(results) <= 3
-        and all(_text(text, 180) for text in results)
+        isinstance(action, dict)
+        and set(action) == {"tool", "arguments", "result"}
+        and _text(action["tool"], 64)
+        and _text(action["arguments"], bound["arguments"])
+        and (action["result"] is None or _text(action["result"], bound["result"]))
     )
 
 
-def _valid_life(life):
+def _excerpt(row, bound):
+    if not isinstance(row, dict) or set(row) != {
+        "at",
+        "new",
+        "reasoning",
+        "speech",
+        "actions",
+        "error",
+    }:
+        return False
+    return (
+        _text(row["at"], 64)
+        and bool(row["at"])
+        and isinstance(row["new"], bool)
+        and _text(row["reasoning"], bound["reasoning"])
+        and _text(row["speech"], bound["speech"])
+        and isinstance(row["error"], bool)
+        and isinstance(row["actions"], list)
+        and len(row["actions"]) <= ACTIONS
+        and all(_action(action, bound) for action in row["actions"])
+    )
+
+
+def _valid_life(life, bound):
     if not isinstance(life, dict) or life.get("status") not in ("current", "completed"):
         return False
-    fields = {"number", "status", "tool_counts", "turns", "sample"}
+    fields = {"number", "status", "tool_counts", "turns", "new_turns", "sample"}
     if life["status"] == "completed":
         fields.add("handoff")
     if set(life) != fields:
@@ -112,13 +130,17 @@ def _valid_life(life):
         and 0 < life["number"] < 2**63
         and type(life["turns"]) is int
         and 0 <= life["turns"] < 2**63
+        and type(life["new_turns"]) is int
+        and 0 <= life["new_turns"] <= life["turns"]
         and _text(life.get("handoff", ""), 1500)
         and isinstance(counts, dict)
         and len(counts) <= 64
         and all(_text(name, 64) and type(n) is int and 0 < n < 2**63 for name, n in counts.items())
         and isinstance(life["sample"], list)
-        and len(life["sample"]) == min(20, life["turns"])
-        and all(_excerpt(row) for row in life["sample"])
+        and min(REPORTED_TURNS, life["turns"])
+        <= len(life["sample"])
+        <= min(bound["turns"], life["turns"])
+        and all(_excerpt(row, bound) for row in life["sample"])
     )
 
 
@@ -151,7 +173,7 @@ def validate_sample(message, run_id, count, now):
         lives = window["lives"]
         if not isinstance(lives, list) or len(lives) > 2:
             return False
-        if not all(_valid_life(life) for life in lives):
+        if not all(_valid_life(life, limits(count)) for life in lives):
             return False
         if bool(message["cursors"][n - 1]) != any(life["sample"] for life in lives):
             return False

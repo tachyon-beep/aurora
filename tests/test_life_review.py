@@ -7,7 +7,7 @@ import os
 import pytest
 
 from aurora_history.sources import DirectorySource
-from review import model, report
+from review import evidence, model, report
 from review.evidence import host_window
 
 BASE = datetime.datetime(2026, 11, 1, tzinfo=datetime.UTC).timestamp()
@@ -77,7 +77,7 @@ def test_review_includes_only_last_completed_and_current_partial_lives(tmp_path)
     assert len(completed["sample"][1]["actions"]) == 4
     assert current["number"] == 3 and current["status"] == "current"
     assert [x["speech"] for x in current["sample"]] == ["current begins here", "at cutoff"]
-    assert "private fixture reasoning" not in json.dumps(r)
+    assert completed["sample"][0]["reasoning"] == "private fixture reasoning"
 
 
 def test_review_first_life_samples_endpoints_and_only_collapses_whole_rotated_segment(tmp_path):
@@ -92,7 +92,7 @@ def test_review_first_life_samples_endpoints_and_only_collapses_whole_rotated_se
         25,
         {"read": 25},
     )
-    assert len(life["sample"]) == 20
+    assert len(life["sample"]) == 24
     assert [life["sample"][i]["speech"] for i in (0, -1)] == ["0", "24"]
 
 
@@ -117,6 +117,14 @@ def completed_response(agents):
                 "headline": "An agent at work",
                 "brief": "Building a tool.",
                 "evidence_at": "",
+                "intent": [
+                    {
+                        "intended": "Build a clock.",
+                        "happened": "The clock ran.",
+                        "status": "achieved",
+                        "evidence_at": "unobserved",
+                    }
+                ],
             }
             for n in agents
         ],
@@ -155,20 +163,24 @@ def test_one_medium_astra_responses_call_contains_all_agent_windows(monkeypatch)
     windows = [{"agent": n, "lives": [{"turns": n}]} for n in ids]
     expected = completed_response(reversed(ids))
     calls = model_stub(monkeypatch, envelope(expected))
-    assert model.review(windows, "fixture-key") == expected
+    earlier = {"cutoff": 5, "headline": "Before", "agents": [{"agent": 1, "brief": "Old"}]}
+    assert model.review(windows, "fixture-key", earlier) == expected
     (req,) = calls
     assert req.full_url == "https://api.openai.com/v1/responses"
     assert req.get_method() == "POST" and req.get_header("Authorization") == "Bearer fixture-key"
     body = json.loads(req.data)
     assert body["model"] == "gpt-6.3-astra" and body["reasoning"] == {"effort": "medium"}
-    assert "preceding_tool_results" in body["instructions"]
+    assert "previous_edition" in body["instructions"]
     assert body["store"] is False and "tools" not in body
     assert body["text"]["format"]["strict"] is True
     schema = body["text"]["format"]["schema"]
     assert set(schema["required"]) == set(schema["properties"]) == expected.keys()
     agent = schema["properties"]["agents"]["items"]
     assert set(agent["required"]) == set(agent["properties"]) == expected["agents"][0].keys()
-    assert json.loads(body["input"]) == windows
+    evidence = json.loads(body["input"])
+    assert evidence["agents"] == windows
+    assert evidence["previous_edition"]["headline"] == "Before"
+    assert evidence["previous_edition"]["agents"][0]["brief"] == "Old"
 
 
 @pytest.mark.parametrize(
@@ -178,6 +190,10 @@ def test_one_medium_astra_responses_call_contains_all_agent_windows(monkeypatch)
         completed_response([1, 2]) | {"lead": ["one"]},
         completed_response([1, 2]) | {"standfirst": " "},
         completed_response([1, 2]) | {"headline": 5},
+        {
+            **completed_response([1, 2]),
+            "agents": [a | {"intent": []} for a in completed_response([1, 2])["agents"]],
+        },
         completed_response([1, 3]),
         completed_response([1]),
         completed_response([True, 2]),
@@ -203,7 +219,7 @@ def test_snapshot_report_uses_manifest_cutoff_and_keeps_unavailable_agents(tmp_p
     key_file = tmp_path / "review_key"
     key_file.write_text("fixture")
 
-    def respond(windows, key):
+    def respond(windows, key, previous):
         assert [w["agent"] for w in windows] == [1, 10]
         assert windows[0]["lives"] == [] and windows[0]["coverage_notes"]
         reply = completed_response([10, 1])
@@ -216,9 +232,10 @@ def test_snapshot_report_uses_manifest_cutoff_and_keeps_unavailable_agents(tmp_p
     assert [a["agent"] for a in data["agents"]] == [1, 10]
     assert data["agents"][0]["coverage_notes"]
     assert data["agents"][0]["evidence_at"] is None
+    assert data["agents"][0]["intent"][0]["evidence_at"] is None
     assert data["agents"][1]["evidence_at"] == json.loads(exchange(1))["timestamp"]
     assert data["agents"][1]["lives"] == [
-        {"number": 1, "status": "current", "turns": 2, "sampled": 2}
+        {"number": 1, "status": "current", "turns": 2, "new_turns": 2, "sampled": 2}
     ]
     assert data["cutoff"] == BASE + 2
     assert (data["model"], data["effort"]) == ("gpt-6.3-astra", "medium")
@@ -243,3 +260,28 @@ def test_response_read_is_bounded(monkeypatch):
     with pytest.raises(ValueError, match="too large"):
         model.review([{"agent": 1}], "test")
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize(
+    "total,new,expected",
+    [
+        (5, 2, [0, 1, 2, 3, 4]),
+        (100, None, [0, 24, 49, 74, 99]),
+        (100, 0, [0, 19, 39, 59, 79, 99]),
+        (100, 3, [0, 96, 97, 98, 99]),
+        (100, 97, [0, 2, 3, 51, 99]),
+    ],
+)
+def test_sampling_favours_turns_the_last_edition_did_not_see(total, new, expected):
+    picked = evidence.choose(total, new, 5)
+    if new == 3:
+        assert picked[-3:] == [97, 98, 99] and len(picked) == 5
+    elif new == 97:
+        assert len(picked) == 5 and sum(n >= 3 for n in picked) == 3 and picked[-1] == 99
+    else:
+        assert picked == expected
+
+
+def test_a_cut_text_keeps_its_end():
+    cut = evidence.excerpt("start " + "x" * 500 + " end", 60, 20)
+    assert len(cut) == 60 and cut.startswith("start") and cut.endswith(" end")

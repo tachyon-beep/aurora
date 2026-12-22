@@ -273,7 +273,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      outside the private project.
    - The **reviewer** reads versioned bounded samples and a run heartbeat. It owns
      editions and the durable attempt marker. Reserve the interval before a paid call.
-     Refuse stale, wrong-run and duplicate evidence. Keep provider, model and effort
+     Refuse stale, wrong-run and duplicate evidence. Samples include bounded reasoning excerpts
+     (operator decision, 2026-12-22) and each call's own result. Keep provider, model and effort
      fixed. The credential is a separate file under `AURORA_SECRET_DIR`. An empty file
      disables calls. Only Compose manages the schedule.
      With `REVIEW_BIOGRAPHIES` set to `parody` or `literal` the observer also exports the full record of each completed

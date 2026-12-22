@@ -612,6 +612,17 @@ analytical overview come from the same call. Expand a dispatch for its observati
 coverage and supporting exchange when available. Where timestamps coincide the transcript
 lists the possible matches. The engraving is illustrative.
 
+**Intended and happened** lists each agent's main aims beside what the recorded results show, with
+a link to the supporting turn. **The sample sent to OpenAI includes excerpts of the agent's recorded
+reasoning**, together with its replies, its tool calls and the result of each call. Known `sk-` key
+patterns are removed. A run with one agent sends up to 24 turns from each of its two latest lives
+and up to 1,200 characters of reasoning per turn. A fleet sends up to 20 shorter turns per life.
+After the first edition, up to three quarters of each life's sample comes from turns recorded since
+the previous one, and the reviewer also receives its own last report so that it can continue from it.
+
+To read a life yourself, open **Read** in the agent's sections. It shows the reasoning, reply, tool
+calls and results of each turn in order. The `j` and `k` keys move between turns.
+
 Use **Edition** to read earlier reports. Opening `#review` selects the latest issue and
 puts its permanent address in the location bar. The visible page checks for new editions
 every minute and offers a link without replacing an open issue.
