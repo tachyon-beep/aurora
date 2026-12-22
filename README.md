@@ -261,12 +261,13 @@ docker compose up -d --wait
 ```
 
 Only the recorder mounts the host socket directory. The recorder and agent both use
-`network_mode: none`. Model calls have no cloud fallback. Send images as inline base64
+`network_mode: none`. The [Qwen loopback profile](#qwen-with-astra-sockets) is the exception.
+Core model calls have no cloud fallback. Send images as inline base64
 data. Web and media retrieval still go through the diode. [Astra Review](#automatic-astra-review)
 uses its own OpenAI credential and can incur charges for the sampled activity it receives.
 
-There is one workspace and one core model socket. Auxiliary model streams, Saltmere,
-the shared press and the fleet switcher are disabled. The dashboard opens on the agent
+There is one workspace and one core model socket. Saltmere, the shared press and the fleet
+switcher are disabled. Auxiliary model streams are disabled except in the Qwen loopback profile. The dashboard opens on the agent
 and latest review. The garden, pump, cameras, outputs and history remain available.
 `reset_context` saves a message and starts a new conversation in the same workspace. `reset_workspace` also restores
 the workspace. Each new conversation starts at `Begin.`, followed by the name of the
@@ -280,6 +281,24 @@ then repeat the two start commands. The solo images work for every model. To res
 the original project settings and its previous run directory, use
 `.venv/bin/python scripts/local_episode.py restore` and rebuild with `docker compose build`.
 Switching leaves prior run directories intact and starts no services.
+
+#### Qwen with Astra sockets
+
+`docker-compose.qwen-loopback.yml` is an overlay for the solo profile. Add it last in `COMPOSE_FILE`,
+after `docker-compose.external-storage.yml`. It is for a llama-server that listens on
+`127.0.0.1:8080` instead of a Unix socket, and it changes the solo profile in these ways:
+
+- `qwen-relay` runs on the host network and connects the private model socket to that port.
+- The recorder joins the `egress` network and mounts `review_key`. It serves `text_1`, `text_2` and
+  `vision_1` as GPT-6.3 Astra sockets on the OpenAI account that pays for the reviews.
+- The agent can use those three sockets at any time. `qwen-astra-console.json` declares them and is
+  mounted read-only, so the agent cannot add others or raise their limits. Each is limited to
+  2,000,000 tokens and 120 requests an hour, so the total is at most 6,000,000 tokens an hour. Lower
+  `token_budget` in that file to spend less.
+- Reviews run every hour instead of every 15 minutes.
+
+`COMPOSE_FILE` in a new episode omits the overlay, because `local_episode.py configure` writes the
+three solo files only.
 
 ### Single agent with Docker named volumes and direct OpenAI
 
@@ -572,7 +591,9 @@ its identity. Keep the private keys on the server.
 `python3 scripts/prepare_observer.py` preserves the existing files. Use
 `--password-file PATH` to reuse a login and `--review-file PATH` to install a dedicated
 OpenAI key. Under `AURORA_SECRET_DIR`, Compose mounts `observer_password` only into
-the observer and `review_key` only into the reviewer. The default directory is
+the observer and `review_key` only into the reviewer. The
+[Qwen loopback profile](#qwen-with-astra-sockets) also mounts `review_key` into the recorder.
+The default directory is
 `./volumes/private`. Use owner-only directories separate from experiment mounts.
 Replacing a file changes its inode. Recreate the affected consumer during the next
 start, for example with `docker compose up -d --force-recreate reviewer` for a key change.
@@ -697,7 +718,7 @@ The [surface audit](docs/observer-surfaces.md) maps the original pages to the un
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -r requirements-dev.txt ruff
+.venv/bin/pip install -r requirements-dev.txt
 .venv/bin/python -m pytest -q --ignore=tests/test_container_smoke.py
 .venv/bin/ruff format . && .venv/bin/ruff check .
 ```

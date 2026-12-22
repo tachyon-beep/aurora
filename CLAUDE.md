@@ -79,6 +79,11 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      `network_mode: none` and reaches the selected host llama.cpp model by a separate
      read-only Unix socket mount. Media must be inline. The reviewer retains its independent
      secret and network. Keep the original `.env.pre-local` private and out of images.
+     The optional overlay `docker-compose.qwen-loopback.yml` relaxes this for one host: the
+     recorder joins `egress` and mounts `review_key` as its stream credential, and a relay on the
+     host network reaches the loopback llama-server. The agent then has a console, mounted
+     read-only, that declares three Astra sockets. The per-stream quotas in
+     `qwen-astra-console.json` are the spend limit. The agent itself still has no network.
    - **Several hosts may share the one agent container.** `AURORA_HOSTS` in `.env` sets how many
      agents run at once; `scripts/build_compose.py` generates a `docker-compose.override.yml`
      giving each further slot a separate recorder, telemetry, transcripts, console and socket
