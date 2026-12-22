@@ -280,7 +280,7 @@ def resolve_manifest(video_id: str) -> str | None:
     url = f"https://www.youtube.com/watch?v={video_id}"
     try:
         result = subprocess.run(
-            ["yt-dlp", "-g", "-f", FORMAT_SELECTOR, url],
+            ["yt-dlp", "--ignore-config", "--no-plugin-dirs", "-g", "-f", FORMAT_SELECTOR, url],
             capture_output=True,
             text=True,
             timeout=RESOLVE_TIMEOUT_SECONDS,

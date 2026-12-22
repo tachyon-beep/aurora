@@ -697,8 +697,8 @@ def test_resolve_manifest_asks_for_that_selector(monkeypatch) -> None:
     monkeypatch.setattr(sense.subprocess, "run", fake_run)
 
     assert sense.resolve_manifest("abcdefghijk") == "https://manifest.example/hls_playlist"
-    assert seen["cmd"][:3] == ["yt-dlp", "-g", "-f"]
-    assert seen["cmd"][3] == sense.FORMAT_SELECTOR
+    assert seen["cmd"][:5] == ["yt-dlp", "--ignore-config", "--no-plugin-dirs", "-g", "-f"]
+    assert seen["cmd"][5] == sense.FORMAT_SELECTOR
 
 
 def test_direct_image_feed_decodes_and_keeps_last_frame_on_bad_response(tmp_path, monkeypatch):

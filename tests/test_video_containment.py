@@ -525,3 +525,10 @@ def test_video_py_opens_nothing_for_writing_by_name():
             modes = [a.value for a in node.args[1:2] if isinstance(a, ast.Constant)]
             modes += [k.value.value for k in node.keywords if k.arg == "mode"]
             assert not any(set(str(m)) & set("wax+") for m in modes), node.lineno
+
+
+def test_yt_dlp_never_loads_a_configuration_file_or_plugin():
+    for name in ("video.py", "sense.py"):
+        source = read(name)
+        assert source.count('"yt-dlp"') == 1
+        assert '"yt-dlp", "--ignore-config", "--no-plugin-dirs"' in source

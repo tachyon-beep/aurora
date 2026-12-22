@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import secrets
 import socket
 import stat
 import sys
@@ -374,6 +375,48 @@ def _replace_text(path, text):
     _replace_file(path, lambda f: f.write(text))
 
 
+def _open_output_directory(path):
+    """Create a directory this service writes into and open it without following a link.
+
+    The agent can replace the directory. A link or other file at path is removed.
+    """
+    try:
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+    os.makedirs(path, exist_ok=True)
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def _write_result(directory, name, data):
+    """Write data to a file in directory and return its path. Never writes through a link.
+
+    The agent owns these directories and can predict the names, so a link it leaves there
+    must not decide where the bytes go. The temporary file and the replace are relative to the
+    opened directory, and an existing entry with the name is replaced rather than opened.
+    """
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    dfd = _open_output_directory(directory)
+    tmp = f".{secrets.token_hex(8)}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dfd)
+    return os.path.join(directory, name)
+
+
 def save_pending(items):
     """Write the deferred item list to PENDING_FILE."""
     _replace_json(PENDING_FILE, items)
@@ -699,48 +742,42 @@ def write_output(command, text):
     result is truncated to OUTPUT_NAME_MAX_BYTES encoded bytes rather than characters,
     bounding the name below the filesystem limit whatever script the command is in.
     """
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     safe = "".join(c if c.isalnum() else "_" for c in command)
     safe = safe.encode("utf-8")[:OUTPUT_NAME_MAX_BYTES].decode("utf-8", "ignore")
-    path = os.path.join(OUTPUT_DIR, f"{stamp}_{safe}.txt")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
-    return path
+    return _write_result(OUTPUT_DIR, f"{stamp}_{safe}.txt", text)
 
 
 def write_published(text):
     """Write text to PUBLISHED_DIR under a timestamped name, return the path."""
-    os.makedirs(PUBLISHED_DIR, exist_ok=True)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    path = os.path.join(PUBLISHED_DIR, f"{stamp}.txt")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
-    return path
+    return _write_result(PUBLISHED_DIR, f"{stamp}.txt", text)
 
 
 def write_post(text):
     """Write markdown text to BLOG_DIR under a timestamped name, return the path."""
-    os.makedirs(BLOG_DIR, exist_ok=True)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    path = os.path.join(BLOG_DIR, f"{stamp}.md")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
-    return path
+    return _write_result(BLOG_DIR, f"{stamp}.md", text)
 
 
 def prune_spoken(keep=SPOKEN_KEEP):
     """Delete all but the newest keep utterances from SPOKEN_DIR."""
     try:
-        stamps = sorted({os.path.splitext(n)[0] for n in os.listdir(SPOKEN_DIR)}, reverse=True)
+        dfd = os.open(SPOKEN_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
         return
-    for stamp in stamps[keep:]:
-        for extension in (".mp3", ".txt"):
-            try:
-                os.remove(os.path.join(SPOKEN_DIR, stamp + extension))
-            except OSError:
-                pass
+    try:
+        stamps = sorted({os.path.splitext(n)[0] for n in os.listdir(dfd)}, reverse=True)
+        for stamp in stamps[keep:]:
+            for extension in (".mp3", ".txt"):
+                try:
+                    os.remove(stamp + extension, dir_fd=dfd)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
 
 
 def write_spoken(text, audio):
@@ -748,13 +785,9 @@ def write_spoken(text, audio):
 
     Names carry only a timestamp, so no part of the argument reaches the filesystem.
     """
-    os.makedirs(SPOKEN_DIR, exist_ok=True)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    with open(os.path.join(SPOKEN_DIR, f"{stamp}.txt"), "w", encoding="utf-8") as f:
-        f.write(text)
-    path = os.path.join(SPOKEN_DIR, f"{stamp}.mp3")
-    with open(path, "wb") as f:
-        f.write(audio)
+    _write_result(SPOKEN_DIR, f"{stamp}.txt", text)
+    path = _write_result(SPOKEN_DIR, f"{stamp}.mp3", audio)
     prune_spoken()
     return path
 
@@ -1151,12 +1184,8 @@ def write_clone_archive(owner, repo, archive):
     The name carries a timestamp and the pattern-validated owner and repo.
     The archive is written as received and never extracted here.
     """
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    path = os.path.join(OUTPUT_DIR, f"{stamp}_clone_{owner}_{repo}.tar.gz")
-    with open(path, "wb") as f:
-        f.write(archive)
-    return path
+    return _write_result(OUTPUT_DIR, f"{stamp}_clone_{owner}_{repo}.tar.gz", archive)
 
 
 def _book_request(book_id):
@@ -1192,12 +1221,8 @@ def write_book(book_id, text):
     The name carries a timestamp and the pattern-validated id. The text is
     written as received.
     """
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    path = os.path.join(OUTPUT_DIR, f"{stamp}_gutenberg_{book_id}.txt")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
-    return path
+    return _write_result(OUTPUT_DIR, f"{stamp}_gutenberg_{book_id}.txt", text)
 
 
 def _commons_request(title):
@@ -1243,14 +1268,10 @@ def write_commons_file(title, content, extension):
     no separator or traversal sequence survives. The content is written as
     received.
     """
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     safe = "".join(c if c.isalnum() else "_" for c in title)
     safe = safe.encode("utf-8")[:OUTPUT_NAME_MAX_BYTES].decode("utf-8", "ignore")
-    path = os.path.join(OUTPUT_DIR, f"{stamp}_commons_{safe}.{extension}")
-    with open(path, "wb") as f:
-        f.write(content)
-    return path
+    return _write_result(OUTPUT_DIR, f"{stamp}_commons_{safe}.{extension}", content)
 
 
 def speech_key():

@@ -1,3 +1,4 @@
+import pathlib
 import datetime
 import json
 import os
@@ -2323,3 +2324,48 @@ def test_budget_status_carries_the_limit_when_given_one():
 def test_budget_status_omits_the_limit_by_default():
     status = diode.budget_status([], 1_000_000.0, 3600)
     assert "limit" not in status
+
+
+WRITERS = [
+    ("OUTPUT_DIR", lambda: diode.write_output("time", "planted")),
+    ("PUBLISHED_DIR", lambda: diode.write_published("planted")),
+    ("BLOG_DIR", lambda: diode.write_post("planted")),
+    ("SPOKEN_DIR", lambda: diode.write_spoken("planted", b"planted")),
+    ("OUTPUT_DIR", lambda: diode.write_clone_archive("owner", "repo", b"planted")),
+    ("OUTPUT_DIR", lambda: diode.write_book("11", "planted")),
+    ("OUTPUT_DIR", lambda: diode.write_commons_file("File:A.png", b"planted", "png")),
+]
+
+
+@pytest.mark.parametrize("setting,write", WRITERS)
+def test_a_write_never_follows_a_link_left_at_its_name(tmp_path, monkeypatch, setting, write):
+    folder, outside = tmp_path / "folder", tmp_path / "outside"
+    folder.mkdir()
+    monkeypatch.setattr(diode, setting, str(folder))
+
+    class Clock(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 1, tzinfo=tz)
+
+    monkeypatch.setattr(diode.datetime, "datetime", Clock)
+    name = pathlib.Path(write()).name
+    for entry in list(folder.iterdir()):
+        entry.unlink()
+        entry.symlink_to(outside)
+    assert pathlib.Path(write()).name == name
+    assert not outside.exists()
+    assert (folder / name).read_bytes() == b"planted" and not (folder / name).is_symlink()
+    assert not list(folder.glob(".*"))
+
+
+@pytest.mark.parametrize("setting,write", WRITERS)
+def test_a_write_replaces_a_linked_directory(tmp_path, monkeypatch, setting, write):
+    folder, outside = tmp_path / "folder", tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    folder.symlink_to(outside)
+    monkeypatch.setattr(diode, setting, str(folder))
+    assert pathlib.Path(write()).is_file()
+    assert not folder.is_symlink()
+    assert [p.name for p in outside.iterdir()] == ["keep.txt"]

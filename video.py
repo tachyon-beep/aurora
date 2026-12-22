@@ -648,6 +648,8 @@ def prune_tree(directory, keep, suffix):
         os.close(dfd)
 
 
+# No configuration file or plugin that some other process left on disk is loaded.
+YT_DLP = ("yt-dlp", "--ignore-config", "--no-plugin-dirs")
 RESOLVE_TIMEOUT_SECONDS = 60
 STILL_TIMEOUT_SECONDS = 120
 MAX_STDOUT_BYTES = 32 * 1024 * 1024
@@ -814,7 +816,7 @@ def search(query):
         return f"invalid query: {e}"
     code, out = run_binary(
         [
-            "yt-dlp",
+            *YT_DLP,
             "--dump-single-json",
             "--flat-playlist",
             "--no-warnings",
@@ -900,7 +902,7 @@ def _transcript_payload(video_id):
     """Metadata plus caption events for a video, or None when unavailable."""
     code, out = run_binary(
         [
-            "yt-dlp",
+            *YT_DLP,
             "--dump-single-json",
             "--skip-download",
             "--no-warnings",
@@ -1047,7 +1049,7 @@ def resolve_binding(video_id):
         return None
     code, out = run_binary(
         [
-            "yt-dlp",
+            *YT_DLP,
             "--dump-single-json",
             "--skip-download",
             "--no-warnings",
