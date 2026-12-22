@@ -18,6 +18,7 @@ from aurora_history.server import VIEWS, HostRuntime, host_status
 from aurora_history.sources import DirectorySource
 from aurora_history.store import Store
 from aurora_history.views_common import int_param, key_param, limit_param, raw_line
+from review.reading import reading_view
 from stage import blog, browse, data, diag, sensecam
 
 FILE_ROUTES = {"roots", "browse", "file", "download", "media", "diff", "blog", "sense"}
@@ -36,6 +37,7 @@ MEDIA_TYPES = {
 }
 HISTORY_ROUTES = {path.removeprefix("/api/") for path in VIEWS} | {
     "activity",
+    "reading",
     "recent",
     "raw",
     "field-download",
@@ -206,6 +208,8 @@ class Records:
                     )
                 if route == "activity":
                     return RecordResponse.json(self._activity(conn, params))
+                if route == "reading":
+                    return RecordResponse.json(reading_view(runtime, conn, params))
                 if route == "raw":
                     key = key_param(params)
                     row = conn.execute("SELECT seq FROM entries WHERE key=?", (key,)).fetchone()

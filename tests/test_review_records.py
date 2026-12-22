@@ -291,3 +291,73 @@ def test_invalid_blog_directory_reports_unavailable(tmp_path):
     response = records.get(1, "blog", {})
     assert response.status == 503
     assert json.loads(response.body)["error"] == "source_unavailable"
+
+
+def reading_records(tmp_path, rows):
+    snapshot = tmp_path / "snapshot"
+    folder = snapshot / "agent-1/transcripts"
+    folder.mkdir(parents=True)
+    (snapshot / "agent-1/telemetry/work/tombstones").mkdir(parents=True)
+    (folder / LIVE_NAME).write_text("".join(json.dumps(row) + "\n" for row in rows))
+    records = Records(snapshot, tmp_path / "indexes", 1)
+    records.prepare()
+    return records
+
+
+def reading_rows(count, script="print('tide')\nprint('ebb')"):
+    """A conversation in which every turn runs one script and sees the previous result."""
+    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "Begin."}]
+    rows = []
+    for n in range(1, count + 1):
+        call = {
+            "id": f"call-{n}",
+            "type": "function",
+            "function": {"name": "run_command", "arguments": json.dumps({"command": script})},
+        }
+        reply = {"role": "assistant", "content": "", "tool_calls": [call]}
+        rows.append(
+            {
+                "timestamp": f"2026-12-01T00:{n:02d}:00Z",
+                "stream": "core",
+                "request": {
+                    "model": "fixture",
+                    "messages": list(messages),
+                    "tools": [{"function": {"name": "run_command"}}],
+                },
+                "response": {
+                    "choices": [{"message": reply | {"reasoning_content": f"I plan step {n}."}}]
+                },
+            }
+        )
+        messages += [reply, {"role": "tool", "tool_call_id": f"call-{n}", "content": f"out {n}"}]
+    return rows
+
+
+def test_reading_shows_reasoning_actions_and_their_own_results_in_order(tmp_path):
+    records = reading_records(tmp_path, reading_rows(3))
+    page = read(records.get(1, "reading", {}))
+    assert [t["turn"] for t in page["turns"]] == [1, 2, 3] and page["open"]
+    first = page["turns"][0]
+    assert first["reasoning"] == {"text": "I plan step 1.", "chars": 14}
+    (call,) = first["calls"]
+    assert call["arguments"] == [
+        {"name": "command", "text": "print('tide')\nprint('ebb')", "chars": 26}
+    ]
+    assert call["result"]["text"] == "out 1"
+    assert page["turns"][-1]["calls"][0]["result"] is None
+    assert not page["has_earlier"] and not page["has_later"]
+
+
+def test_reading_pages_both_ways_and_bounds_long_text(tmp_path):
+    records = reading_records(tmp_path, reading_rows(9, script="x" * 20_000))
+    latest = read(records.get(1, "reading", {"limit": "4"}))
+    assert [t["turn"] for t in latest["turns"]] == [6, 7, 8, 9] and latest["has_earlier"]
+    argument = latest["turns"][0]["calls"][0]["arguments"][0]
+    assert len(argument["text"]) == 6_000 and argument["chars"] == 20_000
+    query = {"life": latest["life"], "limit": "4"}
+    start = read(records.get(1, "reading", query | {"after": "0"}))
+    assert [t["turn"] for t in start["turns"]] == [1, 2, 3, 4] and start["has_later"]
+    around = read(records.get(1, "reading", {"limit": "3", "around": start["turns"][3]["key"]}))
+    assert 4 in [t["turn"] for t in around["turns"]]
+    assert records.get(1, "reading", {"life": "unknown"}).status == 404
+    assert records.get(1, "reading", {"limit": "x"}).status == 400

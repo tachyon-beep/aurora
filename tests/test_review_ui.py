@@ -451,3 +451,40 @@ def test_an_exchange_without_response_text_still_opens(tmp_path, reply):
     assert ">list_dir</a>" in body
     assert ("Response text</a>" in body) == bool(reply)
     assert (reply or "called tools in this exchange and wrote no response text") in body
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+@pytest.mark.parametrize("size", ["1440,900", "390,844"])
+def test_reading_page_shows_recorded_text_as_data_and_folds_long_text(tmp_path, size):
+    script = """
+    window.fetch = async (url) => {
+      if (url === "/api/fleet") return Response.json({mode: "live", run_id: "run",
+        agents: [{agent: 1, model: "bolt", solo: true, stage: {stats: {}}}]});
+      if (url.includes("/reading")) return Response.json({life: "b", ordinal: 2, open: true,
+        lives: [{life: "a", ordinal: 1}, {life: "b", ordinal: 2}], has_earlier: false,
+        has_later: false, turns: [{seq: 7, key: "k7", turn: 1, kind: "turn", epoch: 1,
+          reasoning: {text: "<img src=x onerror=alert(1)> I should look", chars: 40},
+          reply: null, summary: null, prompt: null, error: null,
+          calls: [{pos: 1, name: "run_command", state: "paired",
+            arguments: [{name: "command", text: "line\\n".repeat(40), chars: 9000}],
+            result: {text: "it worked", chars: 9}}]}]});
+      return Response.json({});
+    };
+    new MutationObserver(() => {
+      const view = document.querySelector('#view[aria-busy="false"]');
+      if (!view || document.body.dataset.wide) return;
+      const root = document.documentElement;
+      document.body.dataset.wide = root.scrollWidth - root.clientWidth;
+      const expand = [...view.querySelectorAll("button")].find((b) => b.textContent === "Expand all");
+      document.body.dataset.folded = view.querySelectorAll(".part.long:not(.open)").length;
+      expand.click();
+      document.body.dataset.opened = view.querySelectorAll(".part.long.open").length;
+    }).observe(document.getElementById("view"), {attributes: true});
+    """
+    dom = render(tmp_path, "#agent/1/read", script, size=size)
+    body = dom.split("<body", 1)[1].split("<script", 1)[0]
+    assert "&lt;img src=x onerror=alert(1)&gt; I should look" in body
+    assert "it worked" in body and "Previous life" in body
+    assert "First 200 of 9,000 characters" in body
+    assert 'data-folded="1"' in body and 'data-opened="1"' in body
+    assert 'data-wide="0"' in body

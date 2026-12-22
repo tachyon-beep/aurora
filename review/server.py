@@ -32,6 +32,8 @@ ASSETS = {
     "/residents.js": ("residents.js", "text/javascript"),
     "/residents.css": ("residents.css", "text/css"),
     "/fleet.js": ("fleet.js", "text/javascript"),
+    "/reading.js": ("reading.js", "text/javascript"),
+    "/reading.css": ("reading.css", "text/css"),
     "/ui.js": ("ui.js", "text/javascript"),
 }
 PACKAGE = Path(__file__).parent

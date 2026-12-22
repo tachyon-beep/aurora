@@ -1,0 +1,115 @@
+.read-bar {
+  position: sticky;
+  top: 60px;
+  z-index: 3;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  padding: 8px 0 4px;
+}
+.read-bar .tools,
+.read-bar .filters {
+  margin: 0 0 6px;
+}
+.read-bar label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.read-bar input[type="number"] {
+  width: 6rem;
+}
+.read-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  cursor: pointer;
+}
+.read-pager {
+  margin: 14px 0;
+}
+.read-turn {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 14px 18px 16px;
+  margin: 0 0 14px;
+  scroll-margin-top: 170px;
+}
+.read-turn:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.part {
+  margin-top: 10px;
+  min-width: 0;
+}
+.part-label {
+  display: block;
+  color: var(--muted);
+  font: 500 0.78rem/1.6 var(--mono);
+}
+.part .part-text {
+  margin: 2px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+div.part-text {
+  max-width: 78ch;
+}
+.part-reasoning {
+  border-left: 3px solid #b99a4b;
+  background: #fbf7ec;
+  padding: 8px 14px 10px;
+}
+.part-call {
+  border-left: 3px solid #387960;
+  padding-left: 14px;
+  margin-top: 14px;
+}
+.part-tool {
+  font: 600 0.92rem/1.6 var(--mono);
+}
+.part-short {
+  font: 0.83rem/1.6 var(--mono);
+  overflow-wrap: anywhere;
+}
+.part.long:not(.open) .part-text {
+  max-height: 21em;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(#000 80%, transparent);
+  mask-image: linear-gradient(#000 80%, transparent);
+}
+.part.open .part-text {
+  max-height: none;
+}
+.part-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  margin-top: 4px;
+}
+.part-foot .meta {
+  margin: 0;
+}
+.part-foot button {
+  min-height: 32px;
+  padding: 2px 10px;
+  font-size: 0.86rem;
+}
+.hide-reasoning .part-reasoning,
+.hide-reply .part-reply,
+.hide-action .part-action,
+.hide-result .part-result {
+  display: none;
+}
+@media (max-width: 740px) {
+  .read-bar {
+    position: static;
+  }
+  .read-turn {
+    padding: 12px;
+    scroll-margin-top: 80px;
+  }
+}

@@ -2,6 +2,7 @@
 const el = (id) => document.getElementById(id);
 const sectionLabels = {
   overview: "Overview",
+  read: "Read",
   activity: "Transcript",
   history: "Lives",
   files: "Files",
@@ -341,7 +342,9 @@ function overview(view, a, review) {
     }
   }
   const p = panel(view, "Recent turns");
-  link(p, "Search the full transcript", href(a.agent, "activity"));
+  const ways = add(p, "div", "", "tools");
+  link(ways, "Read this life", href(a.agent, "read"), "btn");
+  link(ways, "Search the full transcript", href(a.agent, "activity"));
   const turns = (s.turns || []).slice().reverse();
   if (!turns.length) empty(p, "No turns in the stage snapshot.");
   for (const t of turns) turnCard(p, t, a.agent);
@@ -420,6 +423,7 @@ async function activity(view, s, signal) {
     const row = add(box, "article", "", "row");
     const line = add(row, "div", "", "rowline");
     localLink(line, s, "Exchange " + r.seq, { ...s.q, key: r.key }, "agent-link");
+    link(line, "Read in context", href(s.agent, "read", { around: r.key }));
     add(line, "span", r.stream || "core", "tag");
     if (r.model) add(line, "span", r.model, "meta");
     add(line, "time", stamp(r.epoch));
@@ -463,6 +467,7 @@ async function inspect(view, s, signal) {
       "Life " + entry.life_ordinal + " · Turn " + entry.turn,
       href(s.agent, "history", { life: entry.life }),
     );
+  if (entry.life) link(adjacent, "Read in context", href(s.agent, "read", { around: entry.key }), "btn");
   meta(
     p,
     [stamp(entry.epoch), entry.stream, entry.model, entry.outcome].filter(Boolean).join(" · "),
@@ -525,7 +530,10 @@ async function inspect(view, s, signal) {
     if (preview.reply.lines_shown < preview.reply.lines_total || preview.reply.text.endsWith("…"))
       localLink(p, s, "Read full reply", { ...without, key, field: "output" }, "agent-link");
   }
-  if (preview.reasoning?.text) note(p, "Recorded reasoning", preview.reasoning.text);
+  if (preview.reasoning?.text) {
+    note(p, "Recorded reasoning", preview.reasoning.text).open = true;
+    localLink(p, s, "Read full reasoning", { ...without, key, field: "reasoning" }, "agent-link");
+  }
   if (entry.error) add(p, "p", entry.error);
   for (const action of entry.actions || []) {
     const row = add(p, "div", "", "row");
@@ -606,7 +614,9 @@ async function historyView(view, s, signal) {
   const { life, after, before, lifeAfter, lifeBefore } = s.q;
   const header = panel(view, "Life history");
   if (life) {
-    localLink(header, s, "All lives", {});
+    const ways = add(header, "div", "", "tools");
+    localLink(ways, s, "All lives", {});
+    link(ways, "Read this life", href(s.agent, "read", { life, after: 0 }), "btn");
     const { rows, has_later, has_earlier } = await req("turns", { life, after, before, limit: 50 });
     const jump = add(header, "form", "", "filters");
     const lab = add(jump, "label", "Go to turn");
@@ -1324,6 +1334,9 @@ async function agentView(content, s, data, signal) {
   switch (s.section) {
     case "overview":
       overview(content, a, solo() ? await get("/api/review", signal).catch(() => null) : null);
+      break;
+    case "read":
+      await readingView(content, s, signal);
       break;
     case "activity":
       await activity(content, s, signal);

@@ -1,7 +1,7 @@
-import pathlib
 import datetime
 import json
 import os
+import pathlib
 import time
 
 import pytest
