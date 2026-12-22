@@ -672,3 +672,22 @@ def test_a_tool_beat_still_finds_that_tools_newest_call_behind_a_later_turn():
     assert beat["kind"] == "tool_fixation"
     assert beat["call"] == "run_shell"
     assert beat["args"] == '{"command": "cat x"}'
+
+
+@pytest.mark.parametrize(
+    "name,path,phrase,edit",
+    [
+        ("write_file", "puzzles/eight.c", "writing a file", False),
+        ("edit_file", "/build/notes.md", "editing a file", False),
+        ("read_file", "/garden/README.md", "reading a file", False),
+        ("write_file", "agent.py", "rewriting its own source", True),
+        ("edit_file", "tools/life.py", "rewriting its own source", True),
+        ("read_file", "/work/agent.py", "reading its own source", False),
+    ],
+)
+def test_a_file_tool_is_described_by_the_file_it_names(name, path, phrase, edit):
+    turns = [_turn(i, NOW - 60 + i, tools=("list_dir",)) for i in range(4)]
+    turns.append(_turn_with_calls(9, NOW - 5, [(name, json.dumps({"path": path}))]))
+    assert commentary.play_by_play(turns, EMPTY_DIODE, _stats())["phrase"] == phrase
+    beat = commentary.detect_beat(turns, _stats(), EMPTY_DIODE, [], NOW)
+    assert (beat["kind"] == "self_edit") == edit

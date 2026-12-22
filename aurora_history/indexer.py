@@ -23,7 +23,6 @@ import difflib
 import gzip
 import hashlib
 import json
-import posixpath
 import re
 import shutil
 import time
@@ -47,7 +46,7 @@ from aurora_history.sources import (
     is_plain_name,
 )
 from aurora_history.store import Store
-from stage.data import _ending_kind
+from stage.data import _ending_kind, names_own_source
 
 LIVE_PREFIX = "live:"
 FUTURE_SLACK_SECONDS = 86_400
@@ -56,7 +55,6 @@ KEPT_REVISIONS = 3
 ERROR_DETAIL_CHARS = 300
 COPY_CHUNK = 1 << 20
 SELF_EDIT_TOOLS = ("write_file", "edit_file", "migrate")
-_OWN_SOURCE = re.compile(r"(?:/work\d*/)?(?:agent\.py|tools/[^/]+\.py)")
 LINE_EDITS = {"replace": (1, 1), "insert": (1, 0), "delete": (0, 1)}
 SOURCE_NEWLINES = 2
 MISSING_FOLDER_CYCLES = 2
@@ -170,12 +168,6 @@ def _source_argument(args: dict) -> str | None:
             if best is None or len(value) > len(args[best]):
                 best = key
     return best
-
-
-def _edits_own_source(name: str, args: dict | None) -> bool:
-    """Whether a file tool names the agent's own source. Calls without a path always did."""
-    path = args.get("path") if args is not None and name != "migrate" else None
-    return not isinstance(path, str) or bool(_OWN_SOURCE.fullmatch(posixpath.normpath(path)))
 
 
 def _diff_size(old: str, new: str) -> tuple[int, int]:
@@ -791,7 +783,7 @@ class Indexer:
         edit = dict.fromkeys(("edit_kind", "added", "removed", "prev_seq", "prev_pos"))
         named = loop and call.name in SELF_EDIT_TOOLS
         args = _arguments(call.arguments) if named else None
-        edit["self_edit"] = int(named and _edits_own_source(call.name, args))
+        edit["self_edit"] = int(named and names_own_source(call.name, args))
         if args is None or not edit["self_edit"]:
             return edit
         if call.name == "edit_file":

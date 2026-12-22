@@ -88,6 +88,10 @@ class SavedFleet:
     def fleet(self):
         return self.data
 
+    def completed_lives(self):
+        """A saved run gets no new articles, so no completed life is waiting for one."""
+        return []
+
 
 class _Observer:
     """Bound worker use even when a client or an upstream stalls."""

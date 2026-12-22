@@ -838,8 +838,9 @@ async function mediaView(view, s, signal) {
   }
   if (!data.entries.length) empty(box, "No matching tool calls in this window.");
   if (data.has_earlier) localLink(box, s, "Older exchanges", { before: data.entries.at(-1).seq });
-  link(box, solo() ? "View cameras" : "View shared cameras", "#cameras");
-  link(box, solo() ? "View outputs" : "View shared outputs", outputsLink());
+  const nav = add(box, "div", "", "tools");
+  link(nav, solo() ? "View cameras" : "View shared cameras", "#cameras", "btn");
+  link(nav, solo() ? "View outputs" : "View shared outputs", outputsLink(), "btn");
 }
 // Stage has two public request slots. Load one frame at a time so the other
 // remains available for normal stage activity during a gallery refresh.

@@ -7,6 +7,7 @@ ever reads the cache.
 """
 
 import hashlib
+import json
 import re
 import statistics
 import threading
@@ -59,6 +60,7 @@ BEAT_TEMPLATES = {
 TOOL_TAGS = {
     "read_file": "RF",
     "write_file": "WF",
+    "edit_file": "EF",
     "validate": "VA",
     "migrate": "MG",
     "done": "DN",
@@ -68,9 +70,17 @@ TOOL_TAGS = {
     "list_dir": "LD",
 }
 
+# What a file tool is doing when it names some other file than the agent's own source.
+FILE_PHRASES = {
+    "read_file": "reading a file",
+    "write_file": "writing a file",
+    "edit_file": "editing a file",
+}
+
 TOOL_PHRASES = {
     "read_file": "reading its own source",
     "write_file": "rewriting its own source",
+    "edit_file": "rewriting its own source",
     "validate": "checking its own syntax",
     "migrate": "restarting into new source",
     "done": "ending this life",
@@ -103,6 +113,26 @@ def _tool_names(turn):
     return [
         str(c.get("name"))[:TOOL_NAME_CAP] for c in calls if isinstance(c, dict) and c.get("name")
     ]
+
+
+def _file_calls(turn):
+    """The name of each file tool called in one turn, and whether it names the agent's own source."""
+    found = []
+    for call in (turn.get("tool_calls") or []) if isinstance(turn, dict) else []:
+        name = call.get("name") if isinstance(call, dict) else None
+        if name not in FILE_PHRASES and name != "migrate":
+            continue
+        try:
+            args = json.loads(call.get("arguments") or "null")
+        except (TypeError, ValueError, RecursionError):
+            args = None
+        found.append((name, data.names_own_source(name, args)))
+    return found
+
+
+def _self_edits(turn):
+    """The tools in one turn that changed the agent's own source or restarted into it."""
+    return [name for name, own in _file_calls(turn) if own and name in EDIT_TOOLS]
 
 
 def _newest_epoch(turns):
@@ -210,16 +240,15 @@ def _detect_beat(turns, stats, diode, published, now, spoken=None):
         epoch = _epoch_of(turn)
         if epoch is None or now - epoch > RECENT_SECONDS:
             continue
-        for name in _tool_names(turn):
-            if name in EDIT_TOOLS:
-                earlier = sum(1 for t in turns for n in _tool_names(t) if n in EDIT_TOOLS)
-                return _beat(
-                    "self_edit",
-                    tool=name,
-                    count=earlier,
-                    novelty="first_this_life" if earlier <= 1 else "repeat",
-                    epoch=epoch,
-                )
+        if edits := _self_edits(turn):
+            earlier = sum(len(_self_edits(t)) for t in turns)
+            return _beat(
+                "self_edit",
+                tool=edits[0],
+                count=earlier,
+                novelty="first_this_life" if earlier <= 1 else "repeat",
+                epoch=epoch,
+            )
 
     failing = [t for t in turns[-FAILURE_WINDOW:] if t.get("error")]
     if len(failing) >= FAILURE_COUNT:
@@ -367,7 +396,10 @@ def play_by_play(turns, diode, stats):
         return {"tag": "··", "phrase": "thinking it over", "epoch": epoch}
 
     name = names[-1]
-    return {"tag": _tool_tag(name), "phrase": _tool_phrase(name), "epoch": epoch}
+    phrase = _tool_phrase(name)
+    if name in FILE_PHRASES and not any(own for tool, own in _file_calls(newest) if tool == name):
+        phrase = FILE_PHRASES[name]
+    return {"tag": _tool_tag(name), "phrase": phrase, "epoch": epoch}
 
 
 def beat_evidence(beat):

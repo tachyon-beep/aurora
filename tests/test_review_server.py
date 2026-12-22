@@ -62,6 +62,16 @@ def test_observer_auth_paths_and_read_only_methods(tmp_path):
         conn.close()
 
 
+def test_a_saved_run_serves_its_residents(tmp_path):
+    with observer(tmp_path) as server:
+        conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+        conn.request("GET", "/api/residents", headers={"Authorization": server.auth.decode()})
+        response = conn.getresponse()
+        assert response.status == 200
+        assert json.loads(response.read())["residents"] == []
+        conn.close()
+
+
 def test_operator_password_is_private_persistent_and_distinct(tmp_path):
     path = tmp_path / "password"
     first = operator_password(path)

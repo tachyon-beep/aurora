@@ -5,6 +5,7 @@ import fnmatch
 import json
 import math
 import os
+import posixpath
 import re
 import stat
 import threading
@@ -251,6 +252,15 @@ def _subcall_prompt(request):
     if not isinstance(content, str):
         return ""
     return " ".join(content.split())[:SUBCALL_PROMPT_CHARS]
+
+
+_OWN_SOURCE = re.compile(r"(?:/work\d*/)?(?:agent\.py|tools/[^/]+\.py)")
+
+
+def names_own_source(name, args):
+    """Whether a file tool names the agent's own source. Calls without a path always did."""
+    path = args.get("path") if isinstance(args, dict) and name != "migrate" else None
+    return not isinstance(path, str) or bool(_OWN_SOURCE.fullmatch(posixpath.normpath(path)))
 
 
 def _summarize(entry, index):
