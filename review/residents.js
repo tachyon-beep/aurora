@@ -66,10 +66,20 @@ function residentsList(view, data) {
     : ["No.", "Name", "Took office", "Left office", "Time in office", "Model", "Known for"];
   const body = table(page, several ? [literal ? "Slot" : "Seat", ...heads] : heads);
   body.parentElement.classList.add("wikitable");
-  for (const r of data.residents) {
-    const values = [r.ordinal, "", wikiDate(r.began), wikiDate(r.ended), termLength(r), r.model, r.description];
+  const states = {
+    writing: "Article being written",
+    waiting: "Waiting for an article",
+    abandoned: "No article, because writing it failed",
+  };
+  const rows = [...data.residents, ...data.unwritten].sort(
+    (a, b) => a.agent - b.agent || a.ordinal - b.ordinal,
+  );
+  for (const r of rows) {
+    const values = [r.ordinal, "", wikiDate(r.began), wikiDate(r.ended), termLength(r), r.model, r.description ?? states[r.state]];
     const row = cells(body, several ? [r.agent, ...values] : values);
-    link(row[several ? 2 : 1], r.name, residentLink(r.id));
+    const name = row[several ? 2 : 1];
+    if (r.state) name.textContent = r.name;
+    else link(name, r.name, residentLink(r.id));
   }
   for (const a of fleet.mode === "live" ? fleet.agents : []) {
     const n = a.stage?.stats?.incarnation;
@@ -78,9 +88,7 @@ function residentsList(view, data) {
     const row = cells(body, several ? [a.agent, ...values] : values);
     link(row[several ? 2 : 1], literal ? "Current agent" : "Incumbent", href(a.agent));
   }
-  if (data.writing)
-    add(page, "p", number(data.writing) + (data.writing === 1 ? " life is" : " lives are") + " being written up.", "wiki-from");
-  if (!data.residents.length)
+  if (!rows.length)
     add(page, "p", "No completed life has an article yet. One is written after each life ends.");
 }
 

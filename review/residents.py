@@ -147,7 +147,25 @@ def is_literal(everyone):
     return STYLE == "literal"
 
 
-def read(directory, selected=None):
+def unwritten(directory, completed, everyone):
+    """Completed lives without an article, so that the list has no unexplained gaps."""
+    written = {a["id"] for a in everyone}
+    literal = is_literal(everyone)
+    rows = []
+    for life in completed:
+        if life["id"] in written:
+            continue
+        n = life["ordinal"]
+        if finished(directory, life["id"]):
+            state = "abandoned"
+        else:
+            state = "writing" if (directory / f"{life['id']}.work").exists() else "waiting"
+        name = agent_name(n) if literal else f"{ordinal(n)} Senior Resident"
+        rows.append(life | {"name": name, "state": state})
+    return rows
+
+
+def read(directory, selected=None, completed=()):
     """The list of residents and, when one is selected, its article. Creates no files."""
     everyone = articles(directory)
     article = None
@@ -155,14 +173,11 @@ def read(directory, selected=None):
         article = next((a for a in everyone if a["id"] == selected), None)
         if article is None:
             raise FileNotFoundError("Unknown resident")
-    writing = 0
-    for identity in _named(directory, rf"({IDENTITY.pattern})\.work"):
-        writing += not finished(directory, identity)
     return {
         "office": OFFICE,
         "literal": is_literal(everyone),
         "residents": [summary(a) for a in everyone],
-        "writing": writing,
+        "unwritten": unwritten(directory, completed, everyone),
         "article": article,
     }
 

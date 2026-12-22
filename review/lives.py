@@ -79,6 +79,7 @@ class LifeWriter:
     def __init__(self, samples, articles):
         self.samples = samples
         self.articles = articles
+        self.completed = {}
 
     def update(self, live):
         models = {a["agent"]: a["model"] for a in live.roster}
@@ -92,17 +93,21 @@ class LifeWriter:
                 print(f"Life evidence deferred ({type(exc).__name__})", file=sys.stderr, flush=True)
 
     def _next(self, runtime, run_id, agent, model, now):
-        for name, path in residents.pending(self.samples).items():
-            if name.startswith(f"{agent}-"):
-                if not residents.finished(self.articles, name):
-                    return
-                path.unlink()
         with closing(runtime.store.connect()) as conn:
             conn.execute("BEGIN")
             snap = Snapshot.load(runtime, conn, {})
-            for life in snap.lives:
-                if life["end_label"] is None or not life["turns"]:
-                    continue
+            ended = [life for life in snap.lives if life["end_label"] is not None and life["turns"]]
+            self.completed[agent] = [
+                {"id": identity(agent, life), "agent": agent, "model": model or ""}
+                | {k: life[k] for k in ("ordinal", "began", "ended", "turns")}
+                for life in ended
+            ]
+            for name, path in residents.pending(self.samples).items():
+                if name.startswith(f"{agent}-"):
+                    if not residents.finished(self.articles, name):
+                        return
+                    path.unlink()
+            for life in ended:
                 if life["ended"] is not None and now - life["ended"] < SETTLE_SECONDS:
                     return
                 name = identity(agent, life)

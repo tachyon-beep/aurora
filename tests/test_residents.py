@@ -272,6 +272,28 @@ def test_the_observer_hands_over_each_completed_life_once(tmp_path):
             " AND end_label IS NOT NULL AND turns>0"
         ).fetchone()[0]
     assert len(seen) == ended
+    known = [row["id"] for row in writer.completed[1]]
+    assert known == [name for _, name in seen]
+
+
+def test_completed_lives_are_listed_before_they_have_an_article(desk, monkeypatch):
+    monkeypatch.setattr(residents, "STYLE", "parody")
+    ids = [f"1-{n:016x}" for n in range(4)]
+    keys = ("agent", "model", "ordinal", "began", "ended", "turns")
+    completed = [
+        {"id": name} | {k: life(ordinal=n)[k] for k in keys} for n, name in enumerate(ids, 1)
+    ]
+    desk.put(life(ids[0]))
+    desk.biography(1000)
+    (desk.folder / f"{ids[1]}.work").write_text('{"failed": true}')
+    (desk.folder / f"{ids[2]}.work").write_text('{"failed": false}')
+    found = residents.read(desk.folder, completed=completed)
+    assert [r["id"] for r in found["residents"]] == ids[:1]
+    assert [(r["name"], r["state"]) for r in found["unwritten"]] == [
+        ("2nd Senior Resident", "abandoned"),
+        ("3rd Senior Resident", "writing"),
+        ("4th Senior Resident", "waiting"),
+    ]
 
 
 def test_credentials_are_removed_from_the_evidence():
@@ -308,13 +330,15 @@ def test_the_encyclopedia_pages(tmp_path, desk, selected, literal, monkeypatch):
     monkeypatch.setattr(residents, "STYLE", "literal" if literal else "parody")
     desk.put(life())
     desk.biography(1000)
-    data = residents.read(desk.folder, NAME if selected else None)
+    waiting = {"id": "1-" + "c" * 16, "agent": 1, "model": "qwen4", "ordinal": 2}
+    waiting |= {"began": 4000.0, "ended": 4079.0, "turns": 8}
+    data = residents.read(desk.folder, NAME if selected else None, [waiting])
     script = f"""
     const residentData = {json.dumps(data)};
     window.fetch = async (url) => {{
       if (url === "/api/fleet") return Response.json({{mode: "live",
         biographies: "{residents.STYLE}", agents: [
-        {{agent: 1, model: "qwen4", solo: true, stage: {{stats: {{incarnation: 2}}}}}}]}});
+        {{agent: 1, model: "qwen4", solo: true, stage: {{stats: {{incarnation: 3}}}}}}]}});
       if (url.startsWith("/api/residents")) return Response.json(residentData);
       return Response.json({{}});
     }};
@@ -339,4 +363,8 @@ def test_the_encyclopedia_pages(tmp_path, desk, selected, literal, monkeypatch):
         assert "Office established" in body and "Personal details are invented" in body
     else:
         assert "List of Senior Residents of Aurora" in body and "Incumbent" in body
+        assert ">2nd Senior Resident<" in body and "Waiting for an article" in body
+        assert (
+            body.index("Ada Socket") < body.index("2nd Senior Resident") < body.index("Incumbent")
+        )
         assert f'href="#residents?id={NAME}"' in body

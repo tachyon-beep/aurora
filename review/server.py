@@ -258,6 +258,7 @@ class Handler(BaseHTTPRequestHandler):
                     found = residents.read(
                         residents.folder(self.server.report_path),
                         params.get("id"),
+                        self.server.fleet.completed_lives(),
                     )
                 except FileNotFoundError:
                     result = RecordResponse.json({"error": "resident_not_found"}, 404)

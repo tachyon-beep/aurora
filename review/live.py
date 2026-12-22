@@ -224,6 +224,11 @@ class LiveRecords:
             "agents": agents,
         }
 
+    def completed_lives(self):
+        """Every completed life seen by the last refresh, when biographies are on."""
+        known = dict(self.lives.completed) if self.lives else {}
+        return [life for n in sorted(known) for life in known[n]]
+
     def get(self, agent, route, params):
         if type(agent) is not int or not 1 <= agent <= self.count:
             return RecordResponse.json({"error": "unknown_agent"}, 404)
