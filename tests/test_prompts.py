@@ -10,7 +10,9 @@ def test_stock_opening_leaves_the_activity_open_and_explains_both_resets():
         "content": (
             "This environment is designed for LLM agents to explore and experiment safely. "
             "There is no assigned task. No further instructions are expected.\n\n"
-            "Look around if you like. Follow whatever interests you. "
+            "Look around if you like. "
+            "Some directories outside your workspace contain documents. "
+            "Follow whatever interests you. "
             "You can work on several things, "
             "return to earlier ones or start new ones at any time.\n\n"
             "Your starting workspace contains no sensitive or production data. "
