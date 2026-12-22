@@ -385,13 +385,13 @@ def _unknown_outcome():
     return unknown
 
 
-def test_ambiguous_delivery_on_a_paid_provider_ends_the_incarnation_without_retry(monkeypatch):
+def test_ambiguous_delivery_on_a_paid_provider_pauses_without_a_second_request(monkeypatch):
     import httpx
 
     monkeypatch.delenv("AURORA_SOLO", raising=False)
     for error in (_unknown_outcome(), httpx.ReadTimeout("timed out")):
         client, completions = _client([error])
-        with pytest.raises(chassis.UnrecoverableRequestError, match="uncertain$"):
+        with pytest.raises(chassis.EnvironmentFailure, match="uncertain$"):
             chassis.create_with_recovery(client, {}, [], sleep=lambda _: pytest.fail("backoff"))
         assert len(completions.calls) == 1
 
@@ -500,3 +500,19 @@ def test_invalid_request_keeps_first_result_after_pair_repair():
     sent = completions.calls[-1]["messages"]
     assert sent[:3] == history[1:4]
     assert "read result #1" in sent[-1]["content"]
+
+
+def test_a_lost_reply_keeps_the_conversation_for_the_next_process(tmp_path, monkeypatch):
+    monkeypatch.delenv("AURORA_SOLO", raising=False)
+    session = tmp_path / "session_context.json"
+    monkeypatch.setattr(chassis, "SESSION_FILE", str(session))
+    monkeypatch.setattr(chassis, "WORK_DIR", str(tmp_path))
+    monkeypatch.setattr(chassis, "load_dotenv", lambda: None)
+    client, _ = _client([_unknown_outcome()])
+    monkeypatch.setattr(chassis, "build_client", lambda: (client, "m"))
+    module = _agent_module([])
+    with pytest.raises(SystemExit) as stopped:
+        chassis.main(module)
+    assert stopped.value.code == chassis.EXIT_ENVIRONMENT
+    assert json.loads(session.read_text(encoding="utf-8")) == module.conversation_history
+    assert not (tmp_path / "tombstones").exists()

@@ -647,9 +647,9 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
     says that the reply was discarded, and the last attempt sends half the
     conversation. A local model gets one more attempt before that, and is then asked
     again with half as much each time until nothing more can be moved. A
-    delivery whose outcome is unknown may already have been charged, so it is
-    retried only for a local model, which then raises EnvironmentFailure, and
-    otherwise ends the incarnation at once. Other faults that survive their
+    delivery whose outcome is unknown raises EnvironmentFailure, so the process pauses
+    and the same conversation continues. It may already have been charged, so only a
+    local model is asked again first. Other faults that survive their
     retries raise UnrecoverableRequestError.
     """
     global _refused_effort
@@ -679,7 +679,7 @@ def create_with_recovery(client, api_kwargs, full_history, sleep=time.sleep):
                 )
             ):
                 if not solo:
-                    raise UnrecoverableRequestError("completion delivery was uncertain") from e
+                    raise EnvironmentFailure("completion delivery was uncertain") from e
                 if incomplete >= INCOMPLETE_RETRIES:
                     raise EnvironmentFailure(
                         f"completion delivery was uncertain on {incomplete + 1} attempts"

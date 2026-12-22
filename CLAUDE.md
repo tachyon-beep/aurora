@@ -61,8 +61,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      invalid model falls back to the environment default; an incomplete turn (a reply cut off
      by length or a content filter, or no assistant choice) is discarded unexecuted and retried
      twice, and a local solo model that hits the length limit three times is then asked with half the
-     conversation each time; an uncertain delivery, which may already be charged, is retried twice
-     and then pauses (44) only for a local solo model and otherwise ends the incarnation; unrepairable requests end the incarnation;
+     conversation each time; an uncertain delivery pauses (44) and the same conversation continues
+     (operator ruling, 2026-12-22): it may already be charged, so only a local solo model is asked
+     again first, twice; unrepairable requests end the incarnation;
      nothing waits on the operator), and on an unrecoverable fault writes a factual synthetic tombstone, archives and
      deletes the saved session, and exits 43. The watchdog answers an isolated 43 with
      a new conversation in the same workspace (operator ruling, 2026-12-22), sends clustered ones up
@@ -238,7 +239,6 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      given a copied `.env` with the same `AURORA_VOLUMES_DIR` shares the live data.
      The named-volume and external-storage modes grow on demand with no per-image ceiling.
    - The **proxy logs request/response bodies, never headers**, so no key ever enters the transcript.
-     The recorder also appends per-request `open`/`close`/usage events and socket lifecycle events
      For the same reason `build_forward_headers` sends only fixed headers upstream, never one the
      agent wrote. A cloud request is forwarded as the parsed document that was checked, not as the
      received bytes, and `n` above 1 is refused, because its extra output escapes the token quotas.
@@ -246,6 +246,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      requests together up to `FAILED_RECORD_HOURLY_BYTES` an hour. Beyond that the record holds the size,
      digest, first bytes and message and tool counts. Otherwise refusals, which cost nothing, could
      fill the transcript disk.
+     The recorder also appends per-request `open`/`close`/usage events and socket lifecycle events
      (no message content, no headers) to `events.jsonl` on the transcripts volume. The observer reads
      them for its stream lanes.
    - The **diode is egress-only** and answers a *closed command vocabulary* — no code or arbitrary
@@ -277,6 +278,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      `/state`, Docker socket or checkout. Only its index, review input directory, private
      Unix socket directory and temporary storage are writable. Use a single index per
      run and slot, descriptor-checked reads, bounded inert downloads and escaped text.
+     Agents choose every text it reads. Compare texts only through `stage/difftext.py`, which bounds the
+     work, and never let one line, name or file stop a pass over the rest.
      Keep the interactive routes read-only. An HTTP request must never trigger a paid call.
    - The **gateway** alone publishes local HTTP and private LAN HTTPS. Preserve Host,
      method, peer and source checks. Only the gateway has the Caddy state directory.
@@ -285,8 +288,6 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    - The **reviewer** reads versioned bounded samples and a run heartbeat. It owns
      editions and the durable attempt marker. Reserve the interval before a paid call.
      Refuse stale, wrong-run and duplicate evidence. Samples include bounded reasoning excerpts
-     Agents choose every text it reads. Compare texts only through `stage/difftext.py`, which bounds the
-     work, and never let one line, name or file stop a pass over the rest.
      (operator decision, 2026-12-22) and each call's own result. Keep provider, model and effort
      fixed. The credential is a separate file under `AURORA_SECRET_DIR`. An empty file
      disables calls. Only Compose manages the schedule.

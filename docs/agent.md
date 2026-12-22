@@ -31,6 +31,10 @@ waiting for a result and that there is no time limit. The text is `RESUME_MESSAG
 The agent keeps its conversation and workspace. Tool results and fresh starts
 receive no extra message. Retrying a failed request reuses the same turn.
 
+When a reply from a cloud provider is lost on the way, the workspace pauses for 60 seconds and the
+same conversation continues. The provider may charge for both requests. This repeats until a reply
+arrives, so the provider's own budget is the limit.
+
 The opening messages are pinned during context trimming. An existing checkpoint restores
 those messages from `session_context.json`. Editing the prompt files alone affects fresh
 conversations. Rebuild the agent image when changing the defaults for a new experiment.
