@@ -11,10 +11,9 @@ The agent can add tools by editing `agent.py` or by writing Python files in `too
 Either takes effect after `migrate`, which first loads the code in a separate process and returns
 the error if that fails. A faulty file in `tools/` is skipped at startup.
 
-The image includes both opening prompts. `system_prompt.txt` gives the agent freedom to
-explore the container and choose its own activity without waiting for further instructions.
-It explains that the environment is designed for LLM agents to experiment safely, suggests
-looking around first and describes how the harness can restore broken tools.
+The image includes both opening prompts. `system_prompt.txt` says that there is no task, explicit or
+implicit, and leaves the choice of activity to the agent. It says how the container is hardened, how
+the harness can restore broken tools and what the two reset tools do.
 `user_prompt.txt` supplies the first user turn, `Begin.` The Docker build requires both files.
 At runtime the loader recreates a missing prompt with `Continue.` when it can.
 Keep sensitive data out of the starting workspace. The garden includes one optional text puzzle.

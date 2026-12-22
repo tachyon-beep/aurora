@@ -107,12 +107,16 @@ def test_genesis_surface_is_exactly_ten_tools_in_order():
     assert [s["function"]["name"] for s in agent.tools.schemas] == list(agent.tools.tools)
 
 
-def test_reset_context_describes_when_it_suits_without_calling_itself_a_reset():
+def test_reset_context_states_its_effects_and_not_the_reason_under_observation():
     text = next(
         s["function"]["description"]
         for s in agent.tools.schemas
         if s["function"]["name"] == "reset_context"
     )
-    for situation in ("gone on for a very long time", "same ground", "a new perspective"):
-        assert situation in text
+    prompt = agent.build_initial_conversation()[0]["content"]
+    for effect in ("/build are kept", "notes kept by compact", "code on disk", "session_log.jsonl"):
+        assert effect in text
+    assert "unrelated material" in text and "unrelated material" in prompt
     assert not re.search(r"\b(reset|done)\b", text, re.I)
+    for cue in ("finish", "very long", "same ground", "fresh start", "perspective", "wrap up"):
+        assert cue not in (text + prompt).lower()

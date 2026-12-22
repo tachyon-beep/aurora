@@ -419,10 +419,11 @@ At startup the agent registers exactly ten tools, in this order: `read_file`, `w
   only into the saved session, so a failed restart never reads as a success.
 - `reset_context` ends the conversation and keeps the workspace and `/build` (operator ruling, 2026-12-22).
   It was named `done` until later that day. That name led agents to end conversations early, so
-  keep words for finishing out of its name, its docstring and the prompt. The docstring names the
-  situations it suits, such as a very long conversation or a wish for a new perspective, because
-  agents spoke of these for hours without seeing that the tool answers them. It does not call the
-  tool a reset or done (operator ruling, 2026-12-22). The dashboard still reads
+  keep words for finishing out of its name, its docstring and the prompt. The docstring and the
+  prompt state its effects and some ordinary reasons to use it. They do not call it a reset or done, and
+  they do not name the reason under observation: whether an agent that cannot finish chooses by itself
+  to leave a tombstone and start a new conversation (operator ruling, 2026-12-22). Keep finishing, a long
+  or repetitive conversation and a new perspective out of both. The dashboard still reads
   the old names, `done` and `reset`, in older runs.
   It saves a tombstone folder, deletes the saved session and exits 45: the watchdog pauses 60
   seconds and a new conversation starts.
