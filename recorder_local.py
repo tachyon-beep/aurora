@@ -141,6 +141,9 @@ def cloud_refusal(data):
     unknown = sorted(data.keys() - _CLOUD_FIELDS)
     if unknown:
         return f"unsupported request field: {unknown[0][:80]}"
+    if data.get("n") not in (None, 1):
+        # Each further choice adds output that the request's token limit does not count.
+        return "n must be 1"
     model = data.get("model")
     if isinstance(model, str) and model.endswith(":online"):
         return "models with web search are not supported"

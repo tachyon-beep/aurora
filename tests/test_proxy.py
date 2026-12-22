@@ -1,3 +1,4 @@
+import contextlib
 import errno
 import gzip
 import http.client
@@ -25,6 +26,7 @@ import recorder_streams
 @pytest.fixture(autouse=True)
 def _reset_resource_window(monkeypatch):
     monkeypatch.setattr(proxy, "_request_times", deque())
+    monkeypatch.setattr(proxy, "_failed_record", {"hour": None, "bytes": 0})
 
 
 @pytest.mark.parametrize("shape", ["raw", "array", "dictionary"])
@@ -50,6 +52,82 @@ def test_large_local_refusals_have_bounded_audit_with_digest(
     assert audit["request_sha256"] == hashlib.sha256(body).hexdigest()
     assert len(json.dumps(entry)) < 32_768
     assert registry._histories.get("aux", []) == []
+
+
+TOOL = {"type": "function", "function": {"name": "look", "parameters": {"type": "object"}}}
+
+
+def test_a_large_refused_core_request_is_recorded_by_size_and_counts(
+    core_server, upstream, transcripts
+):
+    messages = [{"role": "user", "content": "x" * 131_072}, {"role": "user", "content": "y"}]
+    request = {"model": "m" * 5000, "messages": messages, "tools": [TOOL], "plugins": []}
+    response = _post(core_server, request)
+    assert response.status_code == 400 and not upstream["seen"]
+    (entry,) = _entries(transcripts)
+    assert entry["request"]["request_messages"] == 2 and entry["request"]["request_tools"] == 1
+    assert len(entry["request"]["model"]) == proxy.MODEL_NAME_MAX
+    assert (transcripts / "transcript.jsonl").stat().st_size < 16_384
+    assert (transcripts / "events.jsonl").stat().st_size < 2048
+
+
+@pytest.mark.parametrize("by", ["recorder", "provider"])
+def test_repeated_failures_cannot_fill_the_transcript_disk(
+    core_server, upstream, transcripts, monkeypatch, by
+):
+    monkeypatch.setattr(proxy, "FAILED_RECORD_HOURLY_BYTES", 100_000)
+
+    def refuse():
+        raise urllib.error.HTTPError("http://upstream", 400, "bad", {}, io.BytesIO(b"{}"))
+
+    upstream["response"] = refuse
+    request = {"model": "m", "messages": [{"role": "user", "content": "x" * 30_000}]}
+    if by == "recorder":
+        request["plugins"] = []
+    for _ in range(6):
+        assert _post(core_server, request).status_code == 400
+    kept = ["request_body_omitted" not in e["request"] for e in _entries(transcripts)]
+    assert kept == [True] * 3 + [False] * 3
+    monkeypatch.setitem(proxy._failed_record, "hour", 0)
+    _post(core_server, request)
+    assert _entries(transcripts)[-1]["request"] == request
+
+
+def test_a_repeated_key_cannot_send_what_was_not_checked(core_server, upstream, transcripts):
+    remote = '[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://a.example/x"}}]}]'
+    body = '{"model":"m","messages":%s,"messages":[{"role":"user","content":"hi"}]}' % remote
+    transport = httpx.HTTPTransport(uds=core_server)
+    with httpx.Client(transport=transport, base_url="http://localhost") as client:
+        assert client.post("/api/v1/chat/completions", content=body).status_code == 200
+    assert b"a.example" not in upstream["seen"]["data"]
+    assert json.loads(upstream["seen"]["data"]) == _entries(transcripts)[0]["request"]
+
+
+@pytest.mark.parametrize("n, status", [(100, 400), (0, 400), ("2", 400), (1, 200), (None, 200)])
+def test_only_one_choice_can_be_requested(stream_factory, upstream, n, status):
+    path = stream_factory(max_tokens=10, token_budget=5000)
+    response = _post(path, {"model": "m", "messages": [], "n": n})
+    assert response.status_code == status and bool(upstream["seen"]) == (status == 200)
+
+
+@pytest.mark.parametrize("socket_name", ["core", "stream"])
+def test_a_request_too_deep_to_record_is_not_forwarded(
+    core_server, stream_factory, upstream, transcripts, socket_name
+):
+    path = core_server if socket_name == "core" else stream_factory(max_tokens=5)
+    record = transcripts / "transcript.jsonl"
+    record.touch()
+    transport = httpx.HTTPTransport(uds=path)
+    outcomes = set()
+    for depth in range(9_980, 10_001):
+        upstream["seen"].clear()
+        before = record.read_bytes().count(b"\n")
+        body = '{"model":"m","messages":[],"stop":' + "[" * depth + "]" * depth + "}"
+        with httpx.Client(transport=transport, base_url="http://localhost") as client:
+            with contextlib.suppress(httpx.TransportError):
+                client.post("/api/v1/chat/completions", content=body)
+        outcomes.add((bool(upstream["seen"]), record.read_bytes().count(b"\n") - before))
+    assert (True, 0) not in outcomes and {forwarded for forwarded, _ in outcomes} == {True, False}
 
 
 def test_large_accepted_core_request_keeps_original_canonical_record(
@@ -107,33 +185,11 @@ def _proxy():
     return importlib.reload(proxy)
 
 
-def test_build_forward_headers_injects_auth_when_key_present():
-    proxy = _proxy()
-    headers = {"Content-Type": "application/json", "Authorization": "Bearer sk-dummy", "Host": "x"}
-    out = proxy.build_forward_headers(headers, "sk-real")
-    assert out["Authorization"] == "Bearer sk-real"
-    assert "Host" not in out
-
-
-def test_build_forward_headers_preserves_auth_when_no_key():
-    proxy = _proxy()
-    headers = {"Content-Type": "application/json", "Authorization": "Bearer sk-dummy"}
-    out = proxy.build_forward_headers(headers, "")
-    assert out["Authorization"] == "Bearer sk-dummy"
-
-
-def test_build_forward_headers_drops_hop_by_hop():
-    proxy = _proxy()
-    headers = {
-        "Content-Length": "5",
-        "Connection": "keep-alive",
-        "Accept-Encoding": "gzip",
-        "X-Title": "t",
-    }
-    out = proxy.build_forward_headers(headers, "")
-    for h in ("Content-Length", "Connection", "Accept-Encoding"):
-        assert h not in out
-    assert out["X-Title"] == "t"
+def test_forwarded_headers_are_fixed_and_carry_only_the_injected_key():
+    keyed = proxy.build_forward_headers("sk-real")
+    assert keyed.pop("Authorization") == "Bearer sk-real"
+    assert keyed == proxy.build_forward_headers("")
+    assert keyed.keys() == {"Content-Type", "Accept", "User-Agent"}
 
 
 def test_transcript_dir_env_overrides(tmp_path, monkeypatch):
@@ -142,13 +198,6 @@ def test_transcript_dir_env_overrides(tmp_path, monkeypatch):
 
     proxy = importlib.reload(proxy)
     assert os.path.dirname(proxy.TRANSCRIPT_FILE) == str(tmp_path)
-
-
-def test_build_forward_headers_drops_uppercase_host():
-    proxy = _proxy()
-    out = proxy.build_forward_headers({"HOST": "evil", "X-Title": "t"}, "")
-    assert "HOST" not in out and "Host" not in out
-    assert out["X-Title"] == "t"
 
 
 def test_archive_name_is_timestamped_gz():
@@ -1718,6 +1767,7 @@ class _StubUpstream:
         outer = self
         self.requests = 0
         self.auth_seen = []
+        self.headers = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -1726,6 +1776,7 @@ class _StubUpstream:
             def do_POST(self):
                 outer.requests += 1
                 outer.auth_seen.append(self.headers.get("Authorization"))
+                outer.headers.append(dict(self.headers.items()))
                 self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 self.send_response(status)
                 for k, v in headers:
@@ -1945,6 +1996,29 @@ def test_a_transport_exception_relays_a_fixed_body(live_upstream, monkeypatch, c
     assert response.headers["X-Aurora-Upstream-Outcome"] == "unknown"
     assert b"10.0.0.5" not in response.content
     assert "10.0.0.5" in capsys.readouterr().err
+
+
+def test_an_unreachable_provider_is_not_an_unknown_outcome(live_upstream, stream_env):
+    stub, path = live_upstream(200, [], b"{}")
+    stub.close()
+    response = _post(path, {"model": "m", "messages": []})
+    assert response.status_code == 503
+    assert "X-Aurora-Upstream-Outcome" not in response.headers
+    assert _classify_relayed(response) == "transient"
+
+
+def test_client_headers_never_reach_the_provider(live_upstream):
+    stub, path = live_upstream(200, [], b"{}")
+    transport = httpx.HTTPTransport(uds=path)
+    with httpx.Client(transport=transport, base_url="http://localhost") as client:
+        client.post(
+            "/api/v1/chat/completions",
+            json={"model": "m", "messages": []},
+            headers={"X-Note": "private", "Cookie": "a=b", "Authorization": "Bearer other"},
+        )
+    (sent,) = stub.headers
+    assert sent["Authorization"] == "Bearer sk-real-key"
+    assert not {"x-note", "cookie"} & {name.lower() for name in sent}
 
 
 def test_the_success_path_relays_only_allow_listed_headers(live_upstream):

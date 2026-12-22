@@ -446,9 +446,12 @@ def reservation_for(composed_bytes, allowance):
         data = json.loads(composed_bytes.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         data = None
-    tokens = data.get("max_tokens") if isinstance(data, dict) else None
-    if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0:
-        return reserved + tokens
+    if not isinstance(data, dict) or data.get("max_tokens") is None:
+        return reserved + allowance
+    # A request that carries both names of the limit may be served by either.
+    limits = [data["max_tokens"], data.get("max_completion_tokens", 0)]
+    if all(isinstance(n, int) and not isinstance(n, bool) for n in limits) and limits[0] > 0:
+        return reserved + max(limits)
     return reserved + allowance
 
 
@@ -503,6 +506,9 @@ def compose_body(body_bytes, settings, allowance=0):
     for field in COMPOSED_FIELDS:
         if field in settings:
             data[field] = settings[field]
+    if "max_tokens" in settings:
+        # The other name of the same limit.
+        data.pop("max_completion_tokens", None)
     tokens = data.get("max_tokens")
     if (
         allowance
@@ -564,7 +570,8 @@ was set, and previous_models, the models that name was served with before
 it and when each stopped.
 
 media in messages must be inline base64 data. tools must be functions. a
-request with a remote media address or an unsupported field is refused.
+request with a remote media address, an unsupported field or an n above 1 is
+refused.
 
 declared values replace the corresponding fields of each request on that
 socket. the current sockets, their settings, and their use are in

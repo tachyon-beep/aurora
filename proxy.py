@@ -37,6 +37,11 @@ EVENTS_MAX_BYTES = 16_777_216
 REQUEST_MAX_BYTES = min(int(os.environ.get("REQUEST_MAX_BYTES", str(2_097_152))), 2_097_152)
 REJECTED_AUDIT_BYTES = 65_536
 REJECTED_PREVIEW_BYTES = 4096
+# A failed request costs its sender nothing, so the bodies of failed requests
+# that are recorded whole are bounded in each clock hour. The rest are recorded
+# as their size, digest and first bytes.
+FAILED_RECORD_HOURLY_BYTES = 33_554_432
+MODEL_NAME_MAX = 200
 REQUESTS_PER_MINUTE = 120
 MAX_IN_FLIGHT_REQUESTS = 2
 MAX_CONNECTIONS = 32
@@ -53,6 +58,8 @@ _request_permits = threading.BoundedSemaphore(MAX_IN_FLIGHT_REQUESTS)
 _connection_permits = threading.BoundedSemaphore(MAX_CONNECTIONS)
 _request_times = deque()
 _request_times_lock = threading.Lock()
+_failed_record = {"hour": None, "bytes": 0}
+_failed_record_lock = threading.Lock()
 
 
 def admit_request_resources():
@@ -165,17 +172,51 @@ def upstream_for(stream):
     return stream_upstream_url(), stream_api_key()
 
 
-def build_forward_headers(headers, api_key):
-    """Build the headers forwarded upstream.
-
-    Drops hop-by-hop headers. When api_key is non-empty, overrides Authorization
-    with it, so the recorder injects the real key and the agent never holds it.
-    """
-    hop_by_hop = {"host", "content-length", "connection", "accept-encoding", "x-aurora-attempt"}
-    forwarded = {k: v for k, v in headers.items() if k.lower() not in hop_by_hop}
+def build_forward_headers(api_key):
+    """The headers sent upstream. None comes from the client, because headers are not recorded."""
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "agent-recorder",
+    }
     if api_key:
-        forwarded["Authorization"] = f"Bearer {api_key}"
-    return forwarded
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+def keep_failed_body(size):
+    """Whether a failed request of this size is still recorded whole in this clock hour."""
+    hour = int(time.time() // 3600)
+    with _failed_record_lock:
+        if _failed_record["hour"] != hour:
+            _failed_record.update(hour=hour, bytes=0)
+        if _failed_record["bytes"] + size > FAILED_RECORD_HOURLY_BYTES:
+            return False
+        _failed_record["bytes"] += size
+        return True
+
+
+def model_name(data):
+    """The requested model as recorded beside a request, or None."""
+    model = data.get("model")
+    return model[:MODEL_NAME_MAX] if isinstance(model, str) else None
+
+
+def omitted_body(body, data):
+    """What is recorded in place of a request body that is not kept."""
+
+    def count(key):
+        return len(data[key]) if isinstance(data.get(key), list) else 0
+
+    return {
+        "request_body_omitted": True,
+        "request_bytes": len(body),
+        "request_sha256": hashlib.sha256(body).hexdigest(),
+        "request_preview": body[:REJECTED_PREVIEW_BYTES].decode("utf-8", "replace"),
+        "request_messages": count("messages"),
+        "request_tools": count("tools"),
+        "model": model_name(data),
+    }
 
 
 def utc_timestamp():
@@ -743,20 +784,19 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         if registry is not None and stream != "core":
             req_body, refused, ticket = registry.admit(stream, req_body)
 
-        if refused is not None and len(req_body) > REJECTED_AUDIT_BYTES:
-            req_data = {
-                "request_body_omitted": True,
-                "request_bytes": len(req_body),
-                "request_sha256": hashlib.sha256(req_body).hexdigest(),
-                "request_preview": req_body[:REJECTED_PREVIEW_BYTES].decode("utf-8", "replace"),
-            }
-        else:
-            try:
-                req_data = json.loads(req_body.decode("utf-8"))
-            except Exception:
-                req_data = None
-            if not isinstance(req_data, dict):
-                req_data = {"raw_body": req_body.decode("utf-8", errors="replace")}
+        original = req_body
+        try:
+            req_data = json.loads(req_body.decode("utf-8"))
+        except Exception:
+            req_data = None
+        if not isinstance(req_data, dict):
+            req_data = {"raw_body": req_body.decode("utf-8", errors="replace")}
+        try:
+            # Nothing is forwarded that cannot be recorded. The record nests the request deeper.
+            json.dumps([[req_data]])
+        except RecursionError:
+            req_data = omitted_body(original, {})
+            refused = refused or (400, "request body is nested too deeply")
 
         event_id = request_id()
         messages = req_data.get("messages")
@@ -766,7 +806,7 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             "open",
             stream,
             id=event_id,
-            model=req_data.get("model"),
+            model=model_name(req_data),
             attempt=int(attempt) if re.fullmatch(r"[1-9]|[12][0-9]|3[0-2]", attempt) else None,
             messages=len(messages) if isinstance(messages, list) else 0,
         )
@@ -814,8 +854,13 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             forwarded = req_data.copy()
             forwarded["max_completion_tokens"] = forwarded.pop("max_tokens")
             req_body = json.dumps(forwarded).encode()
+        elif refused is None:
+            # Send the document that was checked. The client's bytes can repeat a key.
+            req_body = json.dumps(req_data).encode()
 
         if refused is not None:
+            if len(original) > REJECTED_AUDIT_BYTES or not keep_failed_body(len(original)):
+                req_data = omitted_body(original, req_data)
             if ticket is not None:
                 registry.settle(stream, ticket, 0)
             status_code, message = refused
@@ -834,7 +879,7 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         elif native:
             headers_to_forward = recorder_anthropic.headers(target_key)
         else:
-            headers_to_forward = build_forward_headers(self.headers, target_key)
+            headers_to_forward = build_forward_headers(target_key)
 
         req = urllib.request.Request(
             target_url,
@@ -851,7 +896,8 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
 
         try:
             opener = _LOCAL_OPENER.open if local_core else forward_open
-            timeout = recorder_local.TIMEOUT if local_core else (300 if adapt or native else 60)
+            slow = stream == "core" or adapt or native
+            timeout = recorder_local.TIMEOUT if local_core else (300 if slow else 60)
             with opener(req, timeout=timeout) as res:
                 response_code = res.status
                 response_headers = passthrough_headers(res.getheaders())
@@ -889,12 +935,16 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 ):
                     detail = detail.replace(form, "[key]")
             print(f"proxy error: {detail}", file=sys.stderr, flush=True)
-            response_code = 500
-            response_body = json.dumps({"error": {"message": "proxy error"}}).encode("utf-8")
-            response_headers = [
-                ("Content-Type", "application/json"),
-                ("X-Aurora-Upstream-Outcome", "unknown"),
-            ]
+            response_headers = [("Content-Type", "application/json")]
+            if isinstance(e, urllib.error.URLError):
+                # urllib raises this only when it could not connect or finish sending.
+                response_code = 503
+                message = "the model provider could not be reached"
+            else:
+                response_code = 500
+                message = "proxy error"
+                response_headers.append(("X-Aurora-Upstream-Outcome", "unknown"))
+            response_body = json.dumps({"error": {"message": message}}).encode("utf-8")
 
         if relayed is not None:
             res_data = stream_response_data(relayed)
@@ -953,6 +1003,8 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             if changed:
                 response_body = json.dumps(answered).encode()
 
+        if response_code >= 300 and not keep_failed_body(len(original)):
+            req_data = omitted_body(original, req_data)
         recorded = self.log_transcript(req_data, log_data, stream=stream)
 
         if relayed is not None:

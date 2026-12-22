@@ -1420,3 +1420,15 @@ def test_compose_replaces_the_requests_temperature_and_top_p():
     assert data["temperature"] == 0.2
     assert data["top_p"] == 0.5
     assert data["user"] == "kept"
+
+
+def test_the_other_name_of_the_token_limit_cannot_exceed_the_quota():
+    body = json.dumps({"max_tokens": 10, "max_completion_tokens": 90_000}).encode()
+    composed, _ = rs.compose_body(body, {"max_tokens": 50})
+    assert json.loads(composed) == {"max_tokens": 50}
+    prompt = rs.estimate_prompt_tokens(body)
+    assert rs.reservation_for(body, 1000) == prompt + 90_000
+    for unusable in ("many", True, None):
+        odd = json.dumps({"max_tokens": 10, "max_completion_tokens": unusable}).encode()
+        reserved = rs.reservation_for(odd, 1000)
+        assert reserved == rs.estimate_prompt_tokens(odd) + 1000

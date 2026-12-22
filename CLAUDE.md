@@ -239,6 +239,13 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      The named-volume and external-storage modes grow on demand with no per-image ceiling.
    - The **proxy logs request/response bodies, never headers**, so no key ever enters the transcript.
      The recorder also appends per-request `open`/`close`/usage events and socket lifecycle events
+     For the same reason `build_forward_headers` sends only fixed headers upstream, never one the
+     agent wrote. A cloud request is forwarded as the parsed document that was checked, not as the
+     received bytes, and `n` above 1 is refused, because its extra output escapes the token quotas.
+     A request the recorder refuses is recorded in full only up to `REJECTED_AUDIT_BYTES`, and all failed
+     requests together up to `FAILED_RECORD_HOURLY_BYTES` an hour. Beyond that the record holds the size,
+     digest, first bytes and message and tool counts. Otherwise refusals, which cost nothing, could
+     fill the transcript disk.
      (no message content, no headers) to `events.jsonl` on the transcripts volume. The observer reads
      them for its stream lanes.
    - The **diode is egress-only** and answers a *closed command vocabulary* — no code or arbitrary
