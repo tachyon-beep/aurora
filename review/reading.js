@@ -9,14 +9,18 @@ const readingParts = [
 ];
 // Kept while the page is open, so turning a page does not reset what the reader chose.
 const readingChoice = { hidden: new Set(), expanded: false };
-const FOLD_LINES = 14;
-const FOLD_CHARS = 1400;
+// A phone shows less of a long text and fewer turns at a time.
+const phone = window.matchMedia("(max-width: 740px)");
+const foldLines = () => (phone.matches ? 7 : 14);
+const foldChars = () => (phone.matches ? 420 : 1400);
+const PHONE_TURNS = 10;
 
 function foldable(parent, part, label, shown, full, tag = "pre") {
   const box = add(parent, "div", "", "part part-" + part);
   if (label) add(box, "span", label, "part-label");
   const text = add(box, tag, shown.text, "part-text");
-  const long = shown.text.length > FOLD_CHARS || shown.text.split("\n", FOLD_LINES + 1).length > FOLD_LINES;
+  const lines = foldLines();
+  const long = shown.text.length > foldChars() || shown.text.split("\n", lines + 1).length > lines;
   const cut = shown.chars > shown.text.length;
   if (!long && !cut) return box;
   const foot = add(box, "div", "", "part-foot");
@@ -47,15 +51,10 @@ function readingTurn(parent, t, s) {
   card.dataset.key = t.key;
   card.tabIndex = -1;
   const line = add(card, "div", "", "rowline");
-  const name =
-    t.kind === "turn"
-      ? "Turn " + t.turn
-      : t.kind === "attempt"
-        ? "Turn " + t.turn + ", earlier attempt"
-        : "Model call " + t.seq;
-  link(line, name, href(s.agent, "activity", { key: t.key }), "agent-link");
+  add(line, "h2", recordName(t));
   add(line, "time", stamp(t.epoch));
-  if (t.error) add(card, "p", t.error, "warn");
+  link(line, "Full record", href(s.agent, "activity", { key: t.key }), "record-link");
+  if (t.error) add(card, "p", "The request failed: " + t.error, "warn");
   if (t.prompt) foldable(card, "reply", "Asked", t.prompt, field("request"));
   if (t.reasoning) foldable(card, "reasoning", "Reasoning", t.reasoning, field("reasoning"), "div");
   if (t.summary)
@@ -65,7 +64,7 @@ function readingTurn(parent, t, s) {
     const action = add(card, "section", "", "part-call");
     const head = add(action, "div", "", "rowline part part-action");
     add(head, "strong", call.name, "part-tool");
-    if (call.self_edit) add(head, "span", "edits its own source", "tag");
+    if (call.self_edit) add(head, "span", "changes its own code", "tag");
     for (const a of call.arguments) {
       if (!a.text) continue;
       if (a.text.length <= 100 && !a.text.includes("\n") && a.chars === a.text.length)
@@ -83,11 +82,24 @@ function readingTurn(parent, t, s) {
 }
 
 async function readingView(view, s, signal) {
-  const { life, after, before, around, turn } = s.q;
+  const { life, after, before, around, turn, at: time } = s.q;
   const req = (path, q) => get(endpoint(s.agent, path, q), signal);
   let target = around;
   if (life && turn && !around) target = (await req("find", { in: life, turn })).key;
-  const data = await req("reading", { life, after, before, around: target });
+  if (time && !around) {
+    // The review names a turn by its time. Several records, or none, are a list to choose from.
+    const { entries } = await req("activity", { at: time, stream: "core", limit: 2 });
+    if (entries.length !== 1 || entries[0].life == null) {
+      location.replace(href(s.agent, "activity", { at: time, stream: "core" }));
+      return;
+    }
+    target = entries[0].key;
+    history.replaceState(history.state, "", href(s.agent, "read", { around: target }));
+  }
+  const limit = phone.matches ? PHONE_TURNS : null;
+  const data = await req("reading", { life, after, before, around: target, limit });
+  // A reader who comes back keeps their place on the page. A new link goes to its turn.
+  const jump = target && returnTo == null;
   const go = (q) => (location.hash = href(s.agent, "read", q));
   const at = data.lives.findIndex((l) => l.life === data.life);
 
@@ -99,13 +111,13 @@ async function readingView(view, s, signal) {
     option(chosen, l.life, l.ordinal + (l === data.lives.at(-1) && data.open && at === data.lives.length - 1 ? " · current" : ""));
   chosen.value = data.life;
   chosen.onchange = () => go({ life: chosen.value, after: 0 });
-  const jump = add(place, "form", "", "filters");
-  const input = add(add(jump, "label", "Turn "), "input");
+  const find = add(place, "form", "", "filters");
+  const input = add(add(find, "label", "Turn "), "input");
   input.type = "number";
   input.min = "1";
   input.required = true;
-  add(jump, "button", "Go").type = "submit";
-  jump.onsubmit = (e) => {
+  add(find, "button", "Go").type = "submit";
+  find.onsubmit = (e) => {
     e.preventDefault();
     go({ life: data.life, turn: input.value });
   };
@@ -132,7 +144,7 @@ async function readingView(view, s, signal) {
   });
   const name = () => (expand.textContent = readingChoice.expanded ? "Collapse all" : "Expand all");
   name();
-  meta(parts, "Keys: j next turn, k previous turn");
+  meta(parts, "Keys: j next turn, k previous turn").classList.add("read-keys");
 
   const pager = () => {
     const nav = add(view, "nav", "", "tools read-pager");
@@ -155,7 +167,7 @@ async function readingView(view, s, signal) {
   if (!data.turns.length) empty(list, "No turns are recorded for this life.");
   for (const t of data.turns) readingTurn(list, t, s);
   if (data.turns.length) pager();
-  if (target)
+  if (jump)
     requestAnimationFrame(() => {
       if (!signal.aborted) focusTurn(list.querySelector('[data-key="' + CSS.escape(target) + '"]'));
     });

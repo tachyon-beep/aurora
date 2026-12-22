@@ -77,28 +77,17 @@ def test_shared_press_displays_recent_text_and_images_as_data(tmp_path):
 
 @pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
 def test_provider_summary_is_visible_when_agent_overview_opens(tmp_path):
-    turn = {"reasoning": "Reasoning summary\n\nA visible observation."}
-    agent = {
-        "agent": 1,
-        "model": "gpt-6.1-terra",
-        "effort": "xhigh",
-        "stage": {"stats": {}, "turns": [turn]},
-    }
+    agent = {"agent": 1, "model": "gpt-6.1-terra", "effort": "xhigh", "stage": {"stats": {}}}
     fleet = json.dumps({"mode": "live", "agents": [agent]})
-    script = (
-        f"window.fetch = async () => Response.json({fleet});"
-        + """
-    new MutationObserver(() => {
-          const paragraph = document.querySelector(".reasoning-summary p");
-          document.body.dataset.summaryVisible = Boolean(paragraph &&
-            !paragraph.closest("details:not([open])") && paragraph.getBoundingClientRect().height);
-        }).observe(document.body, {childList: true, subtree: true});
+    turn = {"seq": 9, "key": "k9", "kind": "turn", "turn": 4, "life": 2, "epoch": 1}
+    turn |= {"reasoning_summary": "**Plan**\n\nA visible observation.", "actions": []}
+    script = f"""
+    window.fetch = async (url) => Response.json(
+      url.includes("/activity?") ? {{entries: [{json.dumps(turn)}]}} : {fleet});
     """
-    )
     dom = render(tmp_path, "#agent/1/overview", script)
     assert "gpt-6.1-terra · xhigh" in dom
-    assert "<p>A visible observation.</p>" in dom
-    assert 'data-summary-visible="true"' in dom
+    assert '<p class="thought">Plan A visible observation.</p>' in dom
 
 
 @pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
@@ -173,7 +162,7 @@ def test_fleet_uses_shared_token_scale_and_lively_cameras(tmp_path):
     assert "height: 22px" in view and "height: 11px" in view
     assert view.index("Camera 5") < view.index("Camera 4") < view.index("Camera 3")
     assert "Camera 1" not in view and "Camera 2" not in view
-    assert "Writing a play" in view and "key=entry50" in view
+    assert "Writing a play" in view and "around=entry50" in view
 
 
 @pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
@@ -288,9 +277,9 @@ def test_highlights_offer_a_distinct_story_when_the_roster_shows_the_last_reply(
     };
     """
     dom = render(tmp_path, "#fleet", script).split("<noscript>", 1)[0]
-    assert "The notebook · A tide table" in dom and "key=story" in dom
-    assert dom.count("The newest reply") == 1 and "key=new" in dom
-    assert "Called done" not in dom
+    assert "The notebook · A tide table" in dom and "around=story" in dom
+    assert dom.count("The newest reply") == 1 and "around=new" in dom
+    assert "End this life" not in dom
 
 
 @pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
@@ -429,7 +418,7 @@ def test_solo_issue_fills_the_column_with_earlier_dispatches(tmp_path, solo):
 
 @pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
 @pytest.mark.parametrize("reply", [None, "A written reply."])
-def test_an_exchange_without_response_text_still_opens(tmp_path, reply):
+def test_a_record_without_a_reply_still_opens(tmp_path, reply):
     entry = {"seq": 6, "epoch": 1, "actions": [{"name": "list_dir", "pos": 1}]}
     shown = reply and {"text": reply, "lines_shown": 1, "lines_total": 1}
     script = f"""
@@ -449,8 +438,8 @@ def test_an_exchange_without_response_text_still_opens(tmp_path, reply):
     body = dom.split("<body", 1)[1].split("<script", 1)[0]
     assert "HTTP 404" not in body
     assert ">list_dir</a>" in body
-    assert ("Response text</a>" in body) == bool(reply)
-    assert (reply or "called tools in this exchange and wrote no response text") in body
+    assert (">Reply</a>" in body) == bool(reply)
+    assert (reply or "only called tools here and wrote no reply") in body
 
 
 @pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
@@ -515,3 +504,144 @@ def test_newspaper_sets_what_was_intended_beside_what_happened(tmp_path, size):
     assert "Achieved" in aims and "Did not work" in aims
     assert aims.count("See the turn") == 1
     assert "12 new since the last edition" in dom
+
+
+SOLO = """if (url === "/api/fleet") return Response.json({mode: "paused", run_id: "run",
+  captured_at: 100, agents: [{agent: 1, model: "bolt", solo: true, stage: {stats: {incarnation: 1,
+  turns_this_life: 7, turns_this_life_exact: true, self_edits_this_life: 2, errors_this_life: 3}}}]});"""
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_the_first_page_explains_the_experiment_and_says_what_was_done(tmp_path):
+    rows = [
+        {"seq": 9, "key": "k9", "kind": "turn", "turn": 7, "life": 1, "epoch": 3, "stream": "core"},
+        {"seq": 8, "key": "k8", "kind": "attempt", "turn": 7, "life": 1, "epoch": 2},
+        {"seq": 7, "key": "k7", "kind": "stream", "turn": None, "life": None, "epoch": 1},
+    ]
+    rows[0]["actions"] = [
+        {"name": "run_command", "arg": "ls <b>/state</b>"},
+        {"name": "edit_file", "arg": "agent.py", "self_edit": 1},
+        {"name": "diode_news", "arg": ""},
+        {"name": "constructor", "arg": ""},
+    ]
+    rows[1]["error"] = "offline"
+    script = f"""
+    window.fetch = async (url) => {{
+      {SOLO}
+      if (url.includes("/activity?")) return Response.json({{entries: {json.dumps(rows)}}});
+      return Response.json({{report: {{headline: "An early start", cutoff: 1}}}});
+    }};
+    """
+    dom = render(tmp_path, "", script)
+    view = dom.split('id="view"', 1)[1].split("<script", 1)[0]
+    assert "experiment with one AI agent" in view and "A life is one conversation" in view
+    assert view.index("experiment with one") < view.index("An early start") < view.index("Turns")
+    for name, value in (("Turns", 7), ("Self-edits", 2), ("Failed requests", 3)):
+        assert f"<span>{name}</span><strong>{value}</strong>" in view
+    assert "<strong>Run command</strong><code>ls &lt;b&gt;/state&lt;/b&gt;</code>" in view
+    assert "changes its own code" in view and "Diode: news" in view
+    assert "<strong>constructor</strong>" in view
+    assert 'href="#agent/1/read?around=k9">Turn 7</a>' in view
+    assert "Turn 7, earlier attempt" in view and "The request failed: offline" in view
+    assert 'href="#agent/1/activity?key=k7">Model call 7</a>' in view
+    assert "xchange" not in view
+    sections = dom.split('id="sections"', 1)[1].split("</nav>", 1)[0]
+    assert sections.index("Lives") < sections.index("Advanced") < sections.index("Files")
+    assert '<optgroup label="Advanced">' in dom
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+@pytest.mark.parametrize("route", ["#agnet/1/read", "#agent/1/nothing", "#constructor"])
+def test_an_unknown_address_says_so(tmp_path, route):
+    script = f"window.fetch = async (url) => {{ {SOLO} return Response.json({{}}); }};"
+    dom = render(tmp_path, route, script)
+    assert '<h1 id="heading">Page not found</h1>' in dom
+    assert "There is no page at this address." in dom and "Recent turns" not in dom
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_a_search_marks_the_match_as_text(tmp_path):
+    row = {"seq": 9, "key": "k9", "kind": "turn", "turn": 7, "life": 1, "epoch": 3, "actions": []}
+    row["match"] = {"field": "input", "text": ["<i>a", "gull", " flew</i>"]}
+    row["output"] = "A reply that does not hold the word."
+    script = f"""
+    window.fetch = async (url) => {{
+      {SOLO}
+      return Response.json({{entries: [{json.dumps(row)}], streams: ["core"]}});
+    }};
+    """
+    dom = render(tmp_path, "#agent/1/activity?q=gull", script)
+    assert "Result or message</strong> &lt;i&gt;a<mark>gull</mark> flew&lt;/i&gt;" in dom
+    view = dom.split('id="view"', 1)[1].split("<script", 1)[0]
+    assert "Turns that match" in view and "does not hold" not in view
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_back_returns_to_the_same_place(tmp_path):
+    script = f"""
+    const rows = Array.from({{length: 40}}, (_, n) => ({{seq: 99 - n, key: "k" + n, kind: "turn",
+      turn: 99 - n, life: 1, epoch: 1, output: "Line ".repeat(60), actions: []}}));
+    const part = {{text: "A thought", chars: 9}};
+    // Headless Chrome draws no frames while it only prints the page.
+    window.requestAnimationFrame = (step) => setTimeout(step, 0);
+    window.fetch = async (url) => {{
+      {SOLO}
+      if (url.includes("/reading")) return Response.json({{life: "a", ordinal: 1, open: true,
+        lives: [{{life: "a", ordinal: 1}}], turns: rows.map((r) => ({{...r, reasoning: part, calls: []}}))}});
+      return Response.json({{entries: rows, streams: ["core"]}});
+    }};
+    const seen = document.body.dataset, settled = (section, done) => {{
+      const ready = seen.section === section && location.hash.startsWith("#agent/1/" + section) &&
+        document.querySelector('#view[aria-busy="false"] .rowline');
+      setTimeout(ready ? done : () => settled(section, done), 100);
+    }};
+    settled("activity", () => {{
+      window.scrollTo(0, 1500);
+      const link = [...document.querySelectorAll(".rowline .agent-link")]
+        .find((a) => a.getBoundingClientRect().top > 0);
+      seen.opened = link.hash;
+      link.click();
+      settled("read", () => {{
+        seen.focused = document.activeElement.dataset.key;
+        window.scrollTo(0, 0);
+        history.back();
+        settled("activity", () => {{
+          seen.back = Math.round(scrollY);
+          seen.kept = history.state.y;
+        }});
+      }});
+    }});
+    """
+    dom = render(tmp_path, "#agent/1/activity", script)
+    body = dom.split("<body", 1)[1].split(">", 1)[0]
+    assert 'data-back="1500"' in body and 'data-kept="1500"' in body
+    key = body.split("around=", 1)[1].split('"', 1)[0]
+    assert f'data-focused="{key}"' in body
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+@pytest.mark.parametrize("found,opened", [(1, "read"), (2, "activity"), (0, "activity")])
+def test_a_link_by_time_opens_one_turn_or_the_list(tmp_path, found, opened):
+    script = f"""
+    const row = {{seq: 9, key: "k9", kind: "turn", turn: 7, life: 1, epoch: 3, actions: []}};
+    window.fetch = async (url) => {{
+      {SOLO}
+      if (url.includes("/reading")) return Response.json({{life: "a", ordinal: 1, open: true,
+        lives: [{{life: "a", ordinal: 1}}], turns: [{{...row, calls: []}}]}});
+      return Response.json({{entries: Array({found}).fill(row), streams: ["core"]}});
+    }};
+    """
+    dom = render(tmp_path, "#agent/1/read?at=2026-12-20T10:00:00Z", script)
+    title = {"read": "Read", "activity": "Transcript"}[opened]
+    assert f'<h1 id="heading">{title}</h1>' in dom
+    view = dom.split('id="view"', 1)[1].split("<script", 1)[0]
+    assert view.count(">Turn 7<") == max(found, 0)
+
+
+@pytest.mark.skipif(not CHROME.exists(), reason="headless Chrome is not installed")
+def test_a_server_in_front_that_answers_with_a_page_is_explained(tmp_path):
+    script = """
+    window.fetch = async () => new Response("<h1>Aurora is between runs</h1>", {status: 503});
+    """
+    dom = render(tmp_path, "#review", script)
+    assert "Aurora is starting or between runs. Try again in a few minutes." in dom

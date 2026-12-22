@@ -1,18 +1,16 @@
-/* The reading view shares the console mast, then gives the rest of the page to the issue. */
+/* The reading view keeps the console's menu, then gives the rest of the page to the issue. */
 body[data-page="review"] {
-  background: #e5e5da;
+  background: var(--desk);
 }
-body[data-page="review"] .layout {
-  display: block;
-  max-width: 1280px;
-  min-height: 0;
+:root {
+  --desk: #e5e5da;
 }
-body[data-page="review"] .layout > aside,
 body[data-page="review"] .mast-title,
 body[data-page="review"]:has(.paper) .intro {
   display: none;
 }
 body[data-page="review"] main {
+  max-width: 1280px;
   padding: 18px 20px 36px;
 }
 body[data-page="review"] .mast {
@@ -52,6 +50,8 @@ body[data-page="review"] .mast {
   --faint: #b7b1a1;
   --dim: #57554c;
   --red: #963d2a;
+  --done: #1c5c3b;
+  --inset: #eee9dc;
   --roman: "Times New Roman", "Nimbus Roman", "TeX Gyre Termes", serif;
   --news: "Georgia", "Bitstream Charter", "TeX Gyre Pagella", serif;
   --sans: "Lato", "Segoe UI", Arial, sans-serif;
@@ -60,7 +60,7 @@ body[data-page="review"] .mast {
 }
 .paper {
   padding: 21px 40px 28px;
-  border: 1px solid #d1cfbf;
+  border: 1px solid var(--faint);
   box-shadow: 0 4px 18px #29352111;
   font: 18px/1.52 var(--news);
   overflow-wrap: anywhere;
@@ -126,7 +126,7 @@ body[data-page="review"] .mast {
 }
 .lead {
   padding-right: 27px;
-  border-right: 1px solid #817e72;
+  border-right: 1px solid var(--faint);
 }
 .cap {
   display: flex;
@@ -167,7 +167,7 @@ body[data-page="review"] .mast {
   border-block: 1.5px solid var(--print);
 }
 .paper figcaption {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   color: var(--dim);
   letter-spacing: 0.08em;
@@ -209,7 +209,7 @@ body[data-page="review"] .mast {
 }
 .dispatches > .paper-label {
   display: block;
-  font-size: 11px;
+  font-size: 12px;
   letter-spacing: 0.14em;
   padding-bottom: 10px;
   border-bottom: 3px double var(--print);
@@ -218,7 +218,7 @@ body[data-page="review"] .mast {
   margin-top: 22px;
 }
 .dispatch {
-  border-bottom: 1px solid #958f80;
+  border-bottom: 1px solid var(--faint);
   padding: 14px 0;
 }
 .dispatch:last-child {
@@ -251,7 +251,7 @@ body[data-page="review"] .mast {
   padding: 9px 0 3px;
 }
 .paper details[open] {
-  background: #eee9dc;
+  background: var(--inset);
   padding: 4px 13px 13px;
   margin-top: 8px;
 }
@@ -300,7 +300,7 @@ body[data-page="review"] .mast {
   }
   .paper-head strong,
   .dateline {
-    font-size: 11px;
+    font-size: 12px;
   }
   .copy {
     columns: 1;
@@ -369,7 +369,7 @@ body[data-page="review"] .mast {
     display: none;
   }
   .dateline {
-    font-size: 10px;
+    font-size: 12px;
     gap: 6px;
     letter-spacing: 0.05em;
     flex-wrap: wrap;
@@ -408,18 +408,23 @@ body[data-page="review"] .mast {
     font-size: 28px;
   }
   .paper footer {
-    font-size: 10px;
+    font-size: 13px;
     flex-wrap: wrap;
   }
   .paper figcaption,
   .byline {
-    font-size: 10px;
+    font-size: 12px;
+  }
+  .paper a:not(.wordmark) {
+    display: inline-flex;
+    align-items: center;
+    min-height: 32px;
   }
   .paper h1 {
     font-size: clamp(37px, 8vw, 52px);
   }
   .cap {
-    font-size: 11px;
+    font-size: 12px;
   }
   .paper summary {
     padding-block: 12px;
@@ -429,8 +434,12 @@ body[data-page="review"] .mast {
   }
 }
 @media print {
-  body[data-page="review"] .mast {
+  body[data-page="review"] .mast,
+  body[data-page="review"] .layout > aside {
     display: none;
+  }
+  body[data-page="review"] .layout {
+    display: block;
   }
   body[data-page="review"] main {
     padding: 0;
@@ -472,7 +481,7 @@ body[data-page="review"] .mast {
   font: 700 14px/1.6 var(--sans);
 }
 .aim-achieved {
-  color: #1c5c3b;
+  color: var(--done);
 }
 .aim-failed {
   color: var(--red);
@@ -490,5 +499,20 @@ body[data-page="review"] .mast {
 @media (max-width: 640px) {
   .aim {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media screen and (prefers-color-scheme: dark) {
+  :root {
+    --desk: #0f1513;
+  }
+  .paper,
+  .front-page {
+    --print: #ebe5d6;
+    --paper: #21211c;
+    --faint: #5b574a;
+    --dim: #b9b2a1;
+    --red: #ea9a82;
+    --done: #8fd0a9;
+    --inset: #2b2a24;
   }
 }

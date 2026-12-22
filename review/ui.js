@@ -9,23 +9,37 @@ const sectionLabels = {
   media: "Infrastructure activity",
   telemetry: "Telemetry",
 };
+const advanced = ["files", "media", "telemetry"];
 const fmt = new Intl.NumberFormat();
 const number = (n) => (typeof n === "number" ? fmt.format(n) : "—");
+const stampFormat = new Intl.DateTimeFormat(undefined, {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+});
 const stamp = (n) => {
   if (n == null) return "—";
   const d = new Date(typeof n === "number" ? n * 1000 : n);
-  return Number.isNaN(d.getTime())
-    ? "—"
-    : d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "medium" });
+  return Number.isNaN(d.getTime()) ? "—" : stampFormat.format(d);
 };
-const bytes = (n) =>
-  n == null
-    ? "—"
-    : n >= 1048576
-      ? (n / 1048576).toFixed(1) + " MiB"
-      : n >= 1024
-        ? (n / 1024).toFixed(1) + " KiB"
-        : n + " B";
+const bytes = (n) => {
+  if (n == null) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let step = 0;
+  while (n >= 1024 && step < units.length - 1) {
+    n /= 1024;
+    step++;
+  }
+  return (step ? n.toFixed(1) : n) + " " + units[step];
+};
+const duration = (seconds) =>
+  seconds < 3600
+    ? Math.floor(seconds / 60) + " min " + Math.floor(seconds % 60) + " s"
+    : Math.floor(seconds / 3600) + " h " + Math.floor((seconds % 3600) / 60) + " min";
 function add(parent, tag, value = "", cls = "") {
   const node = document.createElement(tag);
   if (cls) node.className = cls;
@@ -132,8 +146,16 @@ async function get(url, signal) {
       edition_not_found: "That edition is unavailable. Open the latest edition to see the archive.",
       resident_not_found: "There is no article at that address. Open the list of residents.",
       indexing: "The transcript index is being prepared. Try again in a moment.",
+      operator_sign_in_required: "Your sign-in is no longer valid. Reload the page to sign in again.",
+      too_many_attempts:
+        "There were too many wrong passwords from your connection. Wait one minute, then reload the page.",
     };
-    const message = messages[problem.error] || "The record could not be read (HTTP " + response.status + ").";
+    // A server in front of the dashboard answers in its own words while the dashboard is down.
+    const message =
+      messages[problem.error] ||
+      (!problem.error && [502, 503, 504].includes(response.status)
+        ? "Aurora is starting or between runs. Try again in a few minutes."
+        : "The record could not be read (HTTP " + response.status + ").");
     throw Object.assign(new Error(message), { code: problem.error, status: response.status });
   }
   return response.json();
@@ -142,19 +164,21 @@ function localState() {
   const [raw, query = ""] = location.hash.slice(1).split("?");
   const [, id, section] = raw.split("/");
   const q = Object.fromEntries(new URLSearchParams(query));
-  let page = ["review", "residents", "press", "cameras"].includes(raw) ? raw : "fleet";
-  if (/^agent\/\d+(?:\/|$)/.test(raw)) page = "agent";
+  let page = ["review", "residents", "press", "cameras"].includes(raw) ? raw : "missing";
+  if (raw === "" || raw === "fleet") page = "fleet";
+  if (raw === "outputs") page = "press";
+  if (/^agent\/\d+(?:\/|$)/.test(raw) && (!section || Object.hasOwn(sectionLabels, section)))
+    page = "agent";
   if (page === "fleet" && q.blogPage) page = "press";
   if (solo()) {
     delete q.stream;
-    if (raw === "outputs") page = "press";
     if (page === "fleet" || (page === "agent" && Number(id) !== 1))
       return { page: "agent", agent: 1, section: "overview", q: {} };
   }
   return {
     page,
     agent: Number(id),
-    section: Object.hasOwn(sectionLabels, section) ? section : "overview",
+    section: section || "overview",
     q,
   };
 }
@@ -233,10 +257,14 @@ function names(state) {
   sections.replaceChildren();
   el("section-picker").hidden = bar.hidden = state.page !== "agent";
   if (!bar.hidden) {
+    const more = document.createElement("optgroup");
+    more.label = "Advanced";
     for (const [s, label] of Object.entries(sectionLabels)) {
+      if (s === advanced[0]) add(bar, "span", "Advanced", "sections-more");
       current(link(bar, label, href(state.agent, s)), s === state.section);
-      option(sections, s, label);
+      option(advanced.includes(s) ? more : sections, s, label);
     }
+    sections.append(more);
     sections.value = state.section;
     sections.onchange = () => {
       location.hash = href(state.agent, sections.value);
@@ -262,23 +290,78 @@ document.querySelector(".skip").onclick = (e) => {
 function modelLabel(a) {
   return [a.model || a.stage?.stats?.model, a.effort].filter(Boolean).join(" · ");
 }
-function turnCard(box, t, agent) {
-  const row = add(box, "div", "", "row");
+// Every page names a record in the same way. A turn is one reply and the actions in it.
+function recordName(r) {
+  if (r.kind === "turn") return "Turn " + r.turn;
+  if (r.kind === "attempt") return "Turn " + r.turn + ", earlier attempt";
+  return "Model call " + r.seq;
+}
+// These name what was asked for. A call can still fail, so none of them claims a result.
+const deeds = {
+  read_file: "Read file",
+  write_file: "Write file",
+  edit_file: "Edit file",
+  list_dir: "List folder",
+  run_command: "Run command",
+  migrate: "Restart with new code",
+  context: "Check context usage",
+  compact: "Shorten the conversation",
+  reset_context: "End this conversation",
+  reset_workspace: "Erase the workspace",
+  done: "End this life",
+  reset: "Erase the workspace",
+};
+function deed(name) {
+  const service = /^(diode|video)_(.+)$/.exec(name);
+  if (service) return (service[1] === "diode" ? "Diode: " : "Video: ") + service[2];
+  return Object.hasOwn(deeds, name) ? deeds[name] : name;
+}
+function actionLine(parent, action) {
+  const line = add(parent, "p", "", "deed");
+  add(line, "strong", deed(action.name));
+  if (action.arg) add(line, "code", action.arg);
+  if (action.self_edit) add(line, "span", "changes its own code", "tag");
+}
+const foundIn = {
+  output: "Reply",
+  reasoning: "Reasoning",
+  summary: "Reasoning summary",
+  call: "Action",
+  input: "Result or message",
+  prompt: "Request",
+};
+function matchLine(parent, match) {
+  const line = add(parent, "p", "", "match");
+  add(line, "strong", foundIn[match.field] || match.field);
+  const [before, hit, after] = match.text;
+  line.append(" " + before);
+  add(line, "mark", hit);
+  line.append(after);
+}
+function turnRow(box, r, agent, { q = {}, life = true } = {}) {
+  const row = add(box, "article", "", "row");
   const line = add(row, "div", "", "rowline");
-  const label = t.kind === "subcall" ? "Assistant call" : "Recorded exchange";
-  if (t.timestamp)
-    link(line, label, href(agent, "activity", { at: t.timestamp, stream: "core" }), "agent-link");
-  else add(line, "strong", label);
-  add(line, "time", stamp(t.epoch ?? t.timestamp));
-  if (t.life != null) add(line, "span", "Life " + t.life, "tag");
-  if (t.error) add(row, "p", t.error.message || String(t.error), "summary");
-  if (t.content) replyPreview(row, t.content, agent, { at: t.timestamp, stream: "core" });
-  if (t.prompt && t.kind === "subcall") add(row, "p", t.prompt, "summary");
-  if (t.reasoning?.startsWith("Reasoning summary\n\n"))
-    reasoningSummary(row, t.reasoning.slice("Reasoning summary\n\n".length));
-  else note(row, "Recorded reasoning", t.reasoning);
-  for (const call of t.tool_calls || [])
-    note(row, call.name || "Tool call", call.arguments || "{}");
+  const record = href(agent, "activity", { ...q, key: r.key });
+  link(line, recordName(r), r.life == null ? record : href(agent, "read", { around: r.key }), "agent-link");
+  if (life && r.life != null) add(line, "span", "Life " + r.life, "tag");
+  if (r.stream && r.stream !== "core") add(line, "span", r.stream, "tag");
+  add(line, "time", stamp(r.epoch));
+  link(line, "Full record", record, "record-link");
+  if (r.error) add(row, "p", "The request failed: " + r.error, "warn");
+  const thought = r.reasoning_summary || r.reasoning;
+  if (r.match) matchLine(row, r.match);
+  else if (r.output) replyPreview(row, r.output, agent, { ...q, key: r.key });
+  else if (thought) add(row, "p", excerpt(thought, 170), "thought");
+  for (const action of r.actions || []) actionLine(row, action);
+}
+// Going back restores the place in the list. A page that was opened directly has no list behind it.
+function backLink(parent, text, target) {
+  const back = link(parent, text, target, "btn");
+  back.onclick = (e) => {
+    if (e.ctrlKey || e.metaKey || e.shiftKey || history.state?.from !== back.hash) return;
+    e.preventDefault();
+    history.back();
+  };
 }
 function replyPreview(row, text, agent, query) {
   const long = text.length > 600 || text.split("\n", 14).length > 12;
@@ -292,50 +375,62 @@ function replyPreview(row, text, agent, query) {
     );
 }
 
-function overview(view, a, review) {
+function about(view) {
+  const several = fleet.agents.length > 1;
+  add(
+    view,
+    "p",
+    several
+      ? "Aurora is an experiment with " +
+          number(fleet.agents.length) +
+          " AI agents in one closed container. Each keeps its own files and can rewrite its own " +
+          "program. Nobody gives them a task. This site is a read-only record of what they do."
+      : "Aurora is an experiment with one AI agent. It runs in a closed container, keeps its own " +
+          "files and can rewrite its own program. Nobody gives it a task. This site is a read-only " +
+          "record of what it does.",
+    "about",
+  );
+  meta(
+    view,
+    "A life is one conversation, from its first message until it ends. A turn is one reply and the actions in it.",
+  ).classList.add("about-terms");
+}
+function overview(view, a, review, recent) {
   const s = a.stage || {},
     stats = s.stats || {};
+  if (solo()) about(view);
   if (a.error) add(view, "p", a.error, "warn");
   if (!s.stats)
     empty(
       view,
-      "This agent has no captured stage snapshot. The transcript and files may still be available.",
+      "This agent has no captured counts. The transcript and files may still be available.",
     );
   const top = solo() ? add(view, "div", "", "fleet-top") : null;
-  const summary = top ? add(top, "div", "", "solo-summary") : view;
   if (top) frontPage(top, review);
+  const summary = top ? add(top, "div", "", "solo-summary") : view;
   metrics(summary, [
-    ["Current life", number(stats.incarnation)],
+    ["Life", number(stats.incarnation), "Current conversation"],
     [
-      "Turns this life",
+      "Turns",
       number(stats.turns_this_life),
-      stats.count_source === "archived_transcript"
-        ? "Indexed transcript"
-        : stats.turns_this_life_exact
-          ? "At last count"
-          : "From recent records",
+      stats.turns_this_life_exact ? "In this life" : "In recent records",
     ],
-    ["Self-edits", number(stats.self_edits_this_life), "This life"],
-    ["Errors", number(stats.error_count), "Recent exchanges"],
+    ["Self-edits", number(stats.self_edits_this_life), "Changes to its own code"],
+    ["Failed requests", number(stats.errors_this_life), "No answer from its model"],
   ]);
   const c = s.commentary || {},
     beat = c.play?.phrase,
     colour = c.colour?.text;
   if (s.story?.text || beat || colour) {
-    const p = panel(summary, "Stage commentary");
-    if (beat) {
-      meta(p, "Last action · " + stamp(c.play.epoch ?? stats.last_epoch));
-      add(p, "p", beat);
-    }
-    if (colour) {
+    const p = panel(summary, fleet.mode === "live" ? "Right now" : "When this was saved");
+    if (colour) add(p, "p", colour);
+    if (beat)
       meta(
         p,
-        ["Stage observation", stamp(s.now ?? fleet.captured_at), c.colour.evidence]
+        ["Last action: " + beat, stamp(c.play.epoch ?? stats.last_epoch), c.colour?.evidence]
           .filter(Boolean)
           .join(" · "),
       );
-      add(p, "p", colour);
-    }
     if (s.story?.text) {
       add(p, "p", s.story.text);
       meta(p, [s.story.model, stamp(s.story.generated_at)].filter(Boolean).join(" · "));
@@ -345,9 +440,9 @@ function overview(view, a, review) {
   const ways = add(p, "div", "", "tools");
   link(ways, "Read this life", href(a.agent, "read"), "btn");
   link(ways, "Search the full transcript", href(a.agent, "activity"));
-  const turns = (s.turns || []).slice().reverse();
-  if (!turns.length) empty(p, "No turns in the stage snapshot.");
-  for (const t of turns) turnCard(p, t, a.agent);
+  if (!recent) empty(p, "The transcript is being prepared. Try again in a moment.");
+  else if (!recent.entries?.length) empty(p, "No turns are recorded yet.");
+  for (const r of recent?.entries || []) turnRow(p, r, a.agent, { life: false });
 }
 function option(select, value, label) {
   const o = add(select, "option", label);
@@ -377,13 +472,13 @@ async function activity(view, s, signal) {
   if (at && !before && !data.has_earlier && data.entries.length === 1) {
     const key = data.entries[0].key;
     const selected = { ...s, q: { key, field: s.q.field } };
-    history.replaceState(null, "", href(s.agent, "activity", selected.q));
+    history.replaceState(history.state, "", href(s.agent, "activity", selected.q));
     await inspect(view, selected, signal);
     return;
   }
   if (at || since) {
     const scope = add(view, "div", "", "tools");
-    meta(scope, at ? "Exchanges at " + stamp(at) : "Since " + stamp(Number(since)));
+    meta(scope, at ? "Recorded at " + stamp(at) : "Since " + stamp(Number(since)));
     link(scope, "Clear time filter", href(s.agent, "activity", { q, stream }));
   }
   const form = add(view, "form", "", "filters transcript-filters");
@@ -409,65 +504,45 @@ async function activity(view, s, signal) {
     location.hash = href(s.agent, "activity", { q: inp.value.trim(), stream: select.value, since });
   };
   select.onchange = () => form.requestSubmit();
-  const box = panel(view, "Recorded exchanges");
+  const box = panel(view, q ? "Turns that match" : "Turns, newest first");
   if (!data.entries?.length) {
     empty(
       box,
       at
-        ? "No indexed exchange at this time yet. Recent activity can take a moment to appear."
-        : "No matching exchanges.",
+        ? "Nothing is indexed at this time yet. Recent activity can take a moment to appear."
+        : "No matching turns.",
     );
     if (at) button(box, "Check again", () => refresh());
-  } else if (at) meta(box, "Several exchanges share this timestamp. Select one to inspect it.");
-  for (const r of data.entries || []) {
-    const row = add(box, "article", "", "row");
-    const line = add(row, "div", "", "rowline");
-    localLink(line, s, "Exchange " + r.seq, { ...s.q, key: r.key }, "agent-link");
-    link(line, "Read in context", href(s.agent, "read", { around: r.key }));
-    add(line, "span", r.stream || "core", "tag");
-    if (r.model) add(line, "span", r.model, "meta");
-    add(line, "time", stamp(r.epoch));
-    if (r.output) replyPreview(row, r.output, s.agent, { ...s.q, key: r.key });
-    reasoningSummary(row, r.reasoning_summary);
-    if (r.tools?.length) {
-      const calls = add(row, "div", "", "tool-links");
-      for (const name of [...new Set(r.tools)])
-        link(calls, name, href(s.agent, "activity", { ...s.q, key: r.key }));
-    }
-    if (r.error) add(row, "p", typeof r.error === "string" ? r.error : r.error.message);
-  }
+  } else if (at) meta(box, "Several records share this time. Select one to read it.");
+  for (const r of data.entries || []) turnRow(box, r, s.agent, { q: s.q });
   const nav = add(box, "div", "", "tools");
   if (before) localLink(nav, s, "Newest matching", { q, stream, at, since });
   if (data.has_earlier && data.entries?.length)
-    localLink(nav, s, "Older exchanges", { q, stream, at, since, before: data.entries.at(-1).seq });
+    localLink(nav, s, "Older", { q, stream, at, since, before: data.entries.at(-1).seq });
 }
 async function inspect(view, s, signal) {
   const { key, field, page, call, compare } = s.q;
   const without = { ...s.q };
   for (const k of ["key", "field", "page", "call", "compare"]) delete without[k];
-  localLink(
+  backLink(
     add(view, "div", "", "tools"),
-    s,
-    s.section === "history" ? "Back to life" : "Back to exchanges",
-    without,
+    s.section === "history" ? "Back to the lives" : "Back to the transcript",
+    href(s.agent, s.section, without),
   );
   const req = (path, q = {}) => get(endpoint(s.agent, path, { key, ...q }), signal);
   const [entry, preview] = await Promise.all([req("entry"), req("preview")]);
-  const p = panel(view, "Exchange " + entry.seq);
-  const adjacent = add(p, "div", "", "tools exchange-nav");
+  const settled = entry.kind === "loop" && entry.attempt_count != null;
+  const kind = !settled ? entry.kind : entry.attempt === entry.attempt_count ? "turn" : "attempt";
+  const place = entry.life ? "Life " + entry.life_ordinal + " · " : "";
+  const p = panel(view, "Full record · " + place + recordName({ ...entry, kind }));
+  const adjacent = add(p, "div", "", "tools");
+  if (entry.life) link(adjacent, "Read in context", href(s.agent, "read", { around: entry.key }), "btn");
   for (const [label, name] of [
-    ["Earlier exchange", "earlier"],
-    ["Later exchange", "later"],
+    ["Previous record", "earlier"],
+    ["Next record", "later"],
   ]) {
     if (entry[name]) link(adjacent, label, href(s.agent, "activity", { key: entry[name] }), "btn");
   }
-  if (entry.life && entry.turn != null)
-    link(
-      adjacent,
-      "Life " + entry.life_ordinal + " · Turn " + entry.turn,
-      href(s.agent, "history", { life: entry.life }),
-    );
-  if (entry.life) link(adjacent, "Read in context", href(s.agent, "read", { around: entry.key }), "btn");
   meta(
     p,
     [stamp(entry.epoch), entry.stream, entry.model, entry.outcome].filter(Boolean).join(" · "),
@@ -476,20 +551,20 @@ async function inspect(view, s, signal) {
   const hasReply = !!preview.reply;
   for (const [name, id] of [
     ["Request", "request"],
-    ...(hasReply ? [["Response text", "output"]] : []),
+    ...(hasReply ? [["Reply", "output"]] : []),
     ["Recorded JSON", "raw"],
   ])
     localLink(tools, s, name, { ...without, key, field: id });
   link(tools, "Download record", endpoint(s.agent, "raw", { key }), "btn").download =
-    "exchange.json";
+    "record.json";
   if (field === "output" && !hasReply) {
     const b = panel(view, "Field · output");
     add(
       b,
       "p",
       entry.actions?.length
-        ? "The model called tools in this exchange and wrote no response text."
-        : "No response text was recorded for this exchange.",
+        ? "The model only called tools here and wrote no reply."
+        : "No reply was recorded here.",
     );
   } else if (field) {
     const f = await req("field", { field, page });
@@ -574,8 +649,8 @@ async function timeline(view, s, req) {
       if (item.tombstone?.text) note(article, "Handoff note", item.tombstone.text);
       if (item.summary?.status === "available") note(article, "Life summary", item.summary);
     } else if (item.type === "unplaced_start") {
-      add(article, "h3", "Unplaced entries");
-      meta(article, number(item.count) + " with no assigned life");
+      add(article, "h3", "Records without a life");
+      meta(article, number(item.count) + " with no usable time");
     } else if (item.key) {
       const line = add(article, "div", "", "rowline");
       localLink(
@@ -583,7 +658,7 @@ async function timeline(view, s, req) {
         s,
         item.type === "turn"
           ? "Life " + item.life_ordinal + " · Turn " + item.turn
-          : "Exchange " + item.seq,
+          : "Model call " + item.seq,
         { ...s.q, key: item.key },
         "agent-link",
       );
@@ -612,7 +687,7 @@ async function historyView(view, s, signal) {
     return;
   }
   const { life, after, before, lifeAfter, lifeBefore } = s.q;
-  const header = panel(view, "Life history");
+  const header = panel(view, life ? "Turns of this life" : "Lives");
   if (life) {
     const ways = add(header, "div", "", "tools");
     localLink(ways, s, "All lives", {});
@@ -626,34 +701,22 @@ async function historyView(view, s, signal) {
     input.required = true;
     input.style.width = "7rem";
     add(jump, "button", "Find").type = "submit";
-    jump.onsubmit = async (e) => {
+    jump.onsubmit = (e) => {
       e.preventDefault();
-      try {
-        const hit = await req("find", { in: life, turn: input.value });
-        if (hit.key) location.hash = href(s.agent, "history", { life, key: hit.key });
-        else el("notice").textContent = "No matching turn in this life.";
-      } catch (err) {
-        if (!signal.aborted) el("notice").textContent = err.message;
-      }
+      location.hash = href(s.agent, "read", { life, turn: input.value });
     };
-    const body = table(header, ["Turn", "Kind", "Recorded action", "Time"]);
+    const body = table(header, ["Turn", "Recorded action", "Time"]);
     for (const r of rows) {
-      const c = cells(body, ["", r.kind, r.label, stamp(r.epoch)]);
-      c[2].className = "wrap";
-      localLink(
-        c[0],
-        s,
-        r.turn != null ? "Turn " + r.turn : "Entry " + r.seq,
-        { ...s.q, key: r.key },
-        "agent-link",
-      );
+      const c = cells(body, ["", r.label && deed(r.label), stamp(r.epoch)]);
+      c[1].className = "wrap";
+      link(c[0], recordName(r), href(s.agent, "read", { life, around: r.key }), "agent-link");
     }
     if (!rows.length) empty(header);
     const nav = add(header, "div", "", "tools");
     if (has_earlier && rows.length)
-      localLink(nav, s, "Earlier exchanges", { life, before: rows[0].seq });
+      localLink(nav, s, "Earlier turns", { life, before: rows[0].seq });
     if (has_later && rows.length)
-      localLink(nav, s, "Later exchanges", { life, after: rows.at(-1).seq });
+      localLink(nav, s, "Later turns", { life, after: rows.at(-1).seq });
     return;
   }
   const [data, coverage] = await Promise.all([
@@ -662,21 +725,22 @@ async function historyView(view, s, signal) {
   ]);
   meta(
     header,
-    number(data.total) +
-      " lives · " +
-      number(coverage.with_summary) +
-      " ended lives with summaries · " +
-      number(data.unplaced) +
-      " unplaced entries",
+    [
+      number(data.total) + (data.total === 1 ? " life" : " lives"),
+      coverage.with_summary && number(coverage.with_summary) + " with a summary",
+      data.unplaced && number(data.unplaced) + " records without a life",
+    ]
+      .filter(Boolean)
+      .join(" · "),
   );
   const tools = add(header, "div", "", "tools");
   localLink(tools, s, "Chronological record", { timeline: 1 });
-  if (data.unplaced) localLink(tools, s, "See unplaced entries", { timeline: 1, unplaced: 1 });
+  if (data.unplaced) localLink(tools, s, "See records without a life", { timeline: 1, unplaced: 1 });
   const form = add(header, "form", "", "filters");
   const lab = add(form, "label", "Find life");
   const input = add(lab, "input");
   input.type = "search";
-  input.placeholder = "Ordinal, UTC date or handoff";
+  input.placeholder = "Number, date or text";
   input.value = s.q.find || "";
   add(form, "button", "Find").type = "submit";
   form.onsubmit = (e) => {
@@ -693,8 +757,8 @@ async function historyView(view, s, signal) {
       a,
       [
         number(l.turns) + " turns",
-        number(l.self_edits) + " edits",
-        number(l.errors) + " errors",
+        number(l.self_edits) + " self-edits",
+        number(l.errors) + " failed requests",
         stamp(l.first_epoch) + " – " + stamp(l.last_epoch),
       ].join(" · "),
     );
@@ -841,13 +905,9 @@ async function mediaView(view, s, signal) {
     endpoint(s.agent, "activity", { infrastructure: "1", before: s.q.before, limit: 40 }),
     signal,
   );
-  for (const r of data.entries) {
-    const row = add(box, "article", "", "row");
-    link(row, "Exchange " + r.seq, href(s.agent, "activity", { key: r.key }));
-    meta(row, [stamp(r.epoch), ...r.tools].join(" · "));
-  }
+  for (const r of data.entries) turnRow(box, r, s.agent);
   if (!data.entries.length) empty(box, "No matching tool calls in this window.");
-  if (data.has_earlier) localLink(box, s, "Older exchanges", { before: data.entries.at(-1).seq });
+  if (data.has_earlier) localLink(box, s, "Older", { before: data.entries.at(-1).seq });
   const nav = add(box, "div", "", "tools");
   link(nav, solo() ? "View cameras" : "View shared cameras", "#cameras", "btn");
   link(nav, solo() ? "View outputs" : "View shared outputs", outputsLink(), "btn");
@@ -1119,7 +1179,7 @@ async function telemetry(view, s, signal, stage) {
   ]);
   meta(p, "Tokens per 30 seconds · agent scale");
   spark(p, pulse.buckets);
-  const b = table(p, ["Stream", "Requests / h", "Tokens / h", "Errors / h", "In flight"]);
+  const b = table(p, ["Stream", "Requests / h", "Tokens / h", "Failed / h", "In flight"]);
   for (const lane of stage.lanes || []) {
     const c = cells(b, [
       "",
@@ -1159,11 +1219,11 @@ async function telemetry(view, s, signal, stage) {
   if (stage.code?.available)
     meta(
       code,
-      "+" +
+      "agent.py · +" +
         number(stage.code.added) +
         " / −" +
         number(stage.code.removed) +
-        " lines compared with stock",
+        " lines compared with the original",
     );
   if (stage.code?.available) link(code, "Open source diff", href(s.agent, "files", { diff: 1 }));
   if (stage.code?.latest_edit?.excerpt) add(code, "pre", stage.code.latest_edit.excerpt);
@@ -1178,16 +1238,20 @@ async function telemetry(view, s, signal, stage) {
   note(lives, "Record book", stage.records);
   if (stage.achievements?.length) note(lives, "Achievements", stage.achievements);
   if (stage.desk) note(lives, "Desk verdicts", stage.desk);
-  const lineagePath = fleet.mode === "live" ? "lineage" : "diag/incarnations";
-  const [vols, streams, history] = await Promise.allSettled([
+  const [vols, streams, past] = await Promise.allSettled([
     req("diag/volumes"),
     solo() ? null : req("diag/streams"),
-    req(lineagePath),
+    req(fleet.mode === "live" ? "lineage" : "lives", { limit: 100 }),
   ]);
   if (signal.aborted) return;
   const allLives =
-    history.status === "fulfilled"
-      ? history.value.lives || history.value.incarnations || []
+    past.status === "fulfilled"
+      ? (past.value.lives || []).map((l) => ({
+          ...l,
+          current: l.current ?? l.open,
+          edits: l.edits ?? l.self_edits,
+          began_epoch: l.began_epoch ?? l.first_epoch,
+        }))
       : stage.lineage || [];
   if (allLives.length) {
     const form = add(lives, "div", "", "filters");
@@ -1201,7 +1265,7 @@ async function telemetry(view, s, signal, stage) {
       ["verdict", "Highest verdict"],
     ])
       option(choice, key, title);
-    const body = table(lives, ["Life", "Duration", "Turns", "Edits", "Ending"]);
+    const body = table(lives, ["Life", "Duration", "Turns", "Self-edits", "Ending"]);
     function seconds(l) {
       if (l.lived_seconds != null) return l.lived_seconds;
       if (l.began_epoch == null) return null;
@@ -1223,7 +1287,7 @@ async function telemetry(view, s, signal, stage) {
         const secs = seconds(l);
         const row = cells(body, [
           "",
-          secs == null ? "—" : Math.floor(secs / 60) + "m " + Math.floor(secs % 60) + "s",
+          secs == null ? "—" : duration(secs),
           number(l.turns),
           number(l.edits),
           l.current ? "Current" : l.ending_kind || l.kind || "—",
@@ -1329,13 +1393,36 @@ function watchEdition(issue, signal) {
   timer = setTimeout(poll, 60000);
 }
 
+function missingView(view) {
+  empty(view, "There is no page at this address. The link may be incomplete or mistyped.");
+  const ways = add(view, "div", "", "tools");
+  link(ways, solo() ? "Agent overview" : "Fleet overview", homeLink(), "btn");
+  link(ways, "The Astra Review", "#review");
+}
+
+// The browser cannot restore a position itself, because each page is filled in after it opens.
+// The position is kept with the history entry, so Back, Forward and Reload return to it.
+history.scrollRestoration = "manual";
+let returnTo = history.state?.y ?? null,
+  placeTimer = null;
+function keepPlace() {
+  clearTimeout(placeTimer);
+  if (el("view").getAttribute("aria-busy") === "true") return;
+  history.replaceState({ ...history.state, y: Math.round(window.scrollY) }, "");
+}
+
 async function agentView(content, s, data, signal) {
   const a = data.agents.find((r) => r.agent === s.agent);
   if (!a) throw new Error("This agent is outside the captured run.");
   switch (s.section) {
-    case "overview":
-      overview(content, a, solo() ? await get("/api/review", signal).catch(() => null) : null);
+    case "overview": {
+      const [review, recent] = await Promise.all([
+        solo() ? get("/api/review", signal).catch(() => null) : null,
+        get(endpoint(a.agent, "activity", { stream: "core", limit: 12 }), signal).catch(() => null),
+      ]);
+      overview(content, a, review, recent);
       break;
+    }
     case "read":
       await readingView(content, s, signal);
       break;
@@ -1391,6 +1478,7 @@ async function refresh(background = false) {
       issue = null,
       resident = "";
     if (s.page === "fleet") await fleetView(content, s, signal);
+    if (s.page === "missing") missingView(content);
     if (s.page === "review") {
       issue = await get("/api/review" + params({ edition: s.q.edition }), signal);
       if (solo()) issue.earlier = await earlierDispatches(issue, signal);
@@ -1413,7 +1501,8 @@ async function refresh(background = false) {
     el("notice").textContent = "";
     names(s);
     if (s.page === "review") {
-      if (issue.selected && !s.q.edition) history.replaceState(null, "", issueLink(issue.selected));
+      if (issue.selected && !s.q.edition)
+        history.replaceState(history.state, "", issueLink(issue.selected));
       reviewView(content, issue);
     } else if (resident) intro("Experiment", resident, "");
     else if (selected)
@@ -1425,10 +1514,17 @@ async function refresh(background = false) {
     else
       intro(
         "Experiment",
-        { fleet: "Fleet overview", cameras: "Cameras", press: solo() ? "Outputs" : "Shared press" }[s.page],
-        capture(),
+        {
+          fleet: "Fleet overview",
+          cameras: "Cameras",
+          press: solo() ? "Outputs" : "Shared press",
+          missing: "Page not found",
+        }[s.page],
+        s.page === "missing" ? "" : capture(),
       );
     view.replaceChildren(content);
+    if (returnTo != null) window.scrollTo(0, returnTo);
+    returnTo = null;
     loadFrames(view);
     if (s.page === "fleet") rememberVisit();
     if (fleet.mode === "live") {
@@ -1485,8 +1581,22 @@ for (const event of [
     passive: true,
     capture: true,
   });
-window.addEventListener("hashchange", () => {
-  window.scrollTo(0, 0);
+window.addEventListener(
+  "scroll",
+  () => {
+    clearTimeout(placeTimer);
+    const page = location.hash;
+    placeTimer = setTimeout(() => page === location.hash && keepPlace(), 150);
+  },
+  { passive: true },
+);
+document.addEventListener("click", (e) => e.target.closest?.("a") && keepPlace(), { capture: true });
+window.addEventListener("pagehide", keepPlace);
+window.addEventListener("hashchange", (e) => {
+  clearTimeout(placeTimer);
+  returnTo = history.state?.y ?? null;
+  if (!history.state) history.replaceState({ from: new URL(e.oldURL).hash }, "");
+  if (returnTo == null) window.scrollTo(0, 0);
   refresh();
 });
 refresh();

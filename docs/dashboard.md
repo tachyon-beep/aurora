@@ -4,12 +4,29 @@
 
 Outside the [solo profile](setup.md#one-local-bolt-qwen-or-muse-agent), the Compose observer
 opens on [Fleet overview](http://127.0.0.1:8088/#fleet).
-Highlights select from the latest 40 indexed core exchanges per agent and recent shared
+The first page says what Aurora is and shows the latest Astra Review.
+Highlights select from the latest 40 indexed core turns per agent and recent shared
 publications. The first visit covers 15 minutes. Later visits use the last fleet observation
 time saved by this browser for this Compose project. **Mark seen** advances that time.
-**Last 15 minutes** lets you revisit recent exchanges after marking them seen.
+**Last 15 minutes** lets you revisit recent turns after marking them seen.
 Select a highlight to inspect its source or choose an agent by model and reasoning effort.
 The console is read-only. The reading indicator shows when a page is holding its position.
+Back and Reload return to the same place on a page. An address that matches no page says so.
+The pages follow the light or dark setting of the device.
+
+Every page uses the same words and counts:
+
+- A **life** is one conversation, from its first message until it ends.
+- A **turn** is one reply from the core model and the actions in it.
+- An **earlier attempt** is a core request that failed and was sent again. Attempts are counted
+  as **failed requests**, not as turns.
+- A **model call** is any other request, for example one on a stream that the agent declared.
+- A **self-edit** is a change to the agent's own source files.
+
+An agent's sections are **Overview**, **Read**, **Transcript** and **Lives**. **Files**,
+**Infrastructure activity** and **Telemetry** are listed under **Advanced**. The overview lists what
+the agent said and did in its latest turns. A search in the transcript shows the matching text and
+where it was found: a reply, reasoning, a tool call, or a result or message.
 
 The observer reads mounted files directly and refreshes each slot every five seconds.
 A stale recorder, stale workspace mirror or incomplete index is flagged independently.
@@ -35,7 +52,7 @@ fixed sensor IDs. Set `SENSE_FEEDS=catalog`. After catalog edits run
 `docker compose up -d --build diode sense` so both services read the same catalog.
 The catalog includes noncommercial scientific/educational imagery. Frames are scaled to fit
 1600 × 1200 and JPEG-encoded with their original overlays retained. Per-agent Infrastructure
-activity shows matching tool calls and links back to the original exchange.
+activity shows matching tool calls and links back to the original turn.
 
 Snapshots show the saved frames. No host camera preview runs as part of the project.
 
@@ -44,7 +61,11 @@ Snapshots show the saved frames. No host camera preview runs as part of the proj
 On the machine that runs Aurora, open [http://127.0.0.1:8088/](http://127.0.0.1:8088/). From another
 machine use `https://<LAN address>:8089/`, or `https://aurora.home.arpa:8089/` with matching local DNS.
 They all use the `observer` login. The two published sockets belong to Caddy.
-There are no per-agent web ports, public tunnel, LAN port 8088 or host review timer.
+There are no per-agent web ports, LAN port 8088 or host review timer. Aurora itself starts no
+public tunnel or proxy.
+
+After 12 wrong passwords within a minute from one address, that address must wait. Opening the page
+without a password is not counted, and other visitors are not affected.
 
 ```dotenv
 OBSERVER_LAN_IP=192.168.0.10
@@ -61,6 +82,21 @@ Only the gateway mounts the TLS state. Preserve the existing Caddy directory and
 unprivileged owner when migrating. For a new CA, install just the public certificate
 `$AURORA_EDGE_DATA/caddy/pki/authorities/local/root.crt` on trusted clients after checking
 its identity. Keep the private keys on the server.
+
+### An optional public address
+
+You can run a separate proxy on the host in front of `127.0.0.1:8088`.
+[`review/deploy/edge.Caddyfile.example`](../review/deploy/edge.Caddyfile.example) is a Caddy
+configuration for one behind Cloudflare. Everyone who has the `observer` password can then read
+everything on the dashboard, including the transcripts, the agent's files and the camera images.
+
+- The proxy must accept connections only from the public service's own addresses, because it
+  believes the visitor address that the service reports.
+- It must pass that address on in `X-Forwarded-For`. Otherwise all visitors count as one, and one
+  person's wrong passwords lock everyone out. The gateway reads that header on port 8088 only,
+  which is published on the loopback address. It never reads it on port 8089.
+- While the stack is stopped the proxy shows its own page, "Aurora is between runs". It answers
+  with status 503, because Cloudflare can replace the page of a 502 or 504 with its own.
 
 `python3 scripts/prepare_observer.py` preserves the existing files. Use
 `--password-file PATH` to reuse a login and `--review-file PATH` to install a dedicated
@@ -83,8 +119,8 @@ The live [Astra review](http://127.0.0.1:8088/#review) uses GPT-6.3 Astra at med
 reasoning effort. It explains each agent's activity from tool calls, files and observed
 results, including when the agent gives no narration. The front page, dispatches and
 analytical overview come from the same call. Expand a dispatch for its observation,
-coverage and supporting exchange when available. Where timestamps coincide the transcript
-lists the possible matches. The engraving is illustrative.
+coverage and supporting turn when available. The link opens that turn in **Read**. Where
+timestamps coincide the transcript lists the possible matches. The engraving is illustrative.
 
 **Intended and happened** lists each agent's main aims beside what the recorded results show, with
 a link to the supporting turn. **The sample sent to OpenAI includes excerpts of the agent's recorded
@@ -108,7 +144,7 @@ The report command rejects a duplicate snapshot cutoff before calling the model.
 request a separate reading of that snapshot, choose a different `--output` path.
 
 The Compose reviewer uses a single fixed schedule. It needs a current recorder and
-workspace heartbeat, a bounded sample from this project and new indexed exchanges.
+workspace heartbeat, a bounded sample from this project and new indexed turns.
 The observer refreshes the sample about once per minute. A new run can wait up to
 30 seconds for slower slots after the first evidence arrives. An unavailable slot is
 marked in the coverage notes. The reviewer persists its attempt before making a

@@ -100,6 +100,15 @@ def _actions(conn, seq):
     ]
 
 
+def _named(snap, entry):
+    """The life and turn an entry belongs to, which is how every page names it."""
+    place = snap.place(entry["seq"])
+    if place is None or place["life_ix"] is None:
+        return {"kind": entry["kind"], "turn": None, "life": None}
+    life = snap.lives[place["life_ix"]]["ordinal"]
+    return {"kind": shown_kind(place), "turn": place["turn"], "life": life}
+
+
 def _around(text, term):
     """The text on both sides of the first place a term occurs, as (before, match, after)."""
     at = text.lower().find(term.lower())
@@ -276,7 +285,7 @@ class Records:
                 conn.execute("BEGIN")
                 if route == "recent":
                     return RecordResponse.json(
-                        self._recent(conn) | {"cache": runtime.status.get("cache")}
+                        self._recent(runtime, conn) | {"cache": runtime.status.get("cache")}
                     )
                 if route == "activity":
                     return RecordResponse.json(self._activity(runtime, conn, params))
@@ -323,16 +332,17 @@ class Records:
             return RecordResponse.json({"error": "source_unavailable"}, 503)
 
     @staticmethod
-    def _recent(conn):
-        """Compact, core-only rows for fleet highlights, including stable exchange keys."""
+    def _recent(runtime, conn):
+        """Compact, core-only rows for fleet highlights, including stable keys."""
+        snap = Snapshot.load(runtime, conn, {})
         rows = conn.execute(
-            """SELECT seq, key, timestamp, epoch, substr(output,1,200) AS output,
+            """SELECT seq, key, kind, timestamp, epoch, substr(output,1,200) AS output,
                       error IS NOT NULL AS error
                FROM entries WHERE stream='core' ORDER BY seq DESC LIMIT 40"""
         )
         entries = []
         for row in rows:
-            entries.append(dict(row) | {"actions": _actions(conn, row["seq"])})
+            entries.append(dict(row) | _named(snap, row) | {"actions": _actions(conn, row["seq"])})
         return {"entries": entries}
 
     @staticmethod
@@ -388,11 +398,7 @@ class Records:
         entries = [dict(row) for row in rows[:limit]]
         found = _matches(conn, [e["seq"] for e in entries], phrase, term) if term else {}
         for entry in entries:
-            place = snap.place(entry["seq"])
-            placed = place is not None and place["life_ix"] is not None
-            entry["kind"] = shown_kind(place) if placed else entry["kind"]
-            entry["turn"] = place["turn"] if placed else None
-            entry["life"] = snap.lives[place["life_ix"]]["ordinal"] if placed else None
+            entry |= _named(snap, entry)
             entry["actions"] = _actions(conn, entry["seq"])
             entry["match"] = found.get(entry["seq"])
         return {

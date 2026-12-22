@@ -422,6 +422,14 @@ def two_lives(tmp_path):
     return records
 
 
+def test_recent_rows_are_named_like_the_transcript(two_lives):
+    recent = read(two_lives.get(1, "recent", {}))["entries"]
+    shown = read(two_lives.get(1, "activity", {"stream": "core"}))["entries"]
+    names = [tuple(r[name] for name in ("seq", "life", "kind", "turn")) for r in recent]
+    assert names == [tuple(r[name] for name in ("seq", "life", "kind", "turn")) for r in shown]
+    assert {r["kind"] for r in recent} == {"turn", "attempt"}
+
+
 def test_the_transcript_names_entries_by_life_and_turn_and_says_what_was_done(two_lives):
     rows = read(two_lives.get(1, "activity", {}))["entries"][::-1]
     assert [(r["life"], r["kind"], r["turn"]) for r in rows] == [

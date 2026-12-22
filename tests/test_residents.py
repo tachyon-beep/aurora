@@ -583,7 +583,7 @@ def test_the_encyclopedia_pages(tmp_path, desk, selected, literal, monkeypatch):
     if selected:
         assert "<b>Ada Socket</b> served as the 1st" in body
         assert "&lt;b&gt;clock&lt;/b&gt;" in body
-        assert 'href="#agent/1/history?timeline=1&amp;key=abc"' in body
+        assert 'href="#agent/1/read?around=abc"' in body
         assert "Office established" in body and "the name unless the agent chose it" in body
         assert "[no reference]" in body and "invented" not in body
     else:

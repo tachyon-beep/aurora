@@ -6,11 +6,17 @@ body[data-page="residents"] .intro {
   --link: #3366cc;
   --rule: #a2a9b1;
   --box: #f8f9fa;
+  --page: #fff;
+  --text: #202122;
+  --soft: #54595d;
+  --band: #cedff2;
+  --thead: #eaecf0;
+  --target: #eaf3ff;
   --head: "Linux Libertine", "Georgia", "Times New Roman", "Liberation Serif", serif;
   max-width: 1080px;
   padding: 18px 28px 32px;
-  color: #202122;
-  background: #fff;
+  color: var(--text);
+  background: var(--page);
   border: 1px solid var(--rule);
   font: 16px/1.6 Arial, "Liberation Sans", sans-serif;
 }
@@ -42,7 +48,7 @@ body[data-page="residents"] .intro {
 }
 .wiki .wiki-brand {
   display: grid;
-  color: #202122;
+  color: var(--text);
 }
 .wiki-brand strong {
   font: 24px/1.1 var(--head);
@@ -81,7 +87,7 @@ body[data-page="residents"] .intro {
 .wiki .wiki-from {
   margin: 0 0 12px;
   font-size: 14px;
-  color: #54595d;
+  color: var(--soft);
 }
 .wiki .hatnote {
   padding-left: 26px;
@@ -96,7 +102,7 @@ body[data-page="residents"] .intro {
 }
 .wiki .wiki-as-of {
   display: block;
-  color: #54595d;
+  color: var(--soft);
 }
 .wiki-body::after {
   content: "";
@@ -131,7 +137,7 @@ body[data-page="residents"] .intro {
   padding: 3px 6px;
   font-weight: 700;
   text-align: center;
-  background: #cedff2;
+  background: var(--band);
 }
 .infobox dl {
   display: grid;
@@ -183,7 +189,7 @@ body[data-page="residents"] .intro {
   margin-right: 8px;
 }
 .references li:focus {
-  background: #eaf3ff;
+  background: var(--target);
 }
 .wiki .categories {
   clear: both;
@@ -195,7 +201,7 @@ body[data-page="residents"] .intro {
 }
 .wiki .wiki-foot {
   font-size: 13px;
-  color: #54595d;
+  color: var(--soft);
 }
 .wikitable {
   border-collapse: collapse;
@@ -211,7 +217,7 @@ body[data-page="residents"] .intro {
 }
 .wiki .wikitable th {
   color: inherit;
-  background: #eaecf0;
+  background: var(--thead);
 }
 @media (max-width: 720px) {
   .wiki {
@@ -221,6 +227,36 @@ body[data-page="residents"] .intro {
     float: none;
     width: auto;
     margin: 12px 0;
+  }
+  .toc .jump,
+  .wikitable a,
+  .infobox dd a,
+  .references a,
+  .wiki-bar a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 32px;
+  }
+  .toc .jump {
+    display: flex;
+  }
+  .wiki sup .jump,
+  .references .jump {
+    min-width: 24px;
+    min-height: 24px;
+  }
+}
+@media screen and (prefers-color-scheme: dark) {
+  .wiki {
+    --link: #8ab4f8;
+    --rule: #54595d;
+    --box: #202327;
+    --page: #14171a;
+    --text: #e4e6e8;
+    --soft: #a9afb5;
+    --band: #2b3c52;
+    --thead: #272b30;
+    --target: #1d2f49;
   }
 }
 .wiki .wikitable td:last-child {

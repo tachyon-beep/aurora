@@ -46,13 +46,13 @@ function excerpt(text, cap = 116) {
 }
 
 function recordedAction(entry) {
-  if (entry.error) return "Exchange returned an error";
-  const actions = entry.actions || [];
-  if (actions.length) {
-    const names = [...new Set(actions.map((a) => a.name))];
-    return "Called " + excerpt(names.join(", "), 76);
+  if (entry.error) return "A model request failed";
+  const [first, ...rest] = entry.actions || [];
+  if (first) {
+    const text = deed(first.name) + (first.arg ? ": " + first.arg : "");
+    return excerpt(text, 90) + (rest.length ? " · and " + rest.length + " more" : "");
   }
-  return excerpt(entry.output) || "Exchange recorded";
+  return excerpt(entry.output) || "No reply recorded";
 }
 function resultLabel(entry) {
   if (entry.error) return "Error";
@@ -95,7 +95,7 @@ function rememberVisit() {
 function pickHighlight(entries, since) {
   const fresh = entries.filter((e) => e.epoch > since);
   if (!fresh.length) return;
-  // The roster already links to the latest exchange. Prefer another substantial
+  // The roster already links to the latest turn. Prefer another substantial
   // observation here, while keeping resets and errors conspicuous.
   const latest = recordedAction(fresh[0]);
   return (
@@ -114,6 +114,7 @@ function frontPage(view, data) {
   title.append("Astra Review");
   const report = data?.report;
   if (!report) {
+    issue.classList.add("waiting");
     empty(issue, data ? "The first edition will appear here." : "Review unavailable.");
     link(issue, "Open the review →", "#review");
     return;
@@ -137,7 +138,7 @@ function highlights(view, rows, editions, source, period) {
   add(head, "h2", last ? "Since your last visit" : "Recent highlights");
   const cut = add(head, "span", last ? "Since " + stamp(last) : "Last 15 minutes", "meta");
   cut.title =
-    "Selected from the latest 40 indexed core exchanges per agent and recent publications.";
+    "Selected from the latest 40 turns of each agent and recent publications.";
   const events = [];
   let missing = 0;
   for (const { agent: a, recent } of rows) {
@@ -148,7 +149,7 @@ function highlights(view, rows, editions, source, period) {
         agent: a,
         at: entry.epoch,
         text: recordedAction(entry),
-        url: href(a.agent, "activity", { key: entry.key, since }),
+        url: href(a.agent, "read", { around: entry.key }),
       });
   }
   for (const item of editions.slice(0, 2)) {
@@ -172,7 +173,7 @@ function highlights(view, rows, editions, source, period) {
       card,
       missing
         ? "Waiting for indexed activity."
-        : "No new exchanges or publications in this window.",
+        : "No new turns or publications in this window.",
     );
   const render = (box, event) => {
     const row = link(box, "", event.url, "highlight");
@@ -195,7 +196,7 @@ function highlights(view, rows, editions, source, period) {
       number(missing) + (missing === 1 ? " agent" : " agents") + " without an available index.",
     );
   const foot = add(card, "div", "", "highlight-foot");
-  add(foot, "small", "Selected from up to 40 recent core exchanges per agent.");
+  add(foot, "small", "Selected from up to 40 recent turns of each agent.");
   if (visit.last)
     link(
       foot,
@@ -252,11 +253,11 @@ function roster(view, rows) {
     if (turn?.epoch && (!latest || turn.epoch > latest.epoch)) {
       const entry = { actions: turn.tool_calls, output: turn.content, error: turn.error };
       link(c[1], recordedAction(entry), href(a.agent));
-      add(c[1], "small", "Stage · awaiting index");
+      add(c[1], "small", "Not yet indexed");
       timeLabel(c[2], turn.epoch);
     } else if (latest) {
-      link(c[1], recordedAction(latest), href(a.agent, "activity", { key: latest.key }));
-      add(c[1], "small", "Exchange " + latest.seq + " · " + resultLabel(latest));
+      link(c[1], recordedAction(latest), href(a.agent, "read", { around: latest.key }));
+      add(c[1], "small", recordName(latest) + " · " + resultLabel(latest));
       timeLabel(c[2], latest.epoch);
     } else {
       add(c[1], "span", stats.last_epoch ? "Awaiting index" : "No activity recorded");
@@ -283,7 +284,7 @@ function roster(view, rows) {
     [number(stages.length) + " / " + rows.length, "reporting"],
     [total("requests_window"), "requests · 10 min"],
     [total("tokens_window"), "tokens · 10 min"],
-    [cacheRate(totals), "cached input · indexed core"],
+    [cacheRate(totals), "cached input"],
     ...(shared ? [[number(shared), "shared diode operations"]] : []),
   ]) {
     const stat = add(stats, "span");
@@ -305,9 +306,10 @@ async function fleetView(view, state, signal) {
     source ? pressEditions(source.agent, signal).catch(() => null) : null,
   ]);
   if (signal.aborted) return;
+  about(view);
   const top = add(view, "div", "", "fleet-top");
-  highlights(top, rows, press || [], source, state.q.period);
   frontPage(top, data);
+  highlights(top, rows, press || [], source, state.q.period);
   roster(view, rows);
   if (source) {
     sharedPress(view, source.agent, press);

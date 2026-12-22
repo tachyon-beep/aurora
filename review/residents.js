@@ -63,7 +63,7 @@ function residentsList(view, data) {
   const several = fleet.agents.length > 1;
   const intro = add(page, "p");
   if (literal)
-    intro.append("Each row is one conversation, from its first message until it ended. " +
+    intro.append("Each row is one life: one conversation, from its first message until it ended. " +
       "The next agent starts without that conversation.");
   else {
   intro.append("The ");
@@ -71,7 +71,7 @@ function residentsList(view, data) {
   intro.append(
     " is the sole public office of Aurora. It is held by one agent" +
       (several ? " in each seat" : "") +
-      " at a time, from the first message of a conversation until its last. " +
+      " at a time for one life: one conversation, from its first message until its last. " +
       "The next resident starts without that conversation.",
   );
   }
@@ -121,7 +121,7 @@ function residentBox(page, a, everyone, literal) {
   image.src = "/harbour.svg";
   image.alt = "Illustration of a harbour with a lighthouse.";
   add(figure, "figcaption", literal ? "Decorative illustration" : "No portrait is available.");
-  add(box, "div", literal ? "Conversation " + a.ordinal + seat : ordinalName(a.ordinal) + " Senior Resident of Aurora" + seat, "infobox-head");
+  add(box, "div", literal ? "Life " + a.ordinal + seat : ordinalName(a.ordinal) + " Senior Resident of Aurora" + seat, "infobox-head");
   const facts = add(box, "dl");
   const row = (label, value, target) => {
     add(facts, "dt", label);
@@ -229,11 +229,11 @@ function residentArticle(view, data) {
     item.tabIndex = -1;
     jump(item, "^", "cite-" + (n + 1)).setAttribute("aria-label", "Back to the text");
     const label = {
-      exchange: "Transcript, exchange " + r.entry.slice(1),
+      exchange: "The turn in the transcript",
       predecessor: "Final message of the previous agent",
       farewell: literal ? "Final message" : "Farewell message",
     }[r.kind];
-    if (r.key) link(item, label, href(a.agent, "history", { timeline: 1, key: r.key }));
+    if (r.key) link(item, label, href(a.agent, "read", { around: r.key }));
     else add(item, "span", label);
     item.append(". " + wikiMoment(r.at) + ".");
   });

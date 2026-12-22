@@ -74,7 +74,7 @@ function intentions(parent, a) {
     add(text, "dt", "Happened");
     const outcome = add(text, "dd", aim.happened + " ");
     if (aim.evidence_at)
-      link(outcome, "See the turn", href(a.agent, "activity", { at: aim.evidence_at, stream: "core" }));
+      link(outcome, "See the turn", href(a.agent, "read", { at: aim.evidence_at }));
   }
 }
 
@@ -130,7 +130,7 @@ function dispatch(parent, a, commonNotes, edition = null) {
         l.number +
         " · " +
         l.status +
-        " at cutoff · " +
+        " at the time · " +
         number(l.sampled) +
         "/" +
         number(l.turns) +
@@ -145,11 +145,7 @@ function dispatch(parent, a, commonNotes, edition = null) {
     if (!commonNotes.includes(text)) add(details, "span", text, "source-note");
   const nav = add(details, "div", "", "paper-links");
   if (a.evidence_at)
-    link(
-      nav,
-      "Supporting exchange",
-      href(a.agent, "activity", { at: a.evidence_at, stream: "core" }),
-    );
+    link(nav, "See the turn", href(a.agent, "read", { at: a.evidence_at }));
   link(nav, "Read the life", href(a.agent, "read"));
   link(nav, "Full transcript", href(a.agent, "activity"));
 }

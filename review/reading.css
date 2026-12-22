@@ -29,12 +29,15 @@
   margin: 14px 0;
 }
 .read-turn {
-  background: #fff;
+  background: var(--card);
   border: 1px solid var(--line);
   border-radius: 6px;
   padding: 14px 18px 16px;
   margin: 0 0 14px;
   scroll-margin-top: 170px;
+}
+.read-turn h2 {
+  font-size: 1.08rem;
 }
 .read-turn:focus {
   outline: 2px solid var(--accent);
@@ -58,12 +61,12 @@ div.part-text {
   max-width: 78ch;
 }
 .part-reasoning {
-  border-left: 3px solid #b99a4b;
-  background: #fbf7ec;
+  border-left: 3px solid var(--thought-edge);
+  background: var(--thought);
   padding: 8px 14px 10px;
 }
 .part-call {
-  border-left: 3px solid #387960;
+  border-left: 3px solid var(--bar);
   padding-left: 14px;
   margin-top: 14px;
 }
@@ -107,6 +110,12 @@ div.part-text {
 @media (max-width: 740px) {
   .read-bar {
     position: static;
+  }
+  .read-keys {
+    display: none;
+  }
+  .part.long:not(.open) .part-text {
+    max-height: 10.5em;
   }
   .read-turn {
     padding: 12px;
