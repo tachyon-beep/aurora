@@ -293,7 +293,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      With `REVIEW_BIOGRAPHIES` set to `parody` or `literal` the observer also exports the full record of each completed
      life, bounded and with key-like strings removed, and the reviewer writes one
      encyclopedia article per life (operator request, 2026-12-22). `ARTICLE_INTERVAL` bounds the
-     cost, because the agent decides when a life ends. Count each call before making it. Never
+     cost, because the agent decides when a life ends. `REVIEW_BIOGRAPHY_DAILY_CALLS` bounds the calls
+     in a UTC day, because one article can take over 40. Count each call before making it. Never
      give the articles to the agent.
    - The **telemetry volume** is written only by a watchdog (a mirror of that host's working tree
      plus the captured agent log), one volume per host so two watchdogs never prune each other's

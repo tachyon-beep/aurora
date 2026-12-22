@@ -517,6 +517,7 @@ services:
       AURORA_RUN_ID: ${COMPOSE_PROJECT_NAME}
       AURORA_HOSTS: "1"
       REVIEW_BIOGRAPHIES: ${REVIEW_BIOGRAPHIES:-off}
+      REVIEW_BIOGRAPHY_DAILY_CALLS: ${REVIEW_BIOGRAPHY_DAILY_CALLS:-}
     secrets: [review_key]
     volumes:
       - type: bind

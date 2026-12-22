@@ -16,6 +16,10 @@ from review import biographer, editions, model, protocol, residents
 START_DELAY = 600
 # An agent decides when its life ends, so this interval bounds what endings can cost.
 ARTICLE_INTERVAL = 1800
+# One article can take over 40 requests, so the requests in one UTC day are limited too.
+ARTICLE_DAILY_CALLS = int(os.environ.get("REVIEW_BIOGRAPHY_DAILY_CALLS") or 50)
+if ARTICLE_DAILY_CALLS < 1:
+    raise ValueError("REVIEW_BIOGRAPHY_DAILY_CALLS must be positive")
 SPARE_CALLS = 2
 RETRY_DELAY = 300
 
@@ -117,6 +121,22 @@ class Reviewer:
                 return False
             return self._write_life(time.time() if now is None else now)
 
+    def _reserve_article_call(self, now):
+        """Count one more article request in this UTC day, or refuse it."""
+        path = self.outputs / "article-calls.json"
+        day = int(now // 86400)
+        try:
+            used = protocol.read_json(path)
+        except FileNotFoundError:
+            used = {"day": day, "calls": 0}
+        if type(used.get("day")) is not int or type(used.get("calls")) is not int:
+            raise ValueError("Invalid count of article requests")
+        calls = used["calls"] if used["day"] == day else 0
+        if calls >= ARTICLE_DAILY_CALLS:
+            return False
+        protocol.publish(path, {"day": day, "calls": calls + 1}, durable=True)
+        return True
+
     def _write_life(self, now):
         folder = residents.folder(self.outputs / "review.json")
         waiting = {
@@ -149,6 +169,8 @@ class Reviewer:
             raise ValueError("Invalid life evidence")
         parts = len(evidence["chunks"])
         noting = parts > 1 and len(work["notes"]) < parts
+        if not self._reserve_article_call(now):
+            return False
         # Count the call before networking, so an interrupted one still uses up an attempt.
         work["calls"] += 1
         work["retry"] = now + RETRY_DELAY

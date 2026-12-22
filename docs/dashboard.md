@@ -146,6 +146,8 @@ the notes. A life that fits in one batch takes one request. A 121-turn life of 5
 took four requests, 191,000 input tokens and 15,000 output tokens.
 
 At most one article is started every 30 minutes, because the agent decides when a life ends.
+All articles together make at most `REVIEW_BIOGRAPHY_DAILY_CALLS` requests in one UTC day, 50 by
+default. A very long life can take 43. An unfinished article continues the next day.
 Notes are saved after each request, so a restart continues where it stopped. A failed request is
 retried after five minutes. After two extra requests in total the article is abandoned.
 Articles are stored in `residents/` beside `review.json` and are included in snapshots. To have one

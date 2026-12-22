@@ -135,6 +135,7 @@ def test_an_unknown_style_is_refused():
 def test_the_setting_reaches_both_services_and_defaults_to_off():
     compose = (Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text()
     assert compose.count("REVIEW_BIOGRAPHIES: ${REVIEW_BIOGRAPHIES:-off}") == 2
+    assert "REVIEW_BIOGRAPHY_DAILY_CALLS: ${REVIEW_BIOGRAPHY_DAILY_CALLS:-}" in compose
 
 
 def test_agent_names():
@@ -187,6 +188,33 @@ def test_frequent_endings_cannot_multiply_the_cost(desk):
         desk.put(life(name))
     done = [now for now in range(1000, 1000 + 2 * 3600, 5) if desk.biography(now)]
     assert len(done) == 4 and all(b - a >= 1800 for a, b in zip(done, done[1:]))
+
+
+def test_all_articles_together_stay_within_the_daily_limit(desk, monkeypatch):
+    monkeypatch.setattr(reviewer, "ARTICLE_DAILY_CALLS", 5)
+    day = 100 * 86400
+    for n in range(3):
+        desk.put(life(f"1-{n:016x}", chunks=["one", "two", "three"]))
+
+    def run(start):
+        before = len(desk.calls)
+        # A restart does not forget the count.
+        service = reviewer.Reviewer("test", 1, desk.inputs, desk.outputs, desk.secret)
+        for now in range(start, start + 80_000, 100):
+            service.biography(now)
+        return len(desk.calls) - before
+
+    assert [run(day), run(day + 80_000), run(day + 2 * 86400)] == [5, 5, 2]
+    assert len(residents.articles(desk.folder)) == 3
+
+
+def test_a_damaged_daily_count_makes_no_call(desk):
+    desk.put(life())
+    for damage in ('{"day": "1", "calls": 0}', "{}", "x"):
+        (desk.outputs / "article-calls.json").write_text(damage)
+        with pytest.raises(ValueError):
+            desk.biography(1000)
+    assert not desk.calls
 
 
 def test_no_key_or_evidence_from_another_run_makes_no_call(desk):
