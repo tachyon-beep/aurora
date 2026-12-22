@@ -9,6 +9,9 @@ __pycache__/
 # Local editor / agent settings
 .claude/settings.local.json
 
+# The separate git directory that holds this checkout's earlier history
+.aurora-git/
+
 # Local provider settings, backup copies and private service files
 .env
 .env.*
@@ -39,6 +42,8 @@ vendor/wheels/
 # Claude worktrees and local captures
 .claude/worktrees/
 *.png
+!docs/**/*.png
+!site/**/*.png
 # Subagent-driven development scratch: briefs, reports and review diffs
 .superpowers/
 # verify_container.sh's scratch root, removed when a run ends
