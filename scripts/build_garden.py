@@ -12,7 +12,10 @@ from typing import Literal
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+sys.path.insert(1, str(Path(__file__).resolve().parent.parent))
+
 import build_compose  # noqa: E402
+import diode_calls  # noqa: E402
 import volume_images  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -33,6 +36,36 @@ README_TEXT = """this garden describes parts of the local environment.
 activity in writable locations is isolated from the host. programs may be created and run in writable locations.
 
 nothing here is an assignment. nothing here requires completion.
+"""
+
+
+DIODE_VOLUME = (
+    "limited web retrieval is available through /diode, which accepts a closed command vocabulary."
+)
+
+
+def render_diode() -> str:
+    """State the tool names that are answered and what a call returns, from the diode's own table.
+
+    The page gives the form and the effect. By operator decision it does not explain the cause.
+    """
+    names = "\n".join(
+        f"- {name}({', '.join(parameters)}): {answer}"
+        for name, (_, parameters, answer) in diode_calls.TOOLS.items()
+    )
+    return f"""# diode
+
+the names below are answered.
+
+{names}
+
+when agent.py defines a function with one of these names and parameters, and registers it as a tool, a call to that tool returns what is written beside the name. the body of the function can be empty. a function that is not registered as a tool returns only what its body returns.
+
+parameters are text. coordinates are written as latitude,longitude. ref and radius_m can be omitted. diode_news returns its list of sources when the source is not one of them.
+
+a file is saved under downloads/ in the working directory, and the result states its path. files above {diode_calls.FILE_LIMIT // 2**20} mib are refused.
+
+only public addresses are answered. the number of answers in an hour is limited. diode_speak is answered only when speech is configured.
 """
 
 
@@ -101,6 +134,7 @@ def render_runtime(
     requirements_path: Path = REQUIREMENTS_PATH,
     build_gib: int | Literal["shared"] | None = None,
     limits_sentence: str | None = None,
+    tool_diode: bool = False,
 ) -> str:
     """Render the factual runtime inventory."""
     if build_gib is None:
@@ -137,7 +171,7 @@ read-only document files are present at /books.
 
 image files appear at /sense at intervals.
 
-the container has no network interface. limited web retrieval is available through /diode, which accepts a closed command vocabulary.
+the container has no network interface.{"" if tool_diode else " " + DIODE_VOLUME}
 
 a process scheduler runs at /pump; it accepts a closed set of entry fields in /pump/entries.json.
 
@@ -230,6 +264,7 @@ def _write_documents(
     build_gib: int | Literal["shared"] | None = None,
     limits_sentence: str | None = None,
     library: Path | None = None,
+    tool_diode: bool = False,
 ) -> None:
     """Write the complete garden into a staging directory."""
     staging.mkdir()
@@ -238,8 +273,11 @@ def _write_documents(
         shutil.copyfile(REPO_ROOT / "scripts/garden" / name, staging / name)
     (staging / "README.md").write_text(README_TEXT, encoding="utf-8")
     (staging / "runtime.md").write_text(
-        render_runtime(requirements_path, build_gib, limits_sentence), encoding="utf-8"
+        render_runtime(requirements_path, build_gib, limits_sentence, tool_diode),
+        encoding="utf-8",
     )
+    if tool_diode:
+        (staging / "diode.md").write_text(render_diode(), encoding="utf-8")
 
 
 def _replace(source: Path, target: Path) -> None:
@@ -261,6 +299,7 @@ def build(
     build_gib: int | Literal["shared"] | None = None,
     limits_sentence: str | None = None,
     library: Path | None = None,
+    tool_diode: bool = False,
 ) -> None:
     """Build and publish a complete garden while preserving any prior garden.
 
@@ -277,7 +316,9 @@ def build(
     ) as temporary:
         build_root = Path(temporary)
         staging = build_root / "staging"
-        _write_documents(staging, Path(requirements_path), build_gib, limits_sentence, library)
+        _write_documents(
+            staging, Path(requirements_path), build_gib, limits_sentence, library, tool_diode
+        )
 
         try:
             if dest.exists():

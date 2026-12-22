@@ -17,6 +17,7 @@ import hashlib
 from collections import deque
 
 import recorder_anthropic
+import recorder_diode
 import recorder_local
 import recorder_responses
 import recorder_streams
@@ -899,6 +900,7 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 res_data = {"raw_body": response_body.decode("utf-8", errors="replace")}
 
+        log_data = res_data
         close_fields = {
             "id": event_id,
             "status": response_code,
@@ -933,7 +935,16 @@ class ProxyHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
                 spent = 0 if upstream_refused else None
             registry.settle(stream, ticket, spent)
 
-        recorded = self.log_transcript(req_data, res_data, stream=stream)
+        if recorder_diode.SOCKET and stream == "core" and relayed is None and response_code == 200:
+            answered, log_data, changed = recorder_diode.attach(
+                req_data,
+                res_data,
+                lambda **fields: log_event("diode_call", stream, id=event_id, **fields),
+            )
+            if changed:
+                response_body = json.dumps(answered).encode()
+
+        recorded = self.log_transcript(req_data, log_data, stream=stream)
 
         if relayed is not None:
             if self.relay_complete:

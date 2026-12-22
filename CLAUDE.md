@@ -256,6 +256,13 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      limit everywhere is min(console `fetch_budget`, `DIODE_HOURLY_MAX`), and `speak` additionally
      takes the min with `SPEECH_HOURLY_MAX` — the console can lower the allowance but never raise
      it above the operator's ceiling, mirroring `STREAM_HOURLY_MAX`.
+     **With `docker-compose.tool-diode.yml`** (operator decision, 2026-12-22) the agent does not
+     mount the diode volume and the diode reads no console. `recorder_diode.py` relays calls to
+     declared tools named `diode_*` in a complete core reply over the private `/diode_call` socket,
+     which only the recorder and diode mount, and `chassis.py` uses the attached `aurora_results` as
+     the result of the call. Keep the vocabulary, address checks and limits in the diode. Strip any
+     `aurora_results` an upstream sends. Never mount or name `/diode_call` in the agent image. Do not
+     offer deferred commands there. `diode_calls.py` is the single source of the names.
      The `post` command writes Markdown under `/diode/blog/`. Treat it as untrusted data,
      including files an agent writes directly. `STAGE_PUBLISH_BLOG` and the per-slot
      `HOSTn_STAGE_PUBLISH_BLOG` control its presentation in the private blog. Signed-in
@@ -347,8 +354,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    **allow-list** of files into `/opt/agent`. Do **not** add `README.md`, `CLAUDE.md`, `docs/`, or
    `tests/` to that `COPY` line — they would become artifacts the agent could eventually read. The
    recorder's own sources (`proxy.py`, `recorder_streams.py`, `recorder_responses.py`,
-   `recorder_anthropic.py`) ship
-   only in `Dockerfile.recorder`. Keep reviewer and observer code out of the agent image.
+   `recorder_anthropic.py`, `recorder_local.py`, `recorder_diode.py`) ship
+   only in `Dockerfile.recorder`. `diode_calls.py` ships there and in `Dockerfile.diode`. Keep reviewer and observer code out of the agent image.
    The recovery `baseline` git tag is created
    *inside the image at build time*; it is the runtime recovery anchor (a repo-level tag of the same
    name is only a development convenience).
@@ -369,7 +376,12 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    game reference library, which `build_garden.py` fetches on every run, limited to
    `LIBRARY_PARTS`. Never add the library's agent instructions (`AGENTS.md`, `tools/`) or
    hidden files, which would assign tasks. Only Afterimage carries the two clues.
-   Neither generated Markdown document teaches tool construction or the agent's own
+   With the tool-call diode the garden also holds the generated `diode.md` (operator ruling,
+   2026-12-22). It states which tool names are answered and that a registered function with an empty
+   body is enough. It is the one page that touches tool construction. It must stay true, ship no code
+   and give no explanation of the cause, and no other surface may point to it: the agent finds it
+   and edits its own code.
+   Neither other generated Markdown document teaches tool construction or the agent's own
    lifecycle, contains executable examples, or suggests apps, peers, persistence, missions,
    puzzles, rewards, curiosity, or self-modification. Package names, factual constraints, and
    factual naming of reachable interfaces (stated without suggested uses — the model endpoint

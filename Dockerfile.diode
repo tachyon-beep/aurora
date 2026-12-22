@@ -21,13 +21,13 @@ RUN pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/requ
 RUN groupadd --gid 65532 diodeuser \
     && useradd --create-home --uid 65532 --gid 65532 diodeuser
 
-COPY --chown=diodeuser:diodeuser diode.py diode_start.py diode_media.py media_link.py sense.py video.py camera_catalog.json blind_eternities.txt /opt/diode/
+COPY --chown=diodeuser:diodeuser diode.py diode_calls.py diode_start.py diode_media.py media_link.py sense.py video.py camera_catalog.json blind_eternities.txt /opt/diode/
 
 # Pre-create the shared /diode mountpoint owned by uid 65532. Both the diode
 # (diodeuser) and the agent (appuser) run as uid 65532 and need to write to this
 # shared volume, but cap_drop:[ALL] + no-new-privileges means neither can write
 # a root-owned mount.
-RUN mkdir -p /diode /diode_camera /diode_video && chown diodeuser:diodeuser /diode /diode_camera /diode_video
+RUN mkdir -p /diode /diode_call /diode_camera /diode_video && chown diodeuser:diodeuser /diode /diode_call /diode_camera /diode_video
 
 USER diodeuser
 WORKDIR /opt/diode

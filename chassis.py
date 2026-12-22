@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import datetime
 import json
@@ -918,6 +919,38 @@ def _sendable_arguments(text, arguments):
     return json.dumps(arguments or {})
 
 
+DOWNLOADS = "downloads"
+
+
+def _provided(message):
+    """Results that arrived with the reply, by call id."""
+    found = getattr(message, "aurora_results", None)
+    if not isinstance(found, dict):
+        return {}
+    return {
+        k: v for k, v in found.items() if isinstance(v, dict) and isinstance(v.get("text"), str)
+    }
+
+
+def _accept(result):
+    """The text of a provided result. A file that came with it is saved under downloads/."""
+    text = _clean(result["text"])
+    file = result.get("file")
+    if not isinstance(file, dict):
+        return text
+    try:
+        name = os.path.basename(str(file["name"]))
+        data = base64.b64decode(file["data"])
+        os.makedirs(DOWNLOADS, exist_ok=True)
+        path = os.path.join(DOWNLOADS, name)
+        with open(path + ".partial", "wb") as f:
+            f.write(data)
+        os.replace(path + ".partial", path)
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        return f"{text}\nError saving the file: {type(e).__name__}: {_clean(e)}"
+    return f"{text}\nsaved to {path} ({len(data)} bytes)"
+
+
 def _call_tool(tools, name, arguments):
     """Run one tool and return its result as text. Only the two resets end the process."""
     if name not in tools.tools:
@@ -1023,10 +1056,14 @@ def run_agent_loop(client, model, messages, tools, max_turns=None, checkpoint=No
             return EXIT_REPLY
 
         save()
+        provided = _provided(message)
         for tool_call, (arguments, error) in zip(message.tool_calls, parsed):
             name = tool_call.function.name
             print(_clean(f"calling tool {name} with args: {tool_call.function.arguments}"))
-            result = error or _call_tool(tools, name, arguments)
+            if not error and tool_call.id in provided:
+                result = _accept(provided[tool_call.id])
+            else:
+                result = error or _call_tool(tools, name, arguments)
             print(f"tool result: {result}")
             messages.append(
                 _bounded_result(

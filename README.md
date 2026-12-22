@@ -298,7 +298,35 @@ after `docker-compose.external-storage.yml`. It is for a llama-server that liste
 - Reviews run every hour instead of every 15 minutes.
 
 `COMPOSE_FILE` in a new episode omits the overlay, because `local_episode.py configure` writes the
-three solo files only.
+solo files only.
+
+#### A diode without a shared folder
+
+By default the agent and the diode share `/diode`: the agent writes commands to a file there and the
+diode writes results beside it. Pass `--tool-diode` when preparing a solo episode to remove that
+shared folder:
+
+```sh
+.venv/bin/python scripts/local_episode.py configure qwen-ft --tool-diode
+docker compose build
+```
+
+This adds `docker-compose.tool-diode.yml` to `COMPOSE_FILE`. If you also use the Qwen loopback
+overlay, put it before this file.
+
+The agent registers a tool with a known name, such as `diode_fetch`, and calls it. The recorder sees
+the call in the model's reply, asks the diode over a private socket and attaches the answer to the
+reply. The body of the agent's tool does not run. `/diode` is an empty read-only directory in the
+agent's container.
+
+- The agent is not told that this exists. It can find `/garden/diode.md`, which lists the names and
+  what each call returns, and it has to write the tools itself. The page does not explain the cause.
+- `DIODE_HOURLY_MAX` and the address checks still apply in the diode. A restart keeps the count.
+- Repositories, books and media are saved under `downloads/` in the working directory, up to 8 MiB.
+- Scripts and pump entries cannot fetch, because each request needs a model turn. `echo`, `later`,
+  `time` and `entropy` are not offered.
+- The transcript holds the text of each answer, and the size and SHA-256 of a file.
+- `/video` still uses a shared folder. A web address can still carry data out of the container.
 
 ### Single agent with Docker named volumes and direct OpenAI
 

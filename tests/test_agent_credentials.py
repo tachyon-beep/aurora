@@ -131,6 +131,8 @@ RECORDER_SOURCES = [
     "recorder_responses.py",
     "recorder_anthropic.py",
     "recorder_local.py",
+    "recorder_diode.py",
+    "diode_calls.py",
 ]
 
 

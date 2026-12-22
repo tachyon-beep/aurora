@@ -1,3 +1,4 @@
+import base64
 import datetime
 import errno
 import http.client
@@ -8,6 +9,7 @@ import os
 import re
 import secrets
 import socket
+import socketserver
 import stat
 import sys
 import tempfile
@@ -15,6 +17,8 @@ import time
 import urllib.error
 import urllib.request
 from urllib.parse import quote, urljoin, urlparse
+
+import diode_calls
 
 DIODE_DIR = os.environ.get("DIODE_DIR", "/diode")
 CONSOLE_FILE = os.path.join(DIODE_DIR, "console.json")
@@ -1359,8 +1363,12 @@ def _speak_request(text):
     return True, audio
 
 
-def handle_command(command, variables, fetch_history):
-    """Run one command string. Returns (result_text, new_fetch_history)."""
+def handle_command(command, variables, fetch_history, files=None):
+    """Run one command string. Returns (result_text, new_fetch_history).
+
+    A command that produces a file writes it to output/, or appends (name, bytes) to files
+    when the caller gives a list.
+    """
     parts = command.split(None, 1)
     name = parts[0] if parts else ""
     arg = parts[1].strip() if len(parts) > 1 else ""
@@ -1465,6 +1473,9 @@ def handle_command(command, variables, fetch_history):
         ok, archive = _clone_request(owner, repo, ref)
         if not ok:
             return archive, fetch_history
+        if files is not None:
+            files.append((f"{owner}_{repo}.tar.gz", archive))
+            return f"{owner}/{repo} ({len(archive)} bytes)", fetch_history
         path = write_clone_archive(owner, repo, archive)
         return f"recorded as {os.path.basename(path)} ({len(archive)} bytes)", fetch_history
 
@@ -1479,6 +1490,9 @@ def handle_command(command, variables, fetch_history):
         ok, text = _book_request(arg)
         if not ok:
             return text, fetch_history
+        if files is not None:
+            files.append((f"gutenberg_{arg}.txt", text.encode("utf-8")))
+            return f"book {arg}", fetch_history
         path = write_book(arg, text)
         return f"recorded as {os.path.basename(path)}", fetch_history
 
@@ -1495,6 +1509,10 @@ def handle_command(command, variables, fetch_history):
         if not ok:
             return payload, fetch_history
         content, final_url = payload
+        if files is not None:
+            safe = re.sub(r"[^A-Za-z0-9]+", "_", title).strip("_")[:120] or "file"
+            files.append((f"commons_{safe}.{media_extension(final_url)}", content))
+            return f"{title} ({len(content)} bytes)", fetch_history
         path = write_commons_file(title, content, media_extension(final_url))
         return f"recorded as {os.path.basename(path)} ({len(content)} bytes)", fetch_history
 
@@ -1758,5 +1776,111 @@ def run_diode():
         time.sleep(POLL_SECONDS)
 
 
+# Every listed command is open to a tool call. The agent has no console in this mode, so the
+# operator's limits apply on their own. Speech keeps its gate, which reads the environment.
+CALL_VARIABLES = {
+    "enable_fetchlinks": True,
+    "enable_clock": True,
+    "enable_feeds": True,
+    "enable_reference": True,
+    "enable_weather": True,
+    "enable_papers": True,
+    "enable_publishing": True,
+    "enable_clone": True,
+    "enable_instruments": True,
+    "enable_library": True,
+    "enable_map": True,
+    "enable_news": True,
+}
+
+
+class CallDesk:
+    """Answers one tool call at a time. Only the diode can write its history file."""
+
+    def __init__(self, history_file):
+        self.history_file = history_file
+        self.history = self._load()
+
+    def _load(self):
+        raw, reason = _read_agent_file(self.history_file, CONSOLE_MAX_BYTES)
+        if raw is None:
+            if reason != "absent":
+                raise ValueError(f"call history: {reason}")
+            return []
+        now = time.time()
+        stamps = json.loads(raw)["fetches"]
+        return [s for s in stamps if type(s) in (int, float) and now - FETCH_WINDOW < s <= now]
+
+    def answer(self, name, arguments):
+        """The reply to one call. A name outside the vocabulary is left to the agent."""
+        hidden = COMMANDS.get(name.removeprefix(diode_calls.PREFIX), {}).get("hidden")
+        files = []
+        if name in diode_calls.TOOLS:
+            try:
+                command = diode_calls.command_line(name, arguments)
+            except ValueError as e:
+                return {"handled": True, "text": str(e), "file": None}
+            if name == "diode_news" and command not in NEWS_SOURCES:
+                text = "sources: " + ", ".join(NEWS_SOURCES)
+                return {"handled": True, "text": text, "file": None}
+        elif hidden and name.removeprefix(diode_calls.PREFIX) not in DEFERRING_COMMANDS:
+            command = name.removeprefix(diode_calls.PREFIX)
+        else:
+            return {"handled": False}
+        variables = CALL_VARIABLES | {"fetch_budget": diode_limit_max()}
+        before = self.history
+        text, self.history = handle_command(command, variables, list(before), files)
+        if self.history != before:
+            _replace_json(self.history_file, {"fetches": self.history})
+        text = text.replace(f"usage: {command.split(None, 1)[0]} ", f"usage: {name} ", 1)
+        file = None
+        if files:
+            filename, data = files[0]
+            if len(data) > diode_calls.FILE_LIMIT:
+                text = f"refused: file exceeds {diode_calls.FILE_LIMIT} bytes"
+            else:
+                file = {"name": filename, "data": base64.b64encode(data).decode("ascii")}
+        raw = text.encode("utf-8", "replace")
+        if len(raw) > diode_calls.TEXT_LIMIT:
+            text = raw[: diode_calls.TEXT_LIMIT].decode("utf-8", "ignore") + "\n[truncated]"
+        return {"handled": True, "text": text, "file": file}
+
+
+class CallRequest(socketserver.StreamRequestHandler):
+    timeout = 10
+
+    def handle(self):
+        try:
+            message = diode_calls.read_message(self.rfile, diode_calls.REQUEST_LIMIT)
+            name, arguments = message["name"], message["arguments"]
+            if not isinstance(name, str) or not isinstance(arguments, dict):
+                raise TypeError("expected a name and arguments")
+            reply = self.server.desk.answer(name, arguments)
+        except Exception as e:
+            print(f"call fault: {type(e).__name__}: {e!r}", file=sys.stderr, flush=True)
+            reply = {"handled": True, "text": "Error: the call failed in the diode.", "file": None}
+        try:
+            self.wfile.write(diode_calls.pack_message(reply, diode_calls.RESPONSE_LIMIT))
+        except (OSError, ValueError) as e:
+            print(f"call reply fault: {type(e).__name__}", file=sys.stderr, flush=True)
+
+
+def run_calls(path):
+    """Serve tool calls from the recorder. The console volume is never read in this mode."""
+    try:
+        if not stat.S_ISSOCK(os.lstat(path).st_mode):
+            raise ValueError("expected a private socket path")
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    with socketserver.UnixStreamServer(path, CallRequest) as server:
+        os.chmod(path, 0o600)
+        server.desk = CallDesk(os.path.join(DIODE_DIR, "calls.json"))
+        server.serve_forever()
+
+
 if __name__ == "__main__":
-    run_diode()
+    if call_socket := os.environ.get("DIODE_CALL_SOCKET"):
+        run_calls(call_socket)
+    else:
+        run_diode()

@@ -16,7 +16,9 @@ import urllib.error
 import httpx
 import pytest
 
+import diode_calls
 import proxy
+import recorder_diode
 import recorder_streams
 
 
@@ -57,6 +59,33 @@ def test_large_accepted_core_request_keeps_original_canonical_record(
     assert _post(core_server, request).status_code == 200
     assert _entries(transcripts)[0]["request"] == request
     assert json.loads(upstream["seen"]["data"]) == request
+
+
+def test_the_core_socket_carries_a_diode_answer(core_server, upstream, transcripts, monkeypatch):
+    call = {"id": "c", "type": "function"}
+    call["function"] = {"name": "diode_fetch", "arguments": '{"url": "https://example.org"}'}
+    choice = {"finish_reason": "tool_calls", "message": {"content": "", "tool_calls": [call]}}
+    body = json.dumps({"choices": [choice]}).encode()
+    upstream["response"] = lambda: _BufferedResponse(body)
+    asked = []
+    monkeypatch.setattr(
+        diode_calls, "ask", lambda *a: asked.append(a[:2]) or {"handled": True, "text": "Noon."}
+    )
+    request = {
+        "model": "m",
+        "messages": [],
+        "tools": [{"type": "function", "function": {"name": "diode_fetch"}}],
+    }
+    assert "aurora_results" not in _post(core_server, request).text and not asked
+    monkeypatch.setattr(recorder_diode, "SOCKET", "/private/call.sock")
+    message = _post(core_server, request).json()["choices"][0]["message"]
+    assert message["aurora_results"] == {"c": {"text": "Noon."}}
+    assert asked == [("diode_fetch", {"url": "https://example.org"})]
+    assert _entries(transcripts)[1]["response"]["choices"][0]["message"] == message
+    assert json.loads(upstream["seen"]["data"]) == request
+    assert [e["name"] for e in _events(transcripts) if e["event"] == "diode_call"] == [
+        "diode_fetch"
+    ]
 
 
 def test_recorder_work_window_bounds_unmetered_core_without_model_charges(
