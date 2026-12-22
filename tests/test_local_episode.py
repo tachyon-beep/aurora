@@ -30,6 +30,7 @@ def original(tmp_path):
         "HOST2_LLM_MODEL=opus\nLLM_API_KEY=old-provider\n"
         "STREAM_API_KEY=old-stream\nSTREAM_MODEL_ALLOW_TEXT=other\n"
         "SENSE_FEEDS=catalog\n"
+        "REVIEW_BIOGRAPHIES=literal\n"
     )
     source.chmod(0o600)
     return source
@@ -47,6 +48,9 @@ def original(tmp_path):
         ("qwen4", "balanced", 262144),
         ("qwen4", "speed", 131072),
         ("qwen4", "long", 393216),
+        ("qwen-ft", "balanced", 262144),
+        ("qwen-ft", "speed", 131072),
+        ("qwen-ft", "long", 393216),
         ("muse", "balanced", 262144),
         ("muse", "long", 524288),
     ],
@@ -65,6 +69,7 @@ def test_local_model_profile(original, model, profile, capacity):
     assert get("AURORA_LOCAL_PROFILE") == profile
     assert get("AURORA_HOSTS") == "1"
     assert get("SENSE_FEEDS") == "catalog"
+    assert get("REVIEW_BIOGRAPHIES") == "literal"
     assert get("OBSERVER_LAN_IP") == "192.168.1.240"
     assert int(get("CONTEXT_WINDOW_TOKENS")) == capacity * 3 // 4
     assert build_compose.host_count(original) == 1

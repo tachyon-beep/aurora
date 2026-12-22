@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 
 BASE = "http://localhost/v1"
-MODELS = ("bolt", "qwen", "qwen4", "muse")
+MODELS = ("bolt", "qwen", "qwen4", "qwen-ft", "muse")
 SOCKET_PATH = os.environ.get("AURORA_LOCAL_SOCKET", "/run/llama/llama.sock")
 TIMEOUT = 3600
 

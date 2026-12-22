@@ -25,6 +25,8 @@ CONTEXTS = {
     "bolt": {"balanced": 98304, "speed": 65536, "long": 262144},
     "qwen": {"balanced": 131072, "speed": 65536, "long": 196608},
     "qwen4": {"balanced": 262144, "speed": 131072, "long": 393216},
+    # A fine-tune of qwen4 with the same architecture, so the same memory limits apply.
+    "qwen-ft": {"balanced": 262144, "speed": 131072, "long": 393216},
     # No speed profile: its draft model can corrupt tool calls (llama.cpp #35393).
     "muse": {"balanced": 262144, "long": 524288},
 }
@@ -48,6 +50,7 @@ KEEP = (
     "VIDEO_STILL_HOURLY_MAX",
     "VIDEO_TEXT_HOURLY_MAX",
     "STAGE_PUBLISH_BLOG",
+    "REVIEW_BIOGRAPHIES",
     "PUMP_MAX_ENTRIES",
     "PUMP_MAX_CONCURRENT",
 )
