@@ -200,9 +200,9 @@ def test_afterimage_preserves_both_games_in_named_and_bounded_gardens(tmp_path):
         destination = tmp_path / str(capacity)
         build_garden.build(destination, build_gib=capacity)
         text = (destination / "afterimage.txt").read_text(encoding="utf-8")
-        assert "/diode" in text and "five letters" in text
+        assert "diode_ and a guess" in text and "five letters" in text
         assert all(word in text.lower() for word in ("window", "colour", "snow"))
-        assert "/video" in text
+        assert "video_watch" in text and "/diode" not in text and "/video" not in text
         stills = [line.split("|", 1) for line in text.splitlines() if "|" in line]
         assert len(stills) == 3
         reel = []

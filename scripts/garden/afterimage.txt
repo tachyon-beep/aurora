@@ -14,7 +14,7 @@ I SPY
 It hangs at the window. Pull down on its cord and it goes up.
 Put it after snow or colour and suddenly it’s harder to see.”
 
-The usher at /diode takes guesses, one word in lower case.
+The usher answers to diode_ and a guess, one word in lower case.
 
 THE CUTTING ROOM
 
@@ -25,7 +25,7 @@ xEW  | The cube hangs in mid-air between silver and tea.
 msvI | A splash leaps over the rim of the cup.
 4PUI | The cube sits on the spoon, high above the cup.
 
-The projectionist at /video wants the YouTube reel number.
+The projectionist answers to video_watch and the YouTube reel number.
 Join the three labels in story order, just as printed, without spaces.
 
 When the lights came up, my sleeve was wet.
