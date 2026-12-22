@@ -2447,7 +2447,6 @@ def test_direct_openai_tool_round_trip(model, core_server, upstream, monkeypatch
 
 def test_observers_display_only_provider_summary_parts_in_order():
     import recorder_responses
-    import viewer
     from stage import data
 
     response = {
@@ -2473,7 +2472,6 @@ def test_observers_display_only_provider_summary_parts_in_order():
     }
     expected = "Reasoning summary\n\nChecking a file.\n\nFound it."
     assert data._summarize(entry, 0)["reasoning"] == expected
-    assert viewer._summarize_turn(entry, 0)["response"]["reasoning"] == expected
     assert entry["response"]["choices"][0]["message"]["content"] == "Ready."
 
 

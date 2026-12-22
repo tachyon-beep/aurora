@@ -34,12 +34,6 @@ def test_agent_image_precreates_telemetry_mountpoint():
     assert "/telemetry" in text
 
 
-def test_stage_dockerfile_copies_only_stage_package():
-    text = _read("Dockerfile.stage")
-    assert "COPY" in text and "stage" in text
-    assert "agent.py" not in text
-
-
 def test_env_example_documents_private_services():
     text = _read(".env.example")
     for name in ("AURORA_SECRET_DIR", "OBSERVER_LAN_IP", "AURORA_LAN_CIDR", "AURORA_EDGE_DATA"):

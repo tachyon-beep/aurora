@@ -1,15 +1,14 @@
 """Per-edit diff excerpts over the mirrored agent source.
 
-The stage remembers the previously observed agent.py lines in memory and, when
+The observer remembers the previously observed agent.py lines in memory and, when
 the mirror changes, keeps a capped unified-diff excerpt of that single edit.
-The recorded epoch is when the stage saw the change, not the file mtime; the
+The recorded epoch is when the observer saw the change, not the file mtime; the
 page words it accordingly. A change that leaves agent.py identical to the
 mirrored seed is marked restored: the harness rewrites the file to the seed
 after a death and on recovery, and the agent's own reset tool does the same,
 so the page names the outcome rather than an author.
 
-Observation runs on a background daemon thread on the mirror's cadence; the
-request path only ever reads the cached edit. The diff itself is computed
+The diff itself is computed
 outside the lock, over a capped read, so agent-authored source of any shape
 can neither block a request nor hold other observers.
 """
@@ -25,7 +24,6 @@ MAX_SOURCE_BYTES = 262_144
 EXCERPT_LINES = 14
 EXCERPT_LINE_CHARS = 120
 EXCERPT_CAP = 1600
-POLL_SECONDS = 5
 
 _LOCK = threading.Lock()
 
@@ -35,9 +33,6 @@ def edit_state():
 
 
 _MEMO = edit_state()
-_START_LOCK = threading.Lock()
-_THREAD = None
-_STARTED = False
 
 
 def cached_edit(memo=_MEMO):
@@ -145,38 +140,3 @@ def _describe(previous, current, now):
         "removed": removed,
         "excerpt": "\n".join(body)[:EXCERPT_CAP],
     }
-
-
-def _loop(work_dir):
-    """The background observer; every iteration swallows its own failures."""
-    while True:
-        try:
-            latest_edit(work_dir)
-        except Exception:
-            pass
-        time.sleep(POLL_SECONDS)
-
-
-def start_background_refresh(work_dir):
-    """Start the observer thread once."""
-    global _THREAD, _STARTED
-    with _START_LOCK:
-        if _STARTED:
-            return None
-        thread = threading.Thread(
-            target=_loop, args=(work_dir,), daemon=True, name="stage-codewatch"
-        )
-        _THREAD = thread
-        _STARTED = True
-        thread.start()
-    return None
-
-
-def _reset_for_tests():
-    """Clear module state so a test can exercise a fresh watcher."""
-    global _THREAD, _STARTED
-    with _LOCK:
-        _MEMO.update({"key": None, "lines": None, "edit": None})
-    with _START_LOCK:
-        _THREAD = None
-        _STARTED = False

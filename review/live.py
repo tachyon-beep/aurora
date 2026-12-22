@@ -14,7 +14,7 @@ from aurora_history.views_common import RevisionUnavailable, Snapshot, life_row
 from review import protocol, residents
 from review.records import RecordResponse, Records
 from review.samples import sources_active
-from stage import codewatch, data, server
+from stage import codewatch, data, projection
 
 POLL_SECONDS = 5
 MAX_HOSTS = 20
@@ -74,13 +74,13 @@ def source_at(root, n):
 def _lineage(runtime, work, now):
     notes = {
         item["ordinal"]: item.get("sentence", "")
-        for item in data.lineage(work, [], limit=server.LIVES_CAP, now=now)
+        for item in data.lineage(work, [], limit=projection.LIVES_CAP, now=now)
     }
     with closing(runtime.store.connect()) as conn:
         conn.execute("BEGIN")
         snap = Snapshot.load(runtime, conn, {})
         rows = []
-        for life in reversed(snap.lives[-server.LIVES_CAP - 1 :]):
+        for life in reversed(snap.lives[-projection.LIVES_CAP - 1 :]):
             row = life_row(life, {"status": "off"})
             rows.append(
                 row
@@ -94,10 +94,7 @@ def _lineage(runtime, work, now):
         result = {
             "now": now,
             "incarnation": rows[0]["ordinal"] if rows else 1,
-            "digests_enabled": False,
-            "desk_model": "",
-            "digest_model": "",
-            "lives": [server._public_life(row, None, None, False) for row in rows],
+            "lives": [projection.public_life(row) for row in rows],
             "lives_omitted": len(snap.lives) - len(rows),
         }
     return result, rows[0] if rows else None
@@ -180,7 +177,7 @@ class LiveRecords:
                 for path in (transcript, events)
             ):
                 raise OSError("Invalid recorder file")
-            stage, _ = server.project_snapshot(
+            stage = projection.project_snapshot(
                 now,
                 work=work,
                 transcript=transcript,

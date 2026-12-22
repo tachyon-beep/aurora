@@ -317,32 +317,6 @@ def incarnation_turns(transcript_path, work_dir, life, offset=0, limit=DEFAULT_P
     return {"life": life, "total": len(matching), "offset": offset, "turns": turns}
 
 
-def life_turns(transcript_path, work_dir, life, now=None):
-    """One life's core-stream loop turns, oldest first, yielded as (index, epoch, entry).
-
-    Sub-calls are left out: the digest reads the agent's own turns. A line
-    that no longer loads (rotated away between the index and the read) is
-    skipped. A generator, so a long life is never held as parsed entries at
-    once; callers keep only what they render.
-    """
-    if now is None:
-        now = time.time()
-    records = _index(transcript_path)
-    notes = data.tombstone_paths(work_dir)
-    incarnation = len(notes) + 1
-    deaths = data.tombstone_deaths(work_dir, now=now)
-    life = _clip_int(life, 1, incarnation)
-    for index, (offset, length, epoch, stream, kind, _has_error, _edits) in enumerate(records):
-        if kind != "loop" or stream != "core":
-            continue
-        if _life_of(epoch, deaths, incarnation) != life:
-            continue
-        loaded = _load_entry(transcript_path, offset, length)
-        if loaded is None:
-            continue
-        yield (index, epoch, loaded)
-
-
 def entry(transcript_path, index):
     """One transcript record by line index, pretty-printed and capped, or None."""
     records = _index(transcript_path)

@@ -1,6 +1,6 @@
 /* Agent history. Layout: global row; navigator tree | reading stream | inspector on demand.
    Each turn block is reasoning | output | actions, in one, two or three lanes depending on
-   the stream's own width. Palette and type are the stage's own (stage/pages.py). Desktop
+   the stream's own width. Palette and type follow the project's first broadcast page. Desktop
    only: no phone or tablet layout and no zoom compensation. The one window rule, the
    navigator collapsing to its strip, is applied by app.js from the viewport width. */
 :root {

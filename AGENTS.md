@@ -5,8 +5,7 @@
 Aurora is a Python 3.13, Docker Compose harness. Runtime components live at the repository root:
 `agent.py` and its byte-identical reset seed `agent_stock.py`, `chassis.py`, `proxy.py`, `diode.py`,
 `watchdog.py`, `sense.py`, and `video.py`. The dashboard, observer and reviewer are under `review/`,
-and its history index is under `aurora_history/`. `stage/` holds shared projection code and the older
-broadcast. The static project site and assets are under `site/`. Put maintenance utilities in `scripts/`, pytest
+and its history index is under `aurora_history/`. `stage/` holds the bounded readers they share. The static project site and assets are under `site/`. Put maintenance utilities in `scripts/`, pytest
 coverage in `tests/`, and dated designs or implementation plans in `docs/superpowers/`. Container boundaries
 are defined by `Dockerfile*` and `docker-compose.yml`.
 

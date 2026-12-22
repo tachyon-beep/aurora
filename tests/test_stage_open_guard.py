@@ -36,8 +36,6 @@ ALLOWED = {
     ("browse", "list_directory"): "checks the directory descriptor before listing or stat",
     ("diag", "_index"): "reads the recorder-written transcripts volume, mounted read-only",
     ("diag", "_read_line"): "reads the recorder-written transcripts volume, mounted read-only",
-    ("llm", "_send"): "urllib OpenerDirector.open on a request, not a file",
-    ("store", "*"): "reads and writes the stage-only stage_state volume",
 }
 
 

@@ -4,7 +4,6 @@ import http.client
 import json
 import math
 import os
-import socket
 import threading
 import time
 import urllib.parse
@@ -18,7 +17,7 @@ from aurora_history.fixtures import ARCHIVE_NAME, NOTES, build_fixture
 from aurora_history.indexer import Indexer
 from aurora_history.records import FIELD_PAGE_CHARS
 from aurora_history.server import HostRuntime, host_status, make_server, start_background
-from aurora_history.sources import ConsoleSource, DirectorySource, SourceUnavailable
+from aurora_history.sources import DirectorySource, SourceUnavailable
 from aurora_history.store import Store
 from aurora_history.summaries import DemoWriter, HttpWriter
 from aurora_history.worker import Worker
@@ -1263,12 +1262,6 @@ class Named:
         self.key = key
 
 
-def _closed_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 def test_api_never_echoes_token_or_endpoint(tmp_path):
     class LeakyWriter:
         model = "m"
@@ -1279,9 +1272,14 @@ def test_api_never_echoes_token_or_endpoint(tmp_path):
     summarised = Host(tmp_path / "one", writer=LeakyWriter())
     summarised.index()
     summarised.worker.cycle()
-    console = ConsoleSource(_closed_port(), TOKEN, timeout=5.0)
+
+    class Unreachable(DirectorySource):
+        def list_archives(self):
+            raise SourceUnavailable("unreachable", f"{SUMMARY_URL} refused")
+
+    source = Unreachable(tmp_path / "none", tmp_path / "none")
     store = Store(tmp_path / "two" / "index.sqlite")
-    indexer = Indexer(store, console, tmp_path / "two" / "segments")
+    indexer = Indexer(store, source, tmp_path / "two" / "segments")
     writer = HttpWriter(SUMMARY_URL, TOKEN, "m")
     settings = config.Settings(enabled=True, model="m")
     worker = Worker(store, writer, settings, indexer.state)

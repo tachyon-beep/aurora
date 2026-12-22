@@ -108,7 +108,6 @@ def test_live_fleet_preserves_unavailable_slots_and_separates_edits(tmp_path, mo
         fixture = build_fixture(root / f"agent-{n}", archive_lines=18)
         (fixture.telemetry / "work/agent.py").write_text(f"x = {n}\n")
     store = live.LiveRecords(root, tmp_path / "index", env=settings(3))
-    monkeypatch.setattr(live.server.commentary, "publish_beat", lambda b: pytest.fail("broadcast"))
     store.refresh()
     fleet = store.fleet()
     assert fleet["run_id"] == "test-run" and fleet["mode"] == "live"

@@ -273,8 +273,7 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
    - The **gateway** alone publishes local HTTP and private LAN HTTPS. Preserve Host,
      method, peer and source checks. Only the gateway has the Caddy state directory.
      The observer authenticates every request and trusts the gateway's rewritten peer
-     header only on its Unix socket. The old viewer, stage, consoles and tunnel are
-     outside the private project.
+     header only on its Unix socket. There is no other web server, console or tunnel.
    - The **reviewer** reads versioned bounded samples and a run heartbeat. It owns
      editions and the durable attempt marker. Reserve the interval before a paid call.
      Refuse stale, wrong-run and duplicate evidence. Samples include bounded reasoning excerpts

@@ -87,7 +87,6 @@ def test_state_has_no_automatic_runtime_consumers() -> None:
         "watchdog.py",
         "proxy.py",
         "diode.py",
-        "viewer.py",
         "pump.py",
         "sense.py",
         "video.py",

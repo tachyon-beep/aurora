@@ -5,13 +5,11 @@ stage mounts it read-only and serves frames on the public stream port, so
 every served name must be listing-matched, contained, and size-capped.
 """
 
-import json
 import os
 
 import sense as sense_service
-from test_stage_server import call_stream_route
 
-from stage import sensecam, server
+from stage import sensecam
 
 FRAME = b"\xff\xd8\xff\xe0frame"
 
@@ -114,55 +112,3 @@ def test_frame_bytes_path_rejects_an_oversized_frame(tmp_path):
     _frame(sense, "0", "001.jpg", body=b"x" * (sensecam.FRAME_MAX_BYTES + 1))
 
     assert sensecam.frame_bytes_path(str(sense), "0", "001.jpg") is None
-
-
-def test_frame_route_serves_a_real_frame(tmp_path, monkeypatch):
-    sense = _ring(tmp_path)
-    _frame(sense, "0", "001.jpg")
-    monkeypatch.setattr(server, "SENSE_DIR", str(sense))
-
-    status, headers, body = call_stream_route("/frame/0/001.jpg")
-
-    assert status == 200
-    assert headers["Content-Type"] == "image/jpeg"
-    assert headers["Content-Length"] == str(len(FRAME))
-    assert body == FRAME
-    for key, value in server.SECURITY_HEADERS.items():
-        assert headers[key] == value
-
-
-def test_frame_route_rejects_traversal_and_unknown_paths(tmp_path, monkeypatch):
-    sense = _ring(tmp_path)
-    _frame(sense, "0", "001.jpg")
-    monkeypatch.setattr(server, "SENSE_DIR", str(sense))
-
-    for route in (
-        "/frame/0/../001.jpg",
-        "/frame/../0/001.jpg",
-        "/frame/0/%2e%2e%2fescape.jpg",
-        "/frame/0/001.jpg/extra",
-        "/frame/0/",
-        "/frame/0",
-        "/frame/",
-        "/frame/a/001.jpg",
-        "/frame/0/999.jpg",
-        "/frame/0/001.txt",
-    ):
-        status, _, body = call_stream_route(route)
-        assert status == 404, route
-        assert json.loads(body) == {"error": "not found"}
-
-
-def test_frame_route_rejects_a_symlinked_frame(tmp_path, monkeypatch):
-    sense = _ring(tmp_path)
-    secret = tmp_path / "outside" / "secret.jpg"
-    secret.parent.mkdir()
-    secret.write_bytes(b"OUTSIDE_THE_MOUNT_c0ffee")
-    (sense / "0").mkdir()
-    (sense / "0" / "001.jpg").symlink_to(secret)
-    monkeypatch.setattr(server, "SENSE_DIR", str(sense))
-
-    status, _, body = call_stream_route("/frame/0/001.jpg")
-
-    assert status == 404
-    assert b"OUTSIDE_THE_MOUNT" not in body

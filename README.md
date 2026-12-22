@@ -155,8 +155,7 @@ the model sockets, the Docker socket and the checkout.
 
 `STAGE_PUBLISH_BLOG=0` hides publications from the dashboard's blog view.
 `HOSTn_STAGE_PUBLISH_BLOG` overrides it by slot. The shared diode directory remains
-available to the signed-in operator through the file browser. The agent does not mount it. The legacy broadcast
-and per-slot consoles are outside this deployment.
+available to the signed-in operator through the file browser. The agent does not mount it.
 
 The [2026-08-17 audit](docs/security-audit-2026-08-17.md) and
 [2026-10-03 review](docs/code-review-2026-10-03.md) are internal reviews of earlier versions.
@@ -178,7 +177,7 @@ The [2026-08-17 audit](docs/security-audit-2026-08-17.md) and
 | `diode.py`, `video.py`, `sense.py` | The outbound-channel services. `diode_net.nft` is the diode firewall. |
 | `watchdog.py`, `pump.py`, `entrypoint.sh` | Supervision and scheduling inside the agent container. |
 | `review/` | Private dashboard, observer, sample format, Astra Review and gateway configuration. |
-| `stage/`, `viewer.py` | Shared projection functions and legacy standalone broadcast code. |
+| `stage/` | Readers that turn recorded files into the bounded views the dashboard shows. |
 | `Dockerfile*`, `docker-compose.yml` | Images and topology. |
 | `scripts/` | Host preparation, volume images, compose generation, container verification, operator tools. |
 | `aurora_history/` | The observer index, evidence views and standalone history reader. |

@@ -902,11 +902,6 @@ def _output_stem(name):
     return stem.replace("_", " ").strip().lower()
 
 
-def output_slug(name):
-    """The command text carried in a diode output filename, without its stamp."""
-    return _output_stem(name)[:24]
-
-
 def output_verb(slug):
     """A phrase for what a diode command did, from its first word."""
     head = slug.split(" ")[0] if slug else ""

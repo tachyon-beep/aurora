@@ -443,31 +443,6 @@ def test_incarnations_counts_self_edits_per_life(tmp_path):
     assert lives[0]["edits"] == 1
 
 
-def test_life_turns_yields_one_life_oldest_first_without_subcalls(tmp_path):
-    transcript = str(tmp_path / "t.jsonl")
-    work = str(tmp_path / "work")
-    os.makedirs(work)
-    _write_jsonl(
-        transcript,
-        [
-            _entry(minute=1, content="a"),
-            _entry(minute=2, tools=False, content="sub"),
-            _entry(minute=3, content="b"),
-            _entry(minute=11, content="c"),
-        ],
-    )
-    with open(transcript, "a", encoding="utf-8") as f:
-        f.write("not json\n")
-    _tombstone(work, "incarnation-1.txt", "chose to end.", minute=10)
-    turns = list(diag.life_turns(transcript, work, 1, now=_epoch(20)))
-    assert [index for index, _epoch_, _entry_ in turns] == [0, 2]
-    assert [e["response"]["choices"][0]["message"]["content"] for _i, _e, e in turns] == ["a", "b"]
-    assert turns[0][1] == _epoch(1)
-    current = list(diag.life_turns(transcript, work, 2, now=_epoch(20)))
-    assert [index for index, _epoch_, _entry_ in current] == [3]
-    assert list(diag.life_turns(str(tmp_path / "missing.jsonl"), work, 1, now=_epoch(20))) == []
-
-
 def test_incarnations_mark_counts_inexact_when_a_death_cannot_be_dated_or_an_entry_placed(tmp_path):
     transcript = str(tmp_path / "t.jsonl")
     work = str(tmp_path / "work")

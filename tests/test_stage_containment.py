@@ -12,9 +12,9 @@ import json
 import os
 import signal
 
-from test_stage_server import call_stream_route
+from test_stage_projection import _project
 
-from stage import blog, commentary, data, llm, server, summary
+from stage import blog, commentary, data, projection
 
 SECRET = "OUTSIDE_THE_MOUNT_c0ffee"
 
@@ -99,33 +99,6 @@ def test_spoken_does_not_follow_a_symlinked_sidecar(tmp_path):
     assert total == 1
 
 
-def test_audio_route_rejects_a_symlinked_utterance(tmp_path, monkeypatch):
-    _work, diode, secret = _roots(tmp_path)
-    spoken = diode / "spoken"
-    spoken.mkdir()
-    (spoken / "20260814_050000_000000.mp3").symlink_to(secret)
-    monkeypatch.setattr(server, "DIODE_DIR", str(diode))
-
-    status, _headers, body = call_stream_route("/audio/20260814_050000_000000.mp3")
-
-    assert status == 404
-    assert SECRET.encode("utf-8") not in body
-
-
-def test_audio_route_refuses_an_oversized_file(tmp_path, monkeypatch):
-    _work, diode, _secret = _roots(tmp_path)
-    spoken = diode / "spoken"
-    spoken.mkdir()
-    oversized = spoken / "20260814_050000_000000.mp3"
-    oversized.write_bytes(b"a" * (server.AUDIO_MAX_BYTES + 1))
-    monkeypatch.setattr(server, "DIODE_DIR", str(diode))
-
-    status, _headers, body = call_stream_route("/audio/20260814_050000_000000.mp3")
-
-    assert status == 404
-    assert json.loads(body) == {"error": "not found"}
-
-
 def test_diode_output_listing_drops_a_symlink(tmp_path):
     _work, diode, secret = _roots(tmp_path)
     (diode / "output" / "20260814T050000Z-weather.txt").write_text("14C", encoding="utf-8")
@@ -144,32 +117,6 @@ def test_code_stats_refuses_a_symlinked_source(tmp_path):
     assert data.code_stats(str(work))["available"] is False
 
 
-def test_summariser_does_not_read_through_a_tombstone_symlink(tmp_path):
-    work, _diode, secret = _roots(tmp_path)
-    (work / "tombstones" / "incarnation-0001.txt").write_text("It ended.", encoding="utf-8")
-    (work / "tombstones" / "incarnation-0002.txt").symlink_to(secret)
-
-    notes, total = summary._tombstone_notes(str(work))
-
-    assert SECRET not in " ".join(notes)
-    assert total == 1
-
-
-def test_summariser_refuses_redirects(tmp_path):
-    handler = llm._NoRedirect()
-
-    assert handler.redirect_request(None, None, 302, "Found", {}, "https://evil.test/x") is None
-    assert handler.redirect_request(None, None, 307, "Temp", {}, "https://evil.test/x") is None
-
-
-def test_summariser_endpoint_scheme_is_restricted():
-    assert llm._permitted_url("https://openrouter.ai/api/v1/chat/completions") is True
-    assert llm._permitted_url("http://127.0.0.1:9/v1/chat/completions") is True
-    assert llm._permitted_url("http://evil.test/v1/chat/completions") is False
-    assert llm._permitted_url("file:///etc/passwd") is False
-    assert llm._permitted_url("ftp://evil.test/x") is False
-
-
 def test_agent_controlled_public_fields_are_capped(tmp_path, monkeypatch):
     turn = {
         "index": 1,
@@ -180,14 +127,14 @@ def test_agent_controlled_public_fields_are_capped(tmp_path, monkeypatch):
         "error": {"message": "e" * 5000, "code": "x" * 500},
     }
 
-    public = server._public_turn(turn)
+    public = projection._public_turn(turn)
 
-    assert len(public["reasoning"]) <= server.TEXT_CAP
-    assert len(public["content"]) <= server.TEXT_CAP
-    assert len(public["timestamp"]) <= server.TIMESTAMP_CAP
-    assert len(public["tool_calls"][0]["name"]) <= server.NAME_CAP
-    assert len(public["tool_calls"][0]["arguments"]) <= server.ARGUMENTS_CAP
-    assert len(public["error"]["message"]) <= server.ERROR_CAP
+    assert len(public["reasoning"]) <= projection.TEXT_CAP
+    assert len(public["content"]) <= projection.TEXT_CAP
+    assert len(public["timestamp"]) <= projection.TIMESTAMP_CAP
+    assert len(public["tool_calls"][0]["name"]) <= projection.NAME_CAP
+    assert len(public["tool_calls"][0]["arguments"]) <= projection.ARGUMENTS_CAP
+    assert len(public["error"]["message"]) <= projection.ERROR_CAP
 
     # The commentary block reads tool names through a separate path
     # (stage/commentary.py:_tool_names), not through _public_turn, so it needs
@@ -223,17 +170,11 @@ def test_agent_controlled_public_fields_are_capped(tmp_path, monkeypatch):
     )
     diode_dir = tmp_path / "diode"
     diode_dir.mkdir()
-    monkeypatch.setattr(server, "TELEMETRY_DIR", str(telemetry))
-    monkeypatch.setattr(server, "TRANSCRIPT_DIR", str(transcripts))
-    monkeypatch.setattr(server, "DIODE_DIR", str(diode_dir))
     data._line_count_state.clear()
 
-    snapshot = server.stream_snapshot()
+    snapshot = _project(tmp_path)
 
-    # Confirm the snapshot actually exercised the leaking path rather than
-    # silently falling back to _empty_snapshot (whose commentary is bounded
-    # by construction and would make this assertion pass for the wrong
-    # reason).
+    # Confirm that the snapshot exercised the path that carries the name.
     assert snapshot["commentary"]["colour"]["beat"].startswith("tool_fixation:")
     assert len(snapshot["commentary"]["play"]["phrase"]) <= commentary.TOOL_NAME_CAP + 20
     assert len(snapshot["commentary"]["colour"]["beat"]) <= commentary.TOOL_NAME_CAP + 20
@@ -241,7 +182,7 @@ def test_agent_controlled_public_fields_are_capped(tmp_path, monkeypatch):
 
 def test_the_commentary_tool_cap_matches_the_public_turn_cap():
     """Two paths publish the same agent-controlled name; one cap must not outlive the other."""
-    assert commentary.TOOL_NAME_CAP == server.NAME_CAP
+    assert commentary.TOOL_NAME_CAP == projection.NAME_CAP
 
 
 def test_snapshot_model_is_capped(tmp_path, monkeypatch):
@@ -257,14 +198,11 @@ def test_snapshot_model_is_capped(tmp_path, monkeypatch):
     (transcripts / "agent_life_transcript.jsonl").write_text(
         json.dumps(entry) + "\n", encoding="utf-8"
     )
-    monkeypatch.setattr(server, "TELEMETRY_DIR", str(tmp_path / "telemetry"))
-    monkeypatch.setattr(server, "TRANSCRIPT_DIR", str(transcripts))
-    monkeypatch.setattr(server, "DIODE_DIR", str(tmp_path / "diode"))
     data._line_count_state.clear()
 
-    snapshot = server.stream_snapshot()
+    snapshot = _project(tmp_path)
 
-    assert len(snapshot["stats"]["model"]) <= server.MODEL_CAP
+    assert len(snapshot["stats"]["model"]) <= projection.MODEL_CAP
 
 
 def test_blog_posts_do_not_follow_a_symlink(tmp_path):
@@ -274,11 +212,11 @@ def test_blog_posts_do_not_follow_a_symlink(tmp_path):
     (diode / "blog" / "20260817_120001_000000.md").symlink_to(secret)
 
     names, _ = blog.list_posts(str(diode))
-    rendered = [blog.read_post(str(diode), n) for n in names]
 
     assert names == ["20260817_120000_000000"]
-    assert SECRET not in json.dumps(rendered)
-    assert blog.read_post(str(diode), "20260817_120001_000000") is None
+    assert (
+        data.open_contained(str(diode), str(diode / "blog" / "20260817_120001_000000.md")) is None
+    )
 
 
 def test_open_contained_matches_contained_file_on_every_static_case(tmp_path):
@@ -355,9 +293,10 @@ def test_open_contained_pins_the_inode_against_a_concurrent_swap(tmp_path):
     escapes = 0
     try:
         for _ in range(400):
-            rendered = blog.read_post(str(diode), "20260817_120000_000000")
-            if rendered is not None and marker in rendered["html"]:
-                escapes += 1
+            handle = data.open_contained(str(diode), str(post))
+            if handle is not None:
+                with handle:
+                    escapes += marker.encode() in handle.read()
     finally:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)

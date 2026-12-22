@@ -11,10 +11,8 @@ SECRET = "OUTSIDE_THE_MOUNT_c0ffee"
 
 
 @pytest.fixture(autouse=True)
-def _clean_codewatch_state():
-    codewatch._reset_for_tests()
-    yield
-    codewatch._reset_for_tests()
+def _fresh_state():
+    codewatch._MEMO.update(codewatch.edit_state())
 
 
 def _work_dir(tmp_path, source="a\nb\nc\n"):
