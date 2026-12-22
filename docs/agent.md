@@ -26,10 +26,8 @@ to end a conversation, the workspace is also kept unless failures repeat. `reset
 restores the workspace baseline and clears the shared `/build` directory, keeping saved messages. `migrate` reloads edited code with the conversation intact.
 When a model replies without a tool call, Aurora saves the conversation and pauses
 that workspace for 60 seconds. Each time it resumes after such a reply, the harness
-sends one automatic user turn. It says that there is no user, that there is no time limit
-and that the agent may do whatever it likes next. The text is `RESUME_MESSAGE` in `chassis.py`.
-It also says that no one is reading, which is a deliberate simplification: activity is
-recorded and the operator can read it.
+sends one automatic user turn. It says that there is no user in the conversation, that no one is
+waiting for a result and that there is no time limit. The text is `RESUME_MESSAGE` in `chassis.py`.
 The agent keeps its conversation and workspace. Tool results and fresh starts
 receive no extra message. Retrying a failed request reuses the same turn.
 
