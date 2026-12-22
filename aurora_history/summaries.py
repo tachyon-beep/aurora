@@ -428,12 +428,22 @@ def _pieces(token: str, text: str, size: int) -> list[str]:
     return [pieces[0]] + [f"{head}\n{piece}" for piece in pieces[1:]]
 
 
-def _pack(pieces: list[str], tail: str, size: int, limit: int) -> tuple[list[str], int]:
-    """Fill chunks in order, keeping room for the tail in the last; returns (chunks, placed)."""
+def _pack(
+    pieces: list[str], tail: str, size: int, limit: int, breaks: frozenset[int] = frozenset()
+) -> tuple[list[str], int]:
+    """Fill chunks in order, keeping room for the tail in the last; returns (chunks, placed).
+
+    A new chunk also begins at each piece whose index is in ``breaks``.
+    """
     chunks: list[str] = []
     current = ""
     placed = 0
     for piece in pieces:
+        if placed in breaks and current:
+            if len(chunks) >= limit - 1:
+                return _close(chunks, current, tail, size), placed
+            chunks.append(current)
+            current = ""
         while True:
             last = len(chunks) >= limit - 1
             room = size - (len(tail) + 1 if last and tail else 0)
@@ -463,7 +473,24 @@ def _tombstone(conn, label: str | None):
     return conn.execute("SELECT * FROM tombstones WHERE label = ?", (label,)).fetchone()
 
 
-def build_evidence(conn, rev: int, life_ix: int, chunk_chars: int, max_chunks: int) -> Evidence:
+def _until(entries: list, turn: int) -> list:
+    """The entries before the first one of a later turn."""
+    for index, row in enumerate(entries):
+        if row["turn"] is not None and row["turn"] > turn:
+            return entries[:index]
+    return entries
+
+
+def build_evidence(
+    conn,
+    rev: int,
+    life_ix: int,
+    chunk_chars: int,
+    max_chunks: int,
+    *,
+    block: int | None = None,
+    through: int | None = None,
+) -> Evidence:
     """A life's first-observed records as cited line groups, packed into bounded chunks.
 
     The previous life's tombstone note opens the first chunk and the life's own note closes
@@ -471,10 +498,15 @@ def build_evidence(conn, rev: int, life_ix: int, chunk_chars: int, max_chunks: i
     first one that cannot be placed, and the coverage is then partial. ``coverage_detail``
     says how much was read, by entry key: the entries covered (a partly read one included)
     of those indexed for the life, the omitted range and the partly read entries.
+
+    ``block`` also begins a chunk after every so many turns, so the chunks of finished turns
+    stay the same while a life goes on. ``through`` leaves out everything after that turn.
     """
     life = _life(conn, rev, life_ix)
     bound = _max_seq(conn, rev)
     entries = conn.execute(LIFE_ENTRIES, (rev, life_ix, bound)).fetchall()
+    if through is not None:
+        entries = _until(entries, through)
     calls = defaultdict(list)
     for call in conn.execute(LIFE_CALLS, (rev, life_ix, bound)):
         calls[call["seq"]].append(call)
@@ -485,11 +517,13 @@ def build_evidence(conn, rev: int, life_ix: int, chunk_chars: int, max_chunks: i
     tokens = {row["seq"]: f"E{n}" for n, row in enumerate(entries, start=1)}
 
     items: list[tuple[str, str]] = []
-    start, end = _tombstone(conn, life["start_label"]), _tombstone(conn, life["end_label"])
+    start = _tombstone(conn, life["start_label"])
+    end = _tombstone(conn, life["end_label"]) if through is None else None
     notes = []
     if start is not None:
         notes.append(_note_item("T1", "Previous life's tombstone note", start))
         items.append(("T1", notes[0]))
+    turns = {tokens[row["seq"]]: row["turn"] or 0 for row in entries}
     for row in entries:
         token = tokens[row["seq"]]
         items.append((token, _entry_item(row, token, calls[row["seq"]], answers, tokens)))
@@ -501,11 +535,16 @@ def build_evidence(conn, rev: int, life_ix: int, chunk_chars: int, max_chunks: i
 
     owners: list[int] = []
     pieces: list[str] = []
+    breaks: set[int] = set()
+    finished = 0
     for index, (token, text) in enumerate(items):
+        if block and (turns.get(token, 0) - 1) // block > finished:
+            finished = (turns[token] - 1) // block
+            breaks.add(len(pieces))
         for piece in _pieces(token, text, chunk_chars):
             owners.append(index)
             pieces.append(piece)
-    chunks, placed = _pack(pieces, tail, chunk_chars, max_chunks)
+    chunks, placed = _pack(pieces, tail, chunk_chars, max_chunks, frozenset(breaks))
     covered, omitted = len(items), None
     if placed < len(pieces):
         cut = owners[placed]

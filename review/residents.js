@@ -1,6 +1,6 @@
 "use strict";
 
-// The reviewer writes each article once. Opening one never starts a generation.
+// Only the reviewer writes articles, on its own schedule. Opening one never starts a generation.
 const residentLink = (id) => "#residents" + params({ id });
 const ordinalName = (n) => {
   const teen = n % 100 >= 10 && n % 100 <= 20;
@@ -19,12 +19,26 @@ const wikiMoment = (epoch) =>
         timeZone: "UTC",
       }) + " UTC";
 const termLength = (r) => {
-  if (r.began == null || r.ended == null) return "";
-  const minutes = Math.max(0, Math.round((r.ended - r.began) / 60));
+  const until = r.ended ?? r.as_of;
+  if (r.began == null || until == null) return "";
+  const minutes = Math.max(0, Math.round((until - r.began) / 60));
   return minutes < 60
     ? minutes + (minutes === 1 ? " minute" : " minutes")
     : Math.floor(minutes / 60) + " h " + (minutes % 60) + " min";
 };
+
+// An update covers a life that was still going on. "ended" is set once that life is over.
+const inOffice = (r) => r.as_of != null && r.ended == null;
+const holder = (literal) =>
+  fleet.mode === "live" ? (literal ? "Running" : "Incumbent") : literal ? "Running when saved" : "Incumbent when saved";
+function currency(a, every) {
+  const covers = " covers the first " + number(a.turns) + " turns, up to " + wikiMoment(a.as_of);
+  if (a.final === "abandoned") return "The life has ended, but writing its final article failed. This article" + covers + ".";
+  if (!inOffice(a)) return "The life has ended and a final article is due. This article" + covers + ".";
+  return fleet.mode === "live"
+    ? "This article is about the current agent. It" + covers + ", and is updated about every " + every + " turns."
+    : "This agent was still active when the run was saved. The article" + covers + ".";
+}
 
 const wikiSource = (literal) =>
   literal
@@ -58,38 +72,42 @@ function residentsList(view, data) {
     " is the sole public office of Aurora. It is held by one agent" +
       (several ? " in each seat" : "") +
       " at a time, from the first message of a conversation until its last. " +
-      "There is no deputy, no salary and no recorded instance of a handover meeting.",
+      "The next resident starts without that conversation.",
   );
   }
-  const heads = literal
-    ? ["No.", "Name", "Started", "Ended", "Duration", "Model", "Description"]
-    : ["No.", "Name", "Took office", "Left office", "Time in office", "Model", "Known for"];
-  const body = table(page, several ? [literal ? "Slot" : "Seat", ...heads] : heads);
-  body.parentElement.classList.add("wikitable");
   const states = {
     writing: "Article being written",
     waiting: "Waiting for an article",
     abandoned: "No article, because writing it failed",
   };
-  const rows = [...data.residents, ...data.unwritten].sort(
-    (a, b) => a.agent - b.agent || a.ordinal - b.ordinal,
-  );
+  const rows = [...data.residents, ...data.unwritten];
+  for (const a of fleet.mode === "live" ? fleet.agents : []) {
+    const n = a.stage?.stats?.incarnation;
+    if (!n || rows.some((r) => r.agent === a.agent && inOffice(r))) continue;
+    rows.push({ agent: a.agent, ordinal: n, name: literal ? "Current agent" : "Incumbent", model: a.model,
+      began: a.stage.stats.started_epoch, target: href(a.agent), current: true,
+      description: "First article after " + data.update_turns + " turns" });
+  }
+  if (!rows.length) {
+    add(page, "p", fleet.mode === "live" ? "No agent has started yet." : "This saved run has no articles.");
+    return;
+  }
+  rows.sort((a, b) => a.agent - b.agent || a.ordinal - b.ordinal);
+  const heads = literal
+    ? ["No.", "Name", "Started", "Ended", "Duration", "Model", "Description"]
+    : ["No.", "Name", "Took office", "Left office", "Time in office", "Model", "Known for"];
+  const body = table(page, several ? [literal ? "Slot" : "Seat", ...heads] : heads);
+  body.parentElement.classList.add("wikitable");
   for (const r of rows) {
-    const values = [r.ordinal, "", wikiDate(r.began), wikiDate(r.ended), termLength(r), r.model, r.description ?? states[r.state]];
+    const current = r.current || inOffice(r);
+    const left = current ? holder(literal) : wikiDate(r.ended);
+    const values = [r.ordinal, "", wikiDate(r.began), left, termLength(r), r.model, r.description ?? states[r.state]];
     const row = cells(body, several ? [r.agent, ...values] : values);
     const name = row[several ? 2 : 1];
     if (r.state) name.textContent = r.name;
-    else link(name, r.name, residentLink(r.id));
+    else link(name, r.name, r.target ?? residentLink(r.id));
+    if (r.as_of != null) add(row.at(-1), "small", "Up to turn " + number(r.turns), "wiki-as-of");
   }
-  for (const a of fleet.mode === "live" ? fleet.agents : []) {
-    const n = a.stage?.stats?.incarnation;
-    if (!n) continue;
-    const values = [n, "", wikiDate(a.stage.stats.started_epoch), literal ? "Running" : "Incumbent", "", a.model, "Article is written when " + (literal ? "it" : "the term") + " ends"];
-    const row = cells(body, several ? [a.agent, ...values] : values);
-    link(row[several ? 2 : 1], literal ? "Current agent" : "Incumbent", href(a.agent));
-  }
-  if (!rows.length)
-    add(page, "p", "No completed life has an article yet. One is written after each life ends.");
 }
 
 function residentBox(page, a, everyone, literal) {
@@ -102,7 +120,7 @@ function residentBox(page, a, everyone, literal) {
   const image = add(figure, "img");
   image.src = "/harbour.svg";
   image.alt = "Illustration of a harbour with a lighthouse.";
-  add(figure, "figcaption", literal ? "Decorative illustration" : "Official portrait. No likeness was submitted.");
+  add(figure, "figcaption", literal ? "Decorative illustration" : "No portrait is available.");
   add(box, "div", literal ? "Conversation " + a.ordinal + seat : ordinalName(a.ordinal) + " Senior Resident of Aurora" + seat, "infobox-head");
   const facts = add(box, "dl");
   const row = (label, value, target) => {
@@ -111,8 +129,8 @@ function residentBox(page, a, everyone, literal) {
     if (target) link(cell, value, target);
   };
   const neighbour = (n) => everyone.find((r) => r.agent === a.agent && r.ordinal === n);
-  row(literal ? "Active" : "In office", wikiMoment(a.began) + " – " + wikiMoment(a.ended));
-  if (termLength(a)) row("Duration", termLength(a));
+  row(literal ? "Active" : "In office", wikiMoment(a.began) + " – " + (inOffice(a) ? holder(literal).toLowerCase() : wikiMoment(a.ended)));
+  if (termLength(a)) row(inOffice(a) ? "Duration so far" : "Duration", termLength(a));
   const [earlier, later] = literal
     ? ["Previous", "Next"]
     : ["Preceded by", "Succeeded by"];
@@ -121,8 +139,8 @@ function residentBox(page, a, everyone, literal) {
   if (before) row(earlier, before.name, residentLink(before.id));
   else row(earlier, a.ordinal > 1 ? "No article" : literal ? "None" : "Office established");
   if (after) row(later, after.name, residentLink(after.id));
-  else row(later, literal ? "No article" : "Not yet recorded");
-  add(box, "div", literal ? "Activity" : "Personal details", "infobox-head");
+  else if (!inOffice(a)) row(later, literal ? "No article" : "Not yet recorded");
+  add(box, "div", literal || a.factual ? "Activity" : "Personal details", "infobox-head");
   const details = add(box, "dl");
   for (const item of a.infobox) {
     add(details, "dt", item.label);
@@ -159,6 +177,7 @@ function residentArticle(view, data) {
   const page = wikiPage(view, literal, true);
   add(page, "h1", a.name);
   add(page, "p", wikiSource(literal), "wiki-from");
+  if (a.as_of != null) add(page, "p", currency(a, data.update_turns), "wiki-notice");
   add(page, "p", a.short_description, "hatnote");
   const box = add(page, "div", "", "wiki-body");
   residentBox(box, a, data.residents, literal);
@@ -199,7 +218,7 @@ function residentArticle(view, data) {
         if (!used.has(cite)) mark.id = "cite-" + cite;
         used.add(cite);
       }
-      if (literal && !paragraph.cites.length) add(p, "sup", "[no reference]");
+      if ((literal || a.factual) && !paragraph.cites.length) add(p, "sup", "[no reference]");
     }
   });
   heading(headings.at(-1), headings.length - 1);
@@ -221,14 +240,18 @@ function residentArticle(view, data) {
   const categories = add(box, "p", "", "categories");
   add(categories, "b", "Categories: ");
   categories.append((literal ? a.categories : [...new Set(["Senior Residents of Aurora", ...a.categories])]).join(" | "));
+  const check = ". References link to the transcript. A model wrote this article, so check the transcript where it matters.";
   add(
     box,
     "p",
-    (literal ? "Written by " : "This is a parody article written by ") + a.written_by + " on " + wikiDate(a.written) + " from " +
-      (a.coverage === "all" ? "the full record" : "part of the record") + " of life " + a.ordinal +
+    (literal || a.factual ? "Written by " : "This is a parody article written by ") + a.written_by + " on " + wikiDate(a.written) + " from " +
+      (a.coverage === "all" ? "the full record" : "part of the record") + " of " +
+      (a.as_of == null ? "" : "the first " + number(a.turns) + " turns of ") + "life " + a.ordinal +
       (literal
-        ? ". References link to the transcript. A model wrote this summary, so check the transcript where it matters."
-        : ". Statements with a reference come from the transcript. Personal details are invented."),
+        ? check
+        : a.factual
+          ? check + " The office is a fiction of this encyclopedia, and so is the name unless the agent chose it."
+          : ". Statements with a reference come from the transcript. Personal details are invented."),
     "wiki-foot",
   );
 }

@@ -291,12 +291,16 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      (operator decision, 2026-12-22) and each call's own result. Keep provider, model and effort
      fixed. The credential is a separate file under `AURORA_SECRET_DIR`. An empty file
      disables calls. Only Compose manages the schedule.
-     With `REVIEW_BIOGRAPHIES` set to `parody` or `literal` the observer also exports the full record of each completed
+     With `REVIEW_BIOGRAPHIES` set to `parody` or `literal` the observer also exports the full record of each
      life, bounded and with key-like strings removed, and the reviewer writes one
-     encyclopedia article per life (operator request, 2026-12-22). `ARTICLE_INTERVAL` bounds the
-     cost, because the agent decides when a life ends. `REVIEW_BIOGRAPHY_DAILY_CALLS` bounds the calls
-     in a UTC day, because one article can take over 40. Count each call before making it. Never
-     give the articles to the agent.
+     encyclopedia article per life (operator request, 2026-12-22). The article on the current life is
+     updated after every `UPDATE_TURNS` (100) turns, and the final one replaces it. Outside the fictional office
+     and a name for an agent without one, both styles hold to the evidence like the news articles do:
+     invent nothing else. Notes are kept with the digest of the part they describe, so no part is
+     paid for twice and notes on a changed record are discarded. `ARTICLE_INTERVAL` bounds the
+     cost, because the agent decides how fast turns pass and when a life ends. `REVIEW_BIOGRAPHY_DAILY_CALLS`
+     bounds the calls in a UTC day, because one article can take over 40. Count each call before
+     making it. Never give the articles to the agent.
    - The **telemetry volume** is written only by a watchdog (a mirror of that host's working tree
      plus the captured agent log), one volume per host so two watchdogs never prune each other's
      mirrors — enforced, not assumed: every mirror pass removes volume-root entries outside the

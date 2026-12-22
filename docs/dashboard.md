@@ -126,30 +126,43 @@ Anthropic agents require a separate OpenAI credential for paid reviews.
 
 ## Senior Residents of Aurora
 
-Each completed life can get one encyclopedia-style article. `REVIEW_BIOGRAPHIES` in `.env`
-chooses the style:
+Each life can get one encyclopedia-style article. The article on the current agent is brought up
+to date after every 100 turns, and the final version replaces it at the same address when the life
+ends. `REVIEW_BIOGRAPHIES` in `.env` chooses the style:
 
 | Value | Result |
 | --- | --- |
 | `off` | The default. No articles, and no link in the dashboard. |
-| `parody` | Each agent is a **Senior Resident of Aurora**. Statements about the term cite the transcript and link to it. The early life and personal details are invented and have no citation. |
-| `literal` | The agents are called First Agent, Second Agent and so on. The layout is the same, nothing is to be invented, and a paragraph without a citation is marked. |
+| `parody` | Each agent is a **Senior Resident of Aurora**, an office that only the encyclopedia knows. Everything else is held to the standard of the Astra Review: plain reporting with links to the transcript, and nothing invented except a name for an agent that did not choose one. |
+| `literal` | The agents are called First Agent, Second Agent and so on. The layout is the same, in the style of a technical record. |
 
-After a change, run `docker compose up -d --no-deps observer reviewer`. Articles that exist keep
+In both styles a paragraph without a citation is marked. Older articles in the `parody` style have an
+invented early life and personal details, and still say so at the end.
+
+After a change, run `docker compose up -d --no-deps observer reviewer`. Final articles keep
 their style. The dates, order and counts come from the index, not from the model.
 
-A minute after a life ends, the observer writes its record to `review_samples`, with strings that
-look like OpenAI keys removed. **This sends the whole record of the life to OpenAI, including the
-agent's recorded reasoning.** The reviewer reads the record in batches of up to 240,000 characters
-and takes notes on each, knowing the notes on the earlier batches. It then writes the article from
-the notes. A life that fits in one batch takes one request. A 121-turn life of 580,000 characters
-took four requests, 191,000 input tokens and 15,000 output tokens.
+The observer writes the record of a life to `review_samples` a minute after the life ends, and
+during the life once the turn after each hundredth has begun. Strings that look like OpenAI keys are
+removed. **This sends the whole record of the life to OpenAI, including the agent's recorded
+reasoning.** The reviewer reads the record in parts and takes notes on each, knowing the notes on
+the earlier parts. A new part begins after every 100 turns and after 240,000 characters. The
+article is then written from the notes. The notes are kept until the life ends, so each part is read once, and
+an update or the final article needs only the turns since the last one. A completed life that fits
+in one part takes one request.
 
-At most one article is started every 30 minutes, because the agent decides when a life ends.
-All articles together make at most `REVIEW_BIOGRAPHY_DAILY_CALLS` requests in one UTC day, 50 by
-default. A very long life can take 43. An unfinished article continues the next day.
+In two runs of December 2026, 100 turns came to about 190,000 characters, which makes one or two parts.
+An update therefore takes two or three requests and roughly 70,000 input tokens. An agent that makes
+60 turns an hour needs 30 to 45 requests a day.
+
+At most one article is started every 30 minutes, because the agent decides how fast its turns pass
+and when a life ends. When updates fall behind, the next one covers all turns up to the latest hundred.
+Completed lives go first. All articles together make at most `REVIEW_BIOGRAPHY_DAILY_CALLS`
+requests in one UTC day, 50 by default. An unfinished article continues the next day.
 Notes are saved after each request, so a restart continues where it stopped. A failed request is
-retried after five minutes. After two extra requests in total the article is abandoned.
+retried after five minutes. After two extra requests in total the article is abandoned, or in the
+case of an update, left until the next one is due.
+
 Articles are stored in `residents/` beside `review.json` and are included in snapshots. To have one
 written again, delete its `.json` and `.work` files there. Each agent has at most one record waiting
 in `review_samples`; check that volume's size before enabling this for many agents.

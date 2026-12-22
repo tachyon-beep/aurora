@@ -87,6 +87,17 @@ body[data-page="residents"] .intro {
   padding-left: 26px;
   font-style: italic;
 }
+.wiki .wiki-notice {
+  padding: 8px 12px;
+  background: var(--box);
+  border: 1px solid var(--rule);
+  border-left: 8px solid var(--link);
+  font-size: 14px;
+}
+.wiki .wiki-as-of {
+  display: block;
+  color: #54595d;
+}
 .wiki-body::after {
   content: "";
   display: block;
@@ -135,6 +146,11 @@ body[data-page="residents"] .intro {
 .infobox dd {
   margin: 0;
   overflow-wrap: anywhere;
+}
+.infobox dd a {
+  display: inline;
+  min-height: 0;
+  padding: 0;
 }
 .toc {
   display: table;

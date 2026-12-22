@@ -1,9 +1,12 @@
-"""Biographies of completed lives, and the evidence each one is written from.
+"""Articles about the agents' lives, and the evidence each one is written from.
 
-The observer writes one evidence file for a completed life. The reviewer turns it into an
-article through a bounded number of paid calls and is the only writer of the articles.
+A life gets its final article when it is over. While it goes on, its article is brought up to
+date after every UPDATE_TURNS turns. The observer writes one evidence file for each of these.
+The reviewer turns it into an article through a bounded number of paid calls and is the only
+writer of the articles. ``turns`` names an update and is None for the final article.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -14,7 +17,8 @@ from pathlib import Path
 from review import protocol
 
 OFFICE = "Senior Resident of Aurora"
-VERSION = 1
+VERSION = 2
+UPDATE_TURNS = 100
 STYLES = ("off", "parody", "literal")
 STYLE = os.environ.get("REVIEW_BIOGRAPHIES") or "off"
 if STYLE not in STYLES:
@@ -26,8 +30,11 @@ MAX_CITES = 6
 ARTICLE_BYTES = 2 * 2**20
 WORK_BYTES = 8 * 2**20
 IDENTITY = re.compile(r"([1-9][0-9]?)-[0-9a-f]{16}")
+_EVIDENCE = re.compile(rf"life-({IDENTITY.pattern})(?:-([1-9][0-9]{{0,8}}))?\.json")
+_DIGEST = re.compile(r"[0-9a-f]{64}")
 _TOKEN = re.compile(r"(?:E[1-9][0-9]*|T[12])")
-FACTS = {"agent", "model", "ordinal", "began", "ended", "ending", "turns", "self_edits", "errors"}
+COUNTS = ("agent", "ordinal", "turns", "self_edits", "errors")
+FACTS = {"model", "began", "ended", "ending", "as_of", *COUNTS}
 
 
 _WORDS = "First Second Third Fourth Fifth Sixth Seventh Eighth Ninth Tenth".split()
@@ -47,8 +54,12 @@ def folder(latest):
     return latest.with_name("residents")
 
 
-def evidence_path(samples, identity):
-    return samples / f"life-{identity}.json"
+def evidence_path(samples, identity, turns=None):
+    return samples / f"life-{identity}{'' if turns is None else f'-{turns}'}.json"
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def _named(directory, pattern):
@@ -62,7 +73,14 @@ def _named(directory, pattern):
 
 
 def pending(samples):
-    return _named(samples, rf"life-({IDENTITY.pattern})\.json")
+    """The evidence files that wait for the reviewer, by life and update."""
+    if not samples.is_dir() or samples.is_symlink():
+        return {}
+    return {
+        (match[1], int(match[3]) if match[3] else None): path
+        for path in samples.iterdir()
+        if (match := _EVIDENCE.fullmatch(path.name)) and path.is_file(follow_symlinks=False)
+    }
 
 
 def _text(value, limit):
@@ -73,7 +91,18 @@ def _time(value):
     return type(value) in (int, float) and math.isfinite(value) and 0 <= value < 1e11
 
 
-def valid_evidence(message, run_id, identity):
+def _chunk(chunk):
+    """A part of the record. A part that the notes already cover carries only its digest."""
+    return (
+        isinstance(chunk, dict)
+        and set(chunk) == {"digest", "text"}
+        and isinstance(chunk["digest"], str)
+        and _DIGEST.fullmatch(chunk["digest"])
+        and (chunk["text"] is None or (_text(chunk["text"], CHUNK_CHARS) and chunk["text"]))
+    )
+
+
+def valid_evidence(message, run_id, identity, turns=None):
     """Reject other runs, unknown versions and malformed or oversized evidence."""
     if (
         not isinstance(message, dict)
@@ -87,17 +116,20 @@ def valid_evidence(message, run_id, identity):
         return False
     chunks, refs, tools = message["chunks"], message["refs"], message["tools"]
     return (
-        all(
-            type(message[k]) is int and 0 <= message[k] < 2**63
-            for k in ("agent", "ordinal", "turns", "self_edits", "errors")
-        )
+        all(type(message[k]) is int and 0 <= message[k] < 2**63 for k in COUNTS)
         and _text(message["model"], 180)
         and _text(message["ending"], 64)
         and message["coverage"] in ("all", "partial")
         and all(message[k] is None or _time(message[k]) for k in ("began", "ended"))
+        and (
+            message["as_of"] is None
+            if turns is None
+            else _time(message["as_of"]) and message["ended"] is None and message["turns"] == turns
+        )
         and isinstance(chunks, list)
-        and 1 <= len(chunks) <= MAX_CHUNKS
-        and all(_text(c, CHUNK_CHARS) and c for c in chunks)
+        and bool(chunks)
+        and all(map(_chunk, chunks))
+        and sum(c["text"] is not None for c in chunks) <= MAX_CHUNKS
         and isinstance(tools, dict)
         and all(_text(k, 64) and type(n) is int for k, n in tools.items())
         and isinstance(refs, dict)
@@ -112,18 +144,45 @@ def valid_evidence(message, run_id, identity):
     )
 
 
-def finished(directory, identity):
-    """Whether this life needs no more evidence: it has an article or was given up."""
-    if (directory / f"{identity}.json").is_file(follow_symlinks=False):
-        return True
+def progress(directory, identity):
+    """The reviewer's notes and state for one life, or None before it has started."""
     try:
-        return protocol.read_json(directory / f"{identity}.work", WORK_BYTES).get("failed") is True
+        return protocol.read_json(directory / f"{identity}.work", WORK_BYTES)
+    except FileNotFoundError:
+        return None
+
+
+def finished(directory, identity, turns=None):
+    """Whether the final article, or the update after so many turns, was written or given up."""
+    try:
+        article = protocol.read_json(directory / f"{identity}.json", ARTICLE_BYTES)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError):
+        # Never pay again for an article that exists.
+        return True
+    else:
+        if article.get("as_of") is None:
+            return True
+        if turns is not None and article["turns"] >= turns:
+            return True
+    try:
+        work = progress(directory, identity) or {}
     except (OSError, ValueError, TypeError):
         return False
+    return work.get("failed") is True and work.get("target") == turns
+
+
+def covered(notes, digests):
+    """The leading notes that were taken from exactly these parts of the record."""
+    same = 0
+    while same < min(len(notes), len(digests)) and notes[same]["digest"] == digests[same]:
+        same += 1
+    return notes[:same]
 
 
 def articles(directory):
-    """Every readable article, in order of the end of its life."""
+    """Every readable article, in the order of the lives."""
     found = []
     for identity, path in _named(directory, rf"({IDENTITY.pattern})\.json").items():
         try:
@@ -132,12 +191,25 @@ def articles(directory):
             continue
         if article.get("id") == identity:
             found.append(article)
-    return sorted(found, key=lambda a: (a["agent"], a["ended"] or 0, a["ordinal"]))
+    return sorted(found, key=lambda a: (a["agent"], a["began"] or 0, a["ordinal"]))
 
 
 def summary(article):
     keys = ("id", "agent", "model", "ordinal", "began", "ended", "turns", "name")
-    return {k: article[k] for k in keys} | {"description": article["short_description"]}
+    return {k: article[k] for k in keys} | {
+        "as_of": article.get("as_of"),
+        "final": article.get("final"),
+        "description": article["short_description"],
+    }
+
+
+def _outlived(article, over, directory):
+    """Mark an update of a life that has ended since, and what became of its final article."""
+    life = over.get(article["id"])
+    if life is None or article.get("as_of") is None:
+        return article
+    final = "abandoned" if finished(directory, article["id"]) else "waiting"
+    return article | {"ended": life["ended"], "final": final}
 
 
 def is_literal(everyone):
@@ -167,7 +239,8 @@ def unwritten(directory, completed, everyone):
 
 def read(directory, selected=None, completed=()):
     """The list of residents and, when one is selected, its article. Creates no files."""
-    everyone = articles(directory)
+    over = {life["id"]: life for life in completed}
+    everyone = [_outlived(a, over, directory) for a in articles(directory)]
     article = None
     if selected is not None:
         article = next((a for a in everyone if a["id"] == selected), None)
@@ -176,6 +249,7 @@ def read(directory, selected=None, completed=()):
     return {
         "office": OFFICE,
         "literal": is_literal(everyone),
+        "update_turns": UPDATE_TURNS,
         "residents": [summary(a) for a in everyone],
         "unwritten": unwritten(directory, completed, everyone),
         "article": article,

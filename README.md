@@ -109,7 +109,7 @@ flowchart LR
 | Diode | Answers a fixed set of tool names over a private socket that only the recorders mount. Handles web and media retrieval and optional speech. Camera and video use separate private socket directories. |
 | Sense and video | These offline clients maintain the camera ring and answer the `video_*` tool names. Only the camera service writes frames. The agent mounts nothing that the video service writes. |
 | Observer | Reads each recorder's transcripts, the watchdog mirrors, shared diode files, camera frames and saved editions. Writes an index, samples and a private HTTP socket. Requires an observer login and has no external network or model key. |
-| Reviewer | Reads bounded samples, the exported record of each completed life and its own credential file. Writes the review schedule, editions and biographies. Has no access to the original transcripts or workspaces. |
+| Reviewer | Reads bounded samples, the exported record of each life and its own credential file. Writes the review schedule, editions and biographies. Has no access to the original transcripts or workspaces. |
 | Gateway | Caddy serves the private dashboard. Its only persistent mounts are TLS state and the read-only observer socket directory. |
 
 `AURORA_HOSTS` selects one to twenty slots. `scripts/build_compose.py` generates the

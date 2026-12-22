@@ -14,9 +14,10 @@ from review import biographer, editions, model, protocol, residents
 
 # Gives the agents time to do something worth reviewing after a start.
 START_DELAY = 600
-# An agent decides when its life ends, so this interval bounds what endings can cost.
+# An agent decides when its life ends and how fast its turns pass, so this interval bounds
+# what endings and updates can cost.
 ARTICLE_INTERVAL = 1800
-# One article can take over 40 requests, so the requests in one UTC day are limited too.
+# A long life can need over 40 requests at once, so the requests in one UTC day are limited too.
 ARTICLE_DAILY_CALLS = int(os.environ.get("REVIEW_BIOGRAPHY_DAILY_CALLS") or 50)
 if ARTICLE_DAILY_CALLS < 1:
     raise ValueError("REVIEW_BIOGRAPHY_DAILY_CALLS must be positive")
@@ -113,7 +114,7 @@ class Reviewer:
         return edition if edition and edition.get("run_id") == self.run_id else None
 
     def biography(self, now=None):
-        """Make at most one paid call towards the article on one completed life."""
+        """Make at most one paid call towards one article: a final one or an update."""
         with (self.outputs / ".review.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -137,63 +138,96 @@ class Reviewer:
         protocol.publish(path, {"day": day, "calls": calls + 1}, durable=True)
         return True
 
-    def _write_life(self, now):
-        folder = residents.folder(self.outputs / "review.json")
-        waiting = {
-            name: path
-            for name, path in residents.pending(self.inputs).items()
-            if int(name.partition("-")[0]) <= self.count and not residents.finished(folder, name)
-        }
-        key = self.secret.read_text().strip()
-        if not waiting or not key:
-            return False
-        folder.mkdir(mode=0o700, exist_ok=True)
-        # Finish a life that has been started before starting another.
-        name = min(waiting, key=lambda n: (not (folder / f"{n}.work").exists(), n))
-        state = folder / f"{name}.work"
-        try:
-            work = protocol.read_json(state, residents.WORK_BYTES)
-        except FileNotFoundError:
+    def _next_article(self, folder, now):
+        """The evidence to work on and the state of that work, or None when nothing may start."""
+        waiting = []
+        for (name, turns), path in residents.pending(self.inputs).items():
+            if int(name.partition("-")[0]) > self.count or residents.finished(folder, name, turns):
+                continue
+            work = residents.progress(folder, name)
+            begun = work is not None and work["target"] == turns
+            # Finish what has been started, then prefer completed lives, then the longest wait.
+            order = (not begun, turns is not None, work["started"] if work else 0, name)
+            waiting.append((order, name, turns, path, work, begun))
+        if not waiting:
+            return None
+        _, name, turns, path, work, begun = min(waiting, key=lambda item: item[0])
+        if not begun:
             started = [
                 protocol.read_json(p, residents.WORK_BYTES)["started"]
                 for p in folder.glob("*.work")
             ]
             if started and now - max(started) < ARTICLE_INTERVAL:
-                return False
-            work = {"started": now, "calls": 0, "notes": [], "failed": False, "retry": 0}
-            work["usage"] = {"input_tokens": 0, "output_tokens": 0}
-        if now < work["retry"]:
-            return False
-        evidence = protocol.read_json(waiting[name], residents.EVIDENCE_BYTES)
-        if not residents.valid_evidence(evidence, self.run_id, name):
+                return None
+        elif now < work["retry"]:
+            return None
+        evidence = protocol.read_json(path, residents.EVIDENCE_BYTES)
+        if not residents.valid_evidence(evidence, self.run_id, name, turns):
             raise ValueError("Invalid life evidence")
-        parts = len(evidence["chunks"])
-        noting = parts > 1 and len(work["notes"]) < parts
+        # Notes on earlier parts of the same record are kept, so no part is paid for twice.
+        digests = [chunk["digest"] for chunk in evidence["chunks"]]
+        notes = residents.covered(work["notes"] if work else [], digests)
+        missing = len(digests) - len(notes)
+        if missing and any(c["text"] is None for c in evidence["chunks"][len(notes) :]):
+            raise ValueError("Life evidence relies on missing notes")
+        if not begun:
+            work = {"target": turns, "started": now, "calls": 0, "failed": False, "retry": 0}
+            work["usage"] = {"input_tokens": 0, "output_tokens": 0}
+            work["allowed"] = SPARE_CALLS + (
+                1 if self._at_once(turns, notes, missing) else missing + 1
+            )
+        work["notes"] = notes
+        return evidence, work
+
+    @staticmethod
+    def _at_once(turns, notes, missing):
+        """A completed life in one part needs no notes. A current one is noted for later updates."""
+        return turns is None and not notes and missing == 1
+
+    def _write_life(self, now):
+        folder = residents.folder(self.outputs / "review.json")
+        key = self.secret.read_text().strip()
+        if not key:
+            return False
+        chosen = self._next_article(folder, now)
+        if chosen is None:
+            return False
+        evidence, work = chosen
+        name, turns, notes = evidence["id"], work["target"], work["notes"]
+        missing = len(evidence["chunks"]) - len(notes)
+        noting = missing > 0 and not self._at_once(turns, notes, missing)
         if not self._reserve_article_call(now):
             return False
+        folder.mkdir(mode=0o700, exist_ok=True)
+        state = folder / f"{name}.work"
         # Count the call before networking, so an interrupted one still uses up an attempt.
         work["calls"] += 1
         work["retry"] = now + RETRY_DELAY
-        if work["calls"] > (parts + 1 if parts > 1 else 1) + SPARE_CALLS:
+        if work["calls"] > work["allowed"]:
             work["failed"] = True
         protocol.publish(state, work, residents.WORK_BYTES, durable=True)
         if work["failed"]:
             raise RuntimeError("Too many failed calls for one article")
+        path = folder / f"{name}.json"
         if noting:
-            result, usage = biographer.take_notes(evidence, work["notes"], key)
-            work["notes"].append(result)
+            result, usage = biographer.take_notes(evidence, [n["note"] for n in notes], key)
+            notes.append({"digest": evidence["chunks"][len(notes)]["digest"], "note": result})
         else:
             literal = residents.STYLE == "literal"
+            known = residents.articles(folder)
             earlier = [
                 a
-                for a in residents.articles(folder)
-                if a["agent"] == evidence["agent"] and (a["ended"] or 0) < (evidence["ended"] or 0)
+                for a in known
+                if a["agent"] == evidence["agent"] and (a["began"] or 0) < (evidence["began"] or 0)
             ]
             predecessor = None
             if earlier:
                 summary = residents.summary(earlier[-1])
                 predecessor = {k: summary[k] for k in ("name", "description")}
-            result, usage = biographer.write(evidence, work["notes"], predecessor, key, literal)
+            previous = next((a for a in known if (a["id"], a["literal"]) == (name, literal)), None)
+            result, usage = biographer.write(
+                evidence, [n["note"] for n in notes], predecessor, previous, key, literal
+            )
         work["retry"] = 0
         for k in usage:
             work["usage"][k] += usage[k]
@@ -204,14 +238,15 @@ class Reviewer:
                 | facts
                 | {
                     "literal": literal,
+                    "factual": True,
                     "written": now,
                     "written_by": model.MODEL,
                 }
             )
             article |= {"usage": work["usage"], "calls": work["calls"]}
-            path = folder / f"{name}.json"
             protocol.publish(path, article, residents.ARTICLE_BYTES, durable=True)
-            work["notes"] = []
+            if turns is None:
+                work["notes"] = []
         protocol.publish(state, work, residents.WORK_BYTES, durable=True)
         return not noting
 
@@ -228,7 +263,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     jobs = [(service.tick, "Published an Astra Review edition")]
     if residents.STYLE != "off":
-        jobs.append((service.biography, "Published a biography"))
+        jobs.append((service.biography, "Published an article"))
     stop.wait(START_DELAY)
     while not stop.is_set():
         for job, done in jobs:
