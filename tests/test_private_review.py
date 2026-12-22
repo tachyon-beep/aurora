@@ -397,3 +397,28 @@ def test_six_hour_review_interval_uses_last_persisted_attempt(tmp_path, monkeypa
     restarted = reviewer.Reviewer("test", 1, service.inputs, service.outputs, service.secret)
     assert not restarted.tick(due - 1)
     assert restarted.tick(due)
+
+
+@pytest.mark.parametrize("stopped_early", [False, True])
+def test_the_reviewer_waits_ten_minutes_after_it_starts(monkeypatch, stopped_early):
+    events = []
+
+    class Stop:
+        stopped = False
+
+        def is_set(self):
+            return self.stopped
+
+        def wait(self, seconds):
+            events.append(seconds)
+            self.stopped = stopped_early or len(events) > 2
+
+        set = is_set
+
+    monkeypatch.setenv("AURORA_RUN_ID", "test")
+    monkeypatch.setenv("AURORA_HOSTS", "1")
+    monkeypatch.setattr(reviewer.threading, "Event", Stop)
+    monkeypatch.setattr(reviewer.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(reviewer.Reviewer, "tick", lambda self: events.append("tick"))
+    reviewer.main()
+    assert events == ([600] if stopped_early else [600, "tick", 5])

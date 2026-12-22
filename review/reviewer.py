@@ -12,6 +12,9 @@ from pathlib import Path
 
 from review import editions, model, protocol
 
+# Gives the agents time to do something worth reviewing after a start.
+START_DELAY = 600
+
 
 class Reviewer:
     def __init__(self, run_id, count, inputs, outputs, secret):
@@ -103,6 +106,7 @@ def main():
     )
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    stop.wait(START_DELAY)
     while not stop.is_set():
         try:
             if service.tick():

@@ -606,7 +606,8 @@ The observer refreshes the sample about once per minute. A new run can wait up t
 30 seconds for slower slots after the first evidence arrives. An unavailable slot is
 marked in the coverage notes. The reviewer persists its attempt before making a
 request and waits at least 15 minutes by default before another one, even after an interruption.
-The Nyx Qwen loopback profile sets this interval to one hour.
+The Nyx Qwen loopback profile sets this interval to one hour. The reviewer makes no request in
+the first 10 minutes after its container starts.
 A failed request leaves the previous edition readable.
 
 `docker compose stop reviewer` stops the scheduler. An empty `review_key` disables
