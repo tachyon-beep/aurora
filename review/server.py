@@ -52,6 +52,40 @@ def operator_password(path):
     return password
 
 
+# The one page shown without a login. Its style travels with it, because every other file
+# needs the login.
+DOOR = (PACKAGE / "door.html").read_text()
+DOOR_STYLE = base64.b64encode(
+    hashlib.sha256(re.search(r"<style>(.*?)</style>", DOOR, re.S)[1].encode()).digest()
+).decode()
+POLICY = (
+    "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; "
+    "form-action 'none'"
+)
+SIGN_IN = (
+    "Sign in to continue",
+    "This site needs a name and a password. Reload the page to enter them.",
+)
+LOCKED = (
+    "Please wait a minute",
+    "There were too many wrong passwords from your connection. "
+    "Wait one minute, then reload the page and try again.",
+)
+
+
+def visitor(peer):
+    """The address wrong passwords are counted for. One IPv6 customer holds a whole /64."""
+    try:
+        address = ipaddress.ip_address(peer.partition("%")[0])
+    except ValueError:
+        return peer
+    if address.version == 4:
+        return str(address)
+    if address.ipv4_mapped:
+        return str(address.ipv4_mapped)
+    return str(ipaddress.ip_network((address, 64), strict=False))
+
+
 class SavedFleet:
     def __init__(self, snapshot):
         self.data = json.loads((snapshot / "fleet.json").read_bytes())
@@ -81,6 +115,7 @@ class SavedFleet:
                             "turns_this_life": life["turns"],
                             "turns_this_life_exact": True,
                             "self_edits_this_life": life["self_edits"],
+                            "errors_this_life": life["errors"],
                             "count_source": "archived_transcript",
                         }
                         agent = agent | {"stage": stage | {"stats": stats}}
@@ -122,6 +157,9 @@ class _Observer:
             self.slots.release()
 
     def auth_status(self, peer, presented):
+        # A browser's first request never carries a password, so it is not an attempt.
+        if not presented:
+            return 401
         now = time.monotonic()
         with self.failure_lock:
             count, expires = self.failures.get(peer, (0, now + 60))
@@ -198,12 +236,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(result.length))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header(
-                "Content-Security-Policy",
-                "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
-            )
-            self.send_header("Referrer-Policy", "no-referrer")
-            for name, value in result.headers.items():
+            headers = {
+                "Content-Security-Policy": POLICY,
+                "Referrer-Policy": "no-referrer",
+            }
+            for name, value in (headers | result.headers).items():
                 self.send_header(name, value)
             self.end_headers()
             if not head:
@@ -217,6 +254,17 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, bytes):
                 body.close()
 
+    def turned_away(self, status, error, message):
+        """Say in words to a person, and in JSON to the page's own requests, why there is no record."""
+        accepted = self.headers.get("Accept", "")
+        if self.path.startswith("/api/") or "text/html" not in accepted:
+            return RecordResponse.json({"error": error}, status)
+        title, text = message
+        body = DOOR.replace("{title}", title).replace("{text}", text).encode()
+        result = RecordResponse(status, "text/html; charset=utf-8", body, len(body))
+        result.headers["Content-Security-Policy"] = f"{POLICY}; style-src 'sha256-{DOOR_STYLE}'"
+        return result
+
     def read_route(self, *, head=False):
         if self.headers.get("Host") not in self.server.authorities:
             return self.reply(RecordResponse.json({"error": "unexpected_host"}, 403), head=head)
@@ -225,14 +273,14 @@ class Handler(BaseHTTPRequestHandler):
             # The gateway overwrites this header on the private socket.
             peer = self.headers.get("X-Aurora-Peer", peer)[:64]
         status = self.server.auth_status(
-            peer, self.headers.get("Authorization", "").encode("latin-1")
+            visitor(peer), self.headers.get("Authorization", "").encode("latin-1")
         )
         if status == 429:
-            result = RecordResponse.json({"error": "too_many_attempts"}, 429)
+            result = self.turned_away(429, "too_many_attempts", LOCKED)
             result.headers["Retry-After"] = "60"
             return self.reply(result, head=head)
         if status == 401:
-            denied = RecordResponse.json({"error": "operator_sign_in_required"}, 401)
+            denied = self.turned_away(401, "operator_sign_in_required", SIGN_IN)
             denied.headers["WWW-Authenticate"] = 'Basic realm="Aurora observer"'
             return self.reply(denied, head=head)
         try:

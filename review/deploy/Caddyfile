@@ -13,8 +13,23 @@
 			idle 30s
 		}
 	}
+	# Port 8088 is published on this machine's loopback address only, so whoever connects to it
+	# is a person at this machine or a proxy that the operator runs here. Such a proxy names the
+	# visitor in X-Forwarded-For. Port 8089 faces the network and never believes that header.
+	servers :8088 {
+		protocols h1 h2
+		max_header_size 16KB
+		timeouts {
+			read_header 5s
+			read_body 10s
+			write 120s
+			idle 30s
+		}
+		trusted_proxies static private_ranges
+	}
 }
 
+# The argument is the visitor's address, for which wrong passwords are counted.
 (observer) {
 	header {
 		-Server
@@ -25,24 +40,44 @@
 	respond @unsupported 405
 	reverse_proxy unix//run/observer/http.sock {
 		header_up Host observer.internal
-		header_up X-Aurora-Peer {remote_host}
+		header_up X-Aurora-Peer {args[0]}
 		transport http {
 			response_header_timeout 30s
 		}
+	}
+	# A public proxy can replace a 502 page with its own, but passes on a 503.
+	handle_errors 502 503 504 {
+		header {
+			-Server
+			Cache-Control no-store
+			Content-Type "text/html; charset=utf-8"
+			Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
+			Retry-After 60
+		}
+		respond <<HTML
+			<!doctype html>
+			<html lang="en">
+			<meta charset="utf-8">
+			<meta name="viewport" content="width=device-width, initial-scale=1">
+			<title>Aurora is starting</title>
+			<h1>Aurora is starting</h1>
+			<p>The site is not ready yet. Try again in a minute.</p>
+			</html>
+			HTML 503
 	}
 }
 
 http://:8088 {
 	@wrong not host localhost 127.0.0.1
 	respond @wrong 403
-	import observer
+	import observer {client_ip}
 }
 
 https://{$OBSERVER_LAN_IP}:8089, https://aurora.home.arpa:8089 {
 	tls internal
 	@outside not remote_ip {$AURORA_LAN_CIDR}
 	respond @outside 403
-	import observer
+	import observer {remote_host}
 }
 
 https://:8089 {

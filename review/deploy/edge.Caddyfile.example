@@ -1,0 +1,49 @@
+# An optional public address for the dashboard, run by a separate Caddy service on the host.
+# Aurora does not install or start it. Replace the name, the certificate paths and the proxy
+# ranges. The ranges here are documentation examples.
+{
+	admin off
+	auto_https off
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://aurora.example.org:443 {
+	tls /etc/example/fullchain.pem /etc/example/privkey.pem
+	header {
+		>Cache-Control "private, no-store"
+	}
+	# Only the public proxy may connect, so the visitor's address it reports can be believed.
+	@direct not remote_ip 127.0.0.1 ::1 198.51.100.0/24 2001:db8::/32
+	respond @direct 403
+	reverse_proxy http://127.0.0.1:8088 {
+		header_up Host 127.0.0.1
+		# Without this line every visitor counts as one, and one person's wrong passwords
+		# lock everyone out.
+		header_up X-Forwarded-For {header.Cf-Connecting-Ip}
+	}
+	# Shown while Aurora is stopped. Some proxies replace a 502 page with their own, so use 503.
+	handle_errors 502 503 504 {
+		header {
+			Cache-Control no-store
+			Content-Type "text/html; charset=utf-8"
+			Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+			Retry-After 300
+		}
+		respond <<HTML
+			<!doctype html>
+			<html lang="en">
+			<meta charset="utf-8">
+			<meta name="viewport" content="width=device-width, initial-scale=1">
+			<meta name="color-scheme" content="light dark">
+			<title>Aurora is between runs</title>
+			<body style="max-width:34rem;margin:18vh auto 0;padding:0 24px;font:18px/1.55 sans-serif">
+			<h1 style="font-size:1.6rem">Aurora is between runs</h1>
+			<p>The experiment is stopped at the moment, and its pages return when the next run starts.
+			Nothing is wrong at your end.</p>
+			</body>
+			</html>
+			HTML 503
+	}
+}
