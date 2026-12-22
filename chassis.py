@@ -986,7 +986,6 @@ def run_agent_loop(client, model, messages, tools, max_turns=None, checkpoint=No
         api_kwargs = {
             "model": model,
             "extra_headers": {
-                "HTTP-Referer": "https://github.com/john/aurora",
                 "X-Title": "Lightweight Agent Harness",
             },
         }
