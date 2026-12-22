@@ -85,13 +85,18 @@ def render_inline(text):
 
 
 _FENCE_OPEN = re.compile(r"\A {0,3}(`{3,}|~{3,})[ \t]*([^\s`]*).*\Z")
-_HEADING = re.compile(r"\A {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*\Z")
+_HEADING = re.compile(r"\A {0,3}(#{1,6})[ \t]+(.*)\Z")
 _HR = re.compile(r"\A {0,3}(?:-[ \t]*){3,}\Z|\A {0,3}(?:\*[ \t]*){3,}\Z|\A {0,3}(?:_[ \t]*){3,}\Z")
 _LIST_ITEM = re.compile(r"\A( *)(?:([-*+])|(\d{1,9})[.)])[ \t]+(.*)\Z")
 _QUOTE = re.compile(r"\A {0,3}>[ ]?")
 _TABLE_SEP = re.compile(r"\A\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*\Z")
 _LANG = re.compile(r"\A[A-Za-z0-9_+-]{1,32}\Z")
 MAX_NESTING = 16
+
+
+def _heading_text(match):
+    """A heading's text without its closing # marks. Plain strips stay linear on long lines."""
+    return match.group(2).rstrip(" \t").rstrip("#").rstrip(" \t")
 
 
 def _fence_closes(line, fence):
@@ -246,7 +251,7 @@ def _render_blocks(lines, id_prefix, counter, depth=0):
             counter[0] += 1
             level = len(m.group(1))
             hid = f' id="{html.escape(id_prefix, quote=True)}h{counter[0]}"' if id_prefix else ""
-            out.append(f"<h{level}{hid}>{render_inline(m.group(2))}</h{level}>")
+            out.append(f"<h{level}{hid}>{render_inline(_heading_text(m))}</h{level}>")
             i += 1
             continue
         if _HR.match(line):
@@ -317,7 +322,7 @@ def first_heading(text):
             continue
         m = _HEADING.match(line)
         if m:
-            return m.group(2)
+            return _heading_text(m)
     return None
 
 

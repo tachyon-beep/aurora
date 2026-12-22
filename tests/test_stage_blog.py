@@ -435,3 +435,17 @@ def test_same_size_rewrite_with_restored_mtime_rerenders(tmp_path):
     path.write_text("# Two\n", encoding="utf-8")
     os.utime(path, ns=(5, 5))
     assert blog.read_post(str(diode), "20260817_120000_000000")["title"] == "Two"
+
+
+@pytest.mark.parametrize(
+    "line,text",
+    [("# Tide", "Tide"), ("## Tide ##  ", "Tide"), ("# C# notes", "C# notes"), ("# ###", "")],
+)
+def test_a_heading_drops_only_its_closing_marks(line, text):
+    assert blog.first_heading(line) == text
+
+
+def test_a_heading_full_of_spaces_is_read_quickly():
+    started = time.monotonic()
+    assert blog.first_heading("# a" + " " * 60_000 + "b").endswith("b")
+    assert time.monotonic() - started < 2
