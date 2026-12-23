@@ -292,7 +292,9 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      `X-Forwarded-For` only on port 8088, which is published on loopback, so a proxy that the
      operator runs on the host can name its visitors. On port 8089 it uses the connection's own
      address. `review/deploy/edge.Caddyfile.example` is such a proxy. It must refuse connections
-     that do not come from the public service whose address header it believes.
+     that do not come from the public service whose address header it believes. Another program on
+     the host looks the same to the gateway and can name any address. That is accepted for a machine
+     whose local users are trusted.
    - The **reviewer** reads versioned bounded samples and a run heartbeat. It owns
      editions and the durable attempt marker. Reserve the interval before a paid call.
      Refuse stale, wrong-run and duplicate evidence. Samples include bounded reasoning excerpts

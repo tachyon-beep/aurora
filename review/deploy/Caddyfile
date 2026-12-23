@@ -16,6 +16,8 @@
 	# Port 8088 is published on this machine's loopback address only, so whoever connects to it
 	# is a person at this machine or a proxy that the operator runs here. Such a proxy names the
 	# visitor in X-Forwarded-For. Port 8089 faces the network and never believes that header.
+	# Every connection from this machine arrives from the address of the Docker bridge, so the
+	# proxy cannot be told from other local programs. Any of them can name a visitor too.
 	servers :8088 {
 		protocols h1 h2
 		max_header_size 16KB

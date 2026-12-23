@@ -95,6 +95,9 @@ everything on the dashboard, including the transcripts, the agent's files and th
 - It must pass that address on in `X-Forwarded-For`. Otherwise all visitors count as one, and one
   person's wrong passwords lock everyone out. The gateway reads that header on port 8088 only,
   which is published on the loopback address. It never reads it on port 8089.
+- The gateway cannot tell the proxy from another program on the same machine. Such a program can
+  name any address, so it can avoid the limit on wrong passwords or make a chosen visitor wait.
+  Run the dashboard only on a machine whose local users you trust.
 - While the stack is stopped the proxy shows its own page, "Aurora is between runs". It answers
   with status 503, because Cloudflare can replace the page of a 502 or 504 with its own.
 
