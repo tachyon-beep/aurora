@@ -35,8 +35,18 @@ def identity(run_id, agent, life):
     return f"{agent}-{residents.digest(json.dumps([run_id, life['identity']]))[:16]}"
 
 
+def _former_identity(agent, life):
+    """Articles were named after the end of the life until 2026-12-22."""
+    return f"{agent}-{residents.digest(life['end_label'])[:16]}"
+
+
 def _parts(conn, rev, ix, noted, turns):
-    """The record in parts, without the text of the parts that the notes already cover."""
+    """The record in parts, without the text of the parts that the notes already cover.
+
+    The record of a life that goes on is split after every UPDATE_TURNS turns, so that later
+    updates can use the notes. A completed life keeps only the splits that its notes rely on.
+    Its other turns share parts, because the number of parts is limited.
+    """
     while True:
         built = summaries.build_evidence(
             conn,
@@ -45,6 +55,7 @@ def _parts(conn, rev, ix, noted, turns):
             residents.CHUNK_CHARS,
             len(noted) + residents.MAX_CHUNKS,
             block=residents.UPDATE_TURNS,
+            blocked=len(noted) if turns is None else None,
             through=turns,
         )
         texts = [_KEY.sub("[redacted]", c)[: residents.CHUNK_CHARS] for c in built.chunks if c]
@@ -143,10 +154,18 @@ class LifeWriter:
             except ERRORS as exc:
                 print(f"Life evidence deferred ({type(exc).__name__})", file=sys.stderr, flush=True)
 
+    def _name(self, run_id, agent, life):
+        """The name of a life's article. One that is already finished keeps its former name."""
+        if life["end_label"] is not None:
+            former = _former_identity(agent, life)
+            if residents.finished(self.articles, former):
+                return former
+        return identity(run_id, agent, life)
+
     def _due(self, run_id, agent, lives, now):
         """The life to write about next and the update, or None when nothing is due."""
         for life in lives:
-            name = identity(run_id, agent, life)
+            name = self._name(run_id, agent, life)
             if life["end_label"] is None:
                 turns = (life["turns"] - 1) // residents.UPDATE_TURNS * residents.UPDATE_TURNS
                 if turns > 0 and not residents.finished(self.articles, name, turns):
@@ -163,7 +182,7 @@ class LifeWriter:
             snap = Snapshot.load(runtime, conn, {})
             lives = [life for life in snap.lives if life["turns"]]
             self.completed[agent] = [
-                {"id": identity(run_id, agent, life), "agent": agent, "model": model or ""}
+                {"id": self._name(run_id, agent, life), "agent": agent, "model": model or ""}
                 | {k: life[k] for k in ("ordinal", "began", "ended", "turns")}
                 for life in lives
                 if life["end_label"] is not None

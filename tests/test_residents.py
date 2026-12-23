@@ -1,3 +1,4 @@
+import hashlib
 import json
 import subprocess
 import sys
@@ -218,6 +219,33 @@ def test_the_notes_on_a_long_life_stay_within_one_request():
     assert len(residents.dumps(kept)) <= biographer.NOTES_CHARS
     assert kept[-1] == notes[-1] and notes[0]["items"][0]["account"] == "x" * 900
     assert biographer._fit(notes[:3]) == notes[:3]
+
+
+def test_stored_notes_stay_bounded_and_ask_the_same_of_the_model(desk, monkeypatch):
+    monkeypatch.setattr(biographer, "NOTES_CHARS", 3000)
+    monkeypatch.setattr(residents, "WORK_BYTES", 9000)
+    plain = model.ask
+
+    def ask(instructions, evidence, schema, name, key, limit):
+        result, usage = plain(instructions, evidence, schema, name, key, limit)
+        if name == "life_notes":
+            result["items"][0] |= {"account": "x" * 900, "cites": ["E1"]}
+        return result, usage
+
+    monkeypatch.setattr(model, "ask", ask)
+    parts = [f"part {n}" for n in range(30)]
+    desk.put(life(chunks=parts))
+    work_until_done(desk, 10_000, 40)
+    assert [c[0] for c in desk.calls] == ["life_notes"] * 30 + ["life_article"]
+    # Shortening the notes at every step gives what shortening all of them at the end gives.
+    whole = [
+        {
+            "items": [{"title": f"n{n}", "account": "x" * 900, "cites": ["E1"]}],
+            "called_itself": "",
+        }
+        for n in range(1, 31)
+    ]
+    assert json.loads(desk.calls[-1][2])["research_notes"] == biographer._fit(whole)
 
 
 def test_the_article_is_held_to_the_standard_of_the_news(desk):
@@ -475,7 +503,39 @@ def test_the_observer_hands_over_a_current_life_in_steps(tmp_path, monkeypatch):
         # Notes on a record that has changed since are not relied on.
         noted[1]["digest"] = "0" * 64
         again = lives.evidence(conn, snap, life, "test", 1, "qwen4", noted)
-        assert [c["text"] is None for c in again["chunks"][:3]] == [True, False, False]
+        assert [c["text"] is None for c in again["chunks"]] == [True, False]
+        # Notes from the final article itself do not move the parts they were taken from.
+        begun = [{"digest": c["digest"], "note": {}} for c in final["chunks"]]
+        resumed = lives.evidence(conn, snap, life, "test", 1, "qwen4", begun)
+        assert [c["digest"] for c in resumed["chunks"]] == [c["digest"] for c in final["chunks"]]
+
+
+def test_a_completed_life_without_notes_is_not_split_by_turns(tmp_path, monkeypatch):
+    """Its turns would otherwise use up the parts and leave the final article incomplete."""
+    monkeypatch.setattr(residents, "UPDATE_TURNS", 1)
+    monkeypatch.setattr(residents, "MAX_CHUNKS", 2)
+    fixture = build_fixture(tmp_path / "evidence")
+    records = Records(
+        tmp_path,
+        tmp_path / "state",
+        1,
+        source_factory=lambda n: DirectorySource(fixture.transcripts, fixture.telemetry),
+    )
+    records.prepare()
+    runtime = records.runtimes[1]
+    with closing(runtime.store.connect()) as conn:
+        conn.execute("BEGIN")
+        snap = lives.Snapshot.load(runtime, conn, {})
+        life = dict(max(snap.lives, key=lambda row: row["turns"]))
+        whole = lives.evidence(conn, snap, life, "test", 1, "qwen4")
+        assert (whole["coverage"], len(whole["chunks"])) == ("all", 1)
+        # The turns after the last update share a part too.
+        going_on = life | {"end_label": None, "ended": None, "ending_kind": None}
+        step = lives.evidence(conn, snap, going_on, "test", 1, "qwen4", (), 1)
+        noted = [{"digest": c["digest"], "note": {}} for c in step["chunks"]]
+        final = lives.evidence(conn, snap, life, "test", 1, "qwen4", noted)
+        assert final["coverage"] == "all"
+        assert [c["text"] is None for c in final["chunks"]] == [True, False]
 
 
 def test_the_observer_replaces_an_update_that_is_out_of_date(tmp_path, monkeypatch):
@@ -498,6 +558,27 @@ def test_the_observer_replaces_an_update_that_is_out_of_date(tmp_path, monkeypat
     assert due(401, end_label="x", ended=1e6 - 1) is None
     assert due(401, end_label="x", ended=5.0) == (name, None)
     assert lives.identity("other", 1, going_on) != name
+
+
+def test_an_article_named_after_the_ending_is_not_written_again(tmp_path):
+    """Articles were named after the end of the life until 2026-12-22."""
+    folder = tmp_path / "residents"
+    folder.mkdir()
+    writer = lives.LifeWriter(tmp_path, folder)
+    over = {"identity": "first", "end_label": "ending", "ended": 5.0, "turns": 9}
+    old = f"1-{hashlib.sha256(b'ending').hexdigest()[:16]}"
+    name = lives.identity("test", 1, over)
+    assert writer._due("test", 1, [over], 1e6) == (over, name, None)
+    assert writer._name("test", 1, over) == name
+    for file, text in ((f"{old}.json", "{}"), (f"{old}.work", '{"failed": true}')):
+        (folder / file).write_text(text)
+        assert writer._due("test", 1, [over], 1e6) is None
+        # The list then shows the life once, under the address it already has.
+        assert writer._name("test", 1, over) == old
+        (folder / file).unlink()
+    # Unfinished work in the old format cannot be continued.
+    (folder / f"{old}.work").write_text('{"failed": false, "notes": []}')
+    assert writer._due("test", 1, [over], 1e6) == (over, name, None)
 
 
 def test_completed_lives_are_listed_before_they_have_an_article(desk, monkeypatch):

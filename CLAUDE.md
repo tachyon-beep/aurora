@@ -302,7 +302,8 @@ recording proxy, and uses tools to rewrite its own source code inside layered co
      updated after every `UPDATE_TURNS` (100) turns, and the final one replaces it. Outside the fictional office
      and a name for an agent without one, both styles hold to the evidence like the news articles do:
      invent nothing else. Notes are kept with the digest of the part they describe, so no part is
-     paid for twice and notes on a changed record are discarded. `ARTICLE_INTERVAL` bounds the
+     paid for twice and notes on a changed record are discarded. The oldest stored notes are shortened
+     to what one request can carry. A completed life is split by turns only where its notes rely on it. `ARTICLE_INTERVAL` bounds the
      cost, because the agent decides how fast turns pass and when a life ends. `REVIEW_BIOGRAPHY_DAILY_CALLS`
      bounds the calls in a UTC day, because one article can take over 40. Count each call before
      making it. Never give the articles to the agent.

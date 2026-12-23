@@ -170,22 +170,39 @@ ARTICLE_SCHEMA = _object(
 )
 
 
-def _fit(notes):
-    """Shorten the oldest accounts until the notes fit. A long life would outgrow any request."""
+def shorten(notes):
+    """Shorten the oldest accounts until the notes fit. A long life would outgrow any request.
+
+    Every part keeps its place. One that no longer fits at all is left without items.
+    """
     notes = json.loads(residents.dumps(notes))
-
-    def fits():
-        return len(residents.dumps(notes)) <= NOTES_CHARS
-
-    for keep in (200, 0):
-        for note in notes[:-1]:
-            if fits():
+    sizes = [_size(note) for note in notes]
+    total = sum(sizes)
+    for keep in (200, 0, None):
+        for n, note in enumerate(notes[:-1]):
+            if total <= NOTES_CHARS:
                 return notes
+            if keep is None:
+                note |= {"items": [], "called_itself": ""}
             for item in note["items"]:
                 item["account"] = item["account"][:keep]
-    while len(notes) > 1 and not fits():
-        notes.pop(0)
+            total -= sizes[n]
+            sizes[n] = _size(note)
+            total += sizes[n]
     return notes
+
+
+def _size(note):
+    """What a note adds to a request, with its separator. An empty one is not sent."""
+    return len(residents.dumps(note)) + 2 if _says_something(note) else 0
+
+
+def _says_something(note):
+    return bool(note["items"] or note["called_itself"])
+
+
+def _fit(notes):
+    return [note for note in shorten(notes) if _says_something(note)]
 
 
 def take_notes(evidence, earlier, key):

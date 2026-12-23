@@ -176,7 +176,9 @@ class Reviewer:
             work["allowed"] = SPARE_CALLS + (
                 1 if self._at_once(turns, notes, missing) else missing + 1
             )
-        work["notes"] = notes
+        # Only what a request can carry is stored, so the notes on a long life stay bounded.
+        short = biographer.shorten([n["note"] for n in notes])
+        work["notes"] = [n | {"note": s} for n, s in zip(notes, short, strict=True)]
         return evidence, work
 
     @staticmethod

@@ -429,17 +429,23 @@ def _pieces(token: str, text: str, size: int) -> list[str]:
 
 
 def _pack(
-    pieces: list[str], tail: str, size: int, limit: int, breaks: frozenset[int] = frozenset()
+    pieces: list[str],
+    tail: str,
+    size: int,
+    limit: int,
+    breaks: frozenset[int] = frozenset(),
+    broken: int | None = None,
 ) -> tuple[list[str], int]:
     """Fill chunks in order, keeping room for the tail in the last; returns (chunks, placed).
 
-    A new chunk also begins at each piece whose index is in ``breaks``.
+    A new chunk also begins at each piece whose index is in ``breaks``, but only the first
+    ``broken`` chunks end that way when that is given.
     """
     chunks: list[str] = []
     current = ""
     placed = 0
     for piece in pieces:
-        if placed in breaks and current:
+        if placed in breaks and current and (broken is None or len(chunks) < broken):
             if len(chunks) >= limit - 1:
                 return _close(chunks, current, tail, size), placed
             chunks.append(current)
@@ -489,6 +495,7 @@ def build_evidence(
     max_chunks: int,
     *,
     block: int | None = None,
+    blocked: int | None = None,
     through: int | None = None,
 ) -> Evidence:
     """A life's first-observed records as cited line groups, packed into bounded chunks.
@@ -500,7 +507,8 @@ def build_evidence(
     of those indexed for the life, the omitted range and the partly read entries.
 
     ``block`` also begins a chunk after every so many turns, so the chunks of finished turns
-    stay the same while a life goes on. ``through`` leaves out everything after that turn.
+    stay the same while a life goes on. ``blocked`` limits this to the first so many chunks.
+    ``through`` leaves out everything after that turn.
     """
     life = _life(conn, rev, life_ix)
     bound = _max_seq(conn, rev)
@@ -544,7 +552,7 @@ def build_evidence(
         for piece in _pieces(token, text, chunk_chars):
             owners.append(index)
             pieces.append(piece)
-    chunks, placed = _pack(pieces, tail, chunk_chars, max_chunks, frozenset(breaks))
+    chunks, placed = _pack(pieces, tail, chunk_chars, max_chunks, frozenset(breaks), blocked)
     covered, omitted = len(items), None
     if placed < len(pieces):
         cut = owners[placed]
