@@ -200,6 +200,9 @@ services:
     # The agent can edit watchdog.py. As PID 1 it could put itself under trace by
     # containerd, and Docker could then neither inspect nor stop the container.
     # With docker-init as PID 1, whatever the watchdog does ends with its process.
+    # The agent can also signal the watchdog. The entrypoint, from the read-only image,
+    # starts it again with the workspace as it is. `kill -9 -1` stops the entrypoint too,
+    # and the container is then replaced and the RAM workspaces are lost.
     init: true
     read_only: true
     tmpfs:

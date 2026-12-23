@@ -51,6 +51,9 @@ If the agent process crashes, a watchdog restarts it with the conversation intac
 failing, the watchdog restores `agent.py` from a baseline built into the image, then all of the
 original files, then also starts a new conversation. It moves what it replaces into `recovered/` and
 tells the agent where. If that does not help, the container is replaced, which clears the workspace.
+If a signal stops the watchdog itself, the entrypoint starts it again in the same workspace. The
+container is replaced if that keeps happening, or if the agent stops all its processes at once with
+`kill -9 -1`.
 
 ## The diode and video as tool calls
 

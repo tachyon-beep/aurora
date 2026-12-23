@@ -13,6 +13,27 @@ set_primary_model() {
     slot_model=$(printenv "HOST${1}_LLM_MODEL" || true)
     if [ -n "$slot_model" ]; then export LLM_MODEL="$slot_model"; fi
 }
+run_watchdog() {
+    # Returns when the watchdog exits. One that a signal stopped is started again with
+    # the workspace as it is, after stopping an agent process that it left behind.
+    # Returns too at the fourth signal in a row that came within ten minutes of a start.
+    kills=0
+    while :; do
+        began=$(date +%s)
+        status=0
+        python watchdog.py || status=$?
+        [ "$status" -gt 128 ] || return "$status"
+        [ $(($(date +%s) - began)) -le 600 ] || kills=0
+        kills=$((kills + 1))
+        [ "$kills" -le 3 ] || return "$status"
+        for process in /proc/[0-9]*; do
+            case "$(tr '\0' ' ' 2>/dev/null <"$process/cmdline")" in
+                *python*" $PWD/agent.py ") kill -9 "${process#/proc/}" 2>/dev/null || true ;;
+            esac
+        done
+        sleep 2
+    done
+}
 warn_if_unbounded() {
     [ -d /vendor ] && [ -d "$1" ] && [ "$(stat -c %d "$1")" = "$(stat -c %d /vendor)" ] \
         && echo "warning: $1 shares a filesystem with the host; its size boundary is absent" >&2 || true
@@ -64,7 +85,7 @@ while [ "$n" -le "$AURORA_HOSTS" ]; do
         if [ -n "$host_effort" ]; then export REASONING_EFFORT="$host_effort"; fi
         while true; do
             cd "/work$n"
-            python watchdog.py || true
+            run_watchdog || true
             cd /
             while :; do
                 chmod -R u+rwX "/work$n" 2>/dev/null || true
@@ -79,4 +100,4 @@ while [ "$n" -le "$AURORA_HOSTS" ]; do
 done
 cd /work
 set_primary_model 1
-exec python watchdog.py
+run_watchdog

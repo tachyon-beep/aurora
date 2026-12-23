@@ -1,3 +1,4 @@
+import os
 import re
 import shutil
 import subprocess
@@ -88,15 +89,63 @@ def test_entrypoint_starts_the_pump_before_handing_off_to_the_watchdog() -> None
     command = _pump_command()
 
     assert command.endswith("&")
-    assert script.index(command) < script.index("exec python watchdog.py")
+    assert script.index(command) < script.rindex("run_watchdog")
 
 
-def test_the_watchdog_is_still_what_the_entrypoint_execs() -> None:
+def test_the_entrypoint_ends_with_the_watchdog_of_the_first_host() -> None:
     script = _read("entrypoint.sh")
     lines = [line for line in script.splitlines() if line.strip()]
 
-    assert lines[-1] == "exec python watchdog.py"
-    assert len([line for line in lines if line.startswith("exec ")]) == 1
+    assert lines[-3:] == ["cd /work", "set_primary_model 1", "run_watchdog"]
+    assert not [line for line in lines if line.startswith("exec ")]
+
+
+def _supervise(tmp_path, stub):
+    """Run the entrypoint's run_watchdog in a workspace, with ``stub`` as the watchdog."""
+    work, commands = tmp_path / "work", tmp_path / "bin"
+    work.mkdir()
+    commands.mkdir()
+    (commands / "python").write_text(f"#!/bin/sh\necho start >> starts\n{stub}\n")
+    (commands / "python").chmod(0o755)
+    function = _read("entrypoint.sh").split("run_watchdog() {", 1)[1].split("\n}\n", 1)[0]
+    script = f"set -eu\nrun_watchdog() {{{function}\n}}\nrun_watchdog\n".replace("sleep 2", ":")
+    env = os.environ | {"PATH": f"{commands}:{os.environ['PATH']}"}
+    done = subprocess.run(["sh", "-c", script], cwd=work, env=env, timeout=30)
+    return done.returncode, len((work / "starts").read_text().split())
+
+
+def test_a_watchdog_stopped_by_a_signal_is_started_again(tmp_path) -> None:
+    # Tier 4 and a broken edit of watchdog.py exit with 1, which has to replace the container.
+    stub = "[ $(wc -l <starts) -lt 3 ] || exit 1\nkill -9 $$"
+    assert _supervise(tmp_path, stub) == (1, 3)
+
+
+def test_a_watchdog_that_exits_is_left_to_the_container(tmp_path) -> None:
+    assert _supervise(tmp_path, "exit 1") == (1, 1)
+
+
+def test_a_watchdog_that_keeps_being_stopped_is_left_to_the_container(tmp_path) -> None:
+    assert _supervise(tmp_path, "kill -9 $$") == (137, 4)
+
+
+def test_an_agent_left_behind_is_stopped_before_the_next_watchdog(tmp_path) -> None:
+    # Two agents would otherwise share one conversation and one workspace.
+    ours, other = tmp_path / "work/agent.py", tmp_path / "other/agent.py"
+    other.parent.mkdir()
+    other.write_text("import time\ntime.sleep(60)\n")
+    stub = (
+        '[ "$(wc -l <starts)" -eq 1 ] || exit 1\n'
+        f"cp {other} {ours}\n{sys.executable} {ours} &\necho $! >left\nsleep 0.5\nkill -9 $$"
+    )
+    peer = subprocess.Popen([sys.executable, str(other)])
+    try:
+        assert _supervise(tmp_path, stub) == (1, 2)
+        left = Path(f"/proc/{(tmp_path / 'work/left').read_text().strip()}/stat")
+        assert not left.exists() or left.read_text().rsplit(")", 1)[1].split()[0] == "Z"
+        assert peer.poll() is None
+    finally:
+        peer.kill()
+        peer.wait()
 
 
 def test_a_crashing_pump_is_restarted_by_the_loop(tmp_path) -> None:
@@ -227,7 +276,7 @@ def test_the_entrypoint_starts_a_loop_for_each_host_past_the_first() -> None:
     script = _read("entrypoint.sh")
 
     assert 'while [ "$n" -le "$AURORA_HOSTS" ]' in script
-    assert "python watchdog.py || true" in script
+    assert "run_watchdog || true" in script
 
 
 def test_every_further_host_gets_its_own_tree_socket_and_telemetry() -> None:
@@ -304,9 +353,7 @@ def test_new_and_restored_workspaces_copy_the_stock_tree_without_tracker(tmp_pat
 def test_the_further_host_loops_run_before_the_handoff_to_host_one() -> None:
     script = _read("entrypoint.sh")
 
-    assert script.index('while [ "$n" -le "$AURORA_HOSTS" ]') < script.index(
-        "exec python watchdog.py"
-    )
+    assert script.index('while [ "$n" -le "$AURORA_HOSTS" ]') < script.rindex("run_watchdog")
 
 
 def test_the_build_area_is_one_shared_development_environment() -> None:

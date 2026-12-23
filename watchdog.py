@@ -427,11 +427,9 @@ def reap_children(agent):
     Popen.returncode so a later agent.poll() still reports the exit (otherwise
     poll() would hit ECHILD and wrongly treat the agent as still running).
 
-    The agent is not the only child here. entrypoint.sh starts the scheduler at
-    /usr/local/bin/pump.py in a background loop before exec'ing this file, so
-    that loop is also a child of this process. It arrives through this waitpid
-    too, which is why the reaped pid is compared against the agent's rather
-    than assumed to be it.
+    entrypoint.sh starts this file and the scheduler at /usr/local/bin/pump.py,
+    so the scheduler is not a child of this process. The reaped pid is compared
+    against the agent's rather than assumed to be it.
     """
     while True:
         try:

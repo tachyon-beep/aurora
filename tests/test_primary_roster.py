@@ -84,14 +84,12 @@ def test_ten_slot_compose_resolves_to_watchdog_models_and_preserves_streams(tmp_
     )
     services = json.loads(completed.stdout)["services"]
     container_env = services["agent"]["environment"]
-    # Execute the exact slot selection used before exec'ing each watchdog, without starting a service.
+    # Execute the exact slot selection used before starting each watchdog, without starting a service.
     entrypoint = (ROOT / "entrypoint.sh").read_text()
     func = entrypoint.split("set_primary_model() {", 1)[1].split("\n}", 1)[0]
-    assert entrypoint.index('set_primary_model "$n"') < entrypoint.index(
-        "python watchdog.py || true"
-    )
+    assert entrypoint.index('set_primary_model "$n"') < entrypoint.index("run_watchdog || true")
     assert entrypoint.index("set_primary_model 1") > entrypoint.index("n=$((n + 1))")
-    assert entrypoint.index("set_primary_model 1") < entrypoint.index("exec python watchdog.py")
+    assert entrypoint.index("set_primary_model 1") < entrypoint.rindex("run_watchdog")
     script = (
         "set -eu\nset_primary_model() {"
         + func
